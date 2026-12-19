@@ -1,0 +1,13 @@
+{
+  "name": "threebot-browser",
+  "version": "0.1.0-phase0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mts bridge/core/*.test.mts",
+    "start:phase0": "node bridge/main.mts"
+  }
+}

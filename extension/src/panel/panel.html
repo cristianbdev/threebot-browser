@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Threebot Browser</title>
+    <link rel="stylesheet" href="panel.css" />
+  </head>
+  <body data-theme="auto">
+    <!-- Persistent single-row control strip (target 48px, wraps cleanly on narrow/zoom) -->
+    <header class="strip" aria-label="Control del navegador">
+      <button
+        id="strip-toggle"
+        type="button"
+        class="strip-summary"
+        aria-expanded="false"
+        aria-controls="control-drawer"
+      >
+        <span id="conn-dot" class="dot dot-idle" aria-hidden="true"></span>
+        <span id="strip-label" class="strip-label">Navegador · Sin compartir</span>
+        <span class="chev" aria-hidden="true">▾</span>
+      </button>
+
+      <div class="strip-actions">
+        <button id="btn-primary" type="button" class="btn btn-primary">Compartir</button>
+        <button id="btn-stop" type="button" class="btn btn-danger" hidden>Detener</button>
+      </div>
+    </header>
+
+    <!-- Accessible live regions (Vera V3) -->
+    <div id="live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="live-alert" class="alert-bar" role="alert" hidden></div>
+
+    <!-- Anchored expandable drawer (closes with Escape, returns focus to trigger) -->
+    <section id="control-drawer" class="drawer" aria-label="Detalles de acceso al navegador" hidden>
+      <!-- V0: Pairing -->
+      <div id="section-pair" class="card" hidden>
+        <h2 class="card-title">Vincular con el bridge (HP)</h2>
+        <label class="field">
+          <span>URL WSS del bridge</span>
+          <input id="pair-url" type="url" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span>Código de un solo uso</span>
+          <input id="pair-code" type="password" autocomplete="one-time-code" placeholder="10 caracteres" />
+        </label>
+        <label class="field">
+          <span>Nombre de este dispositivo</span>
+          <input id="pair-name" type="text" value="Brave-Lenovo" />
+        </label>
+        <div class="row">
+          <button id="btn-pair" type="button" class="btn btn-primary">Conectar</button>
+        </div>
+        <p id="pair-feedback" class="hint"></p>
+      </div>
+
+      <!-- V2: Bot & Lease controls -->
+      <div id="section-control" class="card">
+        <div class="row row-between">
+          <label class="inline-label" for="bot-select">Bot con acceso</label>
+          <select id="bot-select">
+            <option value="bolt">Bolt</option>
+            <option value="ada">Ada</option>
+            <option value="iris">Iris</option>
+            <option value="vera">Vera</option>
+            <option value="max">Max</option>
+          </select>
+        </div>
+        <p class="hint">El chat abajo puede mostrar otro Bot; los permisos siempre aplican al Bot elegido arriba.</p>
+
+        <div class="btn-grid">
+          <button id="btn-share-read" type="button" class="btn btn-primary">Compartir pestaña (Lee)</button>
+          <button id="btn-new-group" type="button" class="btn">Nuevo grupo</button>
+          <button id="btn-open-chat" type="button" class="btn">Abrir chat de Bolt</button>
+          <button id="btn-allow-act" type="button" class="btn" hidden>Permitir acciones…</button>
+          <button id="btn-downgrade-read" type="button" class="btn" hidden>Pasar a solo lectura</button>
+        </div>
+
+        <div id="lease-detail" class="meta" hidden></div>
+
+        <div class="row row-between sep">
+          <button id="btn-stop-all" type="button" class="btn btn-danger">Detener todos (Stop all)</button>
+          <span class="hint">Atajo: Alt+Shift+X</span>
+        </div>
+      </div>
+
+      <!-- Consent modal inline for upgrading to act -->
+      <div id="section-consent" class="card card-warn" role="dialog" aria-modal="false" aria-labelledby="consent-title" hidden>
+        <h2 id="consent-title" class="card-title">¿Permitir acciones?</h2>
+        <p id="consent-body" class="hint"></p>
+        <div class="row">
+          <button id="btn-consent-cancel" type="button" class="btn">Cancelar</button>
+          <button id="btn-consent-ok" type="button" class="btn btn-danger">Permitir acciones</button>
+        </div>
+      </div>
+
+      <!-- Phase 0 G1/G2 Diagnostics -->
+      <details class="card" open>
+        <summary class="card-title">Diagnóstico Fase 0 (G1 / G2)</summary>
+        <dl id="diag-metrics" class="kv"></dl>
+        <div class="btn-grid">
+          <button id="btn-test-ax" type="button" class="btn">Probar AXTree (CDP)</button>
+          <button id="btn-ping" type="button" class="btn">Ping WSS</button>
+          <button id="btn-reload-frame" type="button" class="btn">Recargar iframe</button>
+          <a id="link-open-threebot" class="btn" target="_blank" rel="noreferrer">Abrir Threebot ↗</a>
+        </div>
+        <ul id="event-log" class="log"></ul>
+      </details>
+
+      <!-- V5: Settings -->
+      <details class="card">
+        <summary class="card-title">Ajustes</summary>
+        <label class="field">
+          <span>Tema de la franja</span>
+          <select id="theme-select">
+            <option value="auto">Automático (sistema)</option>
+            <option value="dark">Oscuro</option>
+            <option value="light">Claro</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Dominios bloqueados (uno por línea)</span>
+          <textarea id="blocked-domains" rows="2" placeholder="banco.example.com"></textarea>
+        </label>
+        <div class="row row-between">
+          <button id="btn-save-settings" type="button" class="btn">Guardar ajustes</button>
+          <button id="btn-forget" type="button" class="btn btn-danger">Olvidar vinculación</button>
+        </div>
+      </details>
+    </section>
+
+    <!-- V3: Threebot mobile web UI iframe -->
+    <main class="frame-host">
+      <div id="frame-status" class="frame-banner" hidden></div>
+      <iframe
+        id="threebot-frame"
+        title="Threebot"
+        allow="clipboard-write; microphone"
+      ></iframe>
+    </main>
+
+    <script type="module" src="panel.js"></script>
+  </body>
+</html>
