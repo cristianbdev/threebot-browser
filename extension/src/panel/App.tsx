@@ -77,9 +77,11 @@ export function App() {
     if (!threebotOrigin) return "";
     return `${threebotOrigin}/?embed=sidepanel`;
   }, [threebotOrigin]);
-  // Never point the iframe at Threebot until the SW has confirmed the DNR rule (or
-  // there is no credential to inject yet, e.g. before the first approval).
-  const iframeAllowed = Boolean(embedStatus && (embedStatus.dnrReady || !embedStatus.threebotPaired));
+  // Never point the iframe at Threebot until the SW has confirmed the DNR rule for
+  // an approved device. Before approval the assistant owns the panel; loading the
+  // iframe earlier would only produce a login/error document (and, with the strict
+  // per-origin frame-ancestors policy, a blocked navigation).
+  const iframeAllowed = Boolean(sw.threebotPaired && embedStatus?.dnrReady);
 
   useEffect(() => { contextRef.current = context; }, [context]);
 
@@ -88,13 +90,16 @@ export function App() {
     if (sw.threebotPaired) setApprovingCode(null);
   }, [sw.threebotPaired]);
 
-  // When approval lands (credential + DNR ready), reload the iframe once so it boots
-  // authenticated instead of sitting on the login screen it loaded with.
-  const prevPairedRef = useRef<boolean | null>(null);
+  // When approval lands (credential + DNR ready), load/reload the iframe exactly once
+  // per pairing. (The previous prev-paired check raced embedStatus arrival and could
+  // skip the reload, leaving the pre-approval error document in place forever.)
+  const bumpedForPairRef = useRef(false);
   useEffect(() => {
-    const prev = prevPairedRef.current;
-    prevPairedRef.current = sw.threebotPaired;
-    if (prev === false && sw.threebotPaired && embedStatus?.dnrReady) setFrameKey((k) => k + 1);
+    if (!sw.threebotPaired) { bumpedForPairRef.current = false; return; }
+    if (embedStatus?.dnrReady && !bumpedForPairRef.current) {
+      bumpedForPairRef.current = true;
+      setFrameKey((k) => k + 1);
+    }
   }, [sw.threebotPaired, embedStatus?.dnrReady]);
 
   useEffect(() => {
