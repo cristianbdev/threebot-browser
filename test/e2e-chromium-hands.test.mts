@@ -1,0 +1,805 @@
+// End-to-end smoke test for Option B1 in REAL Chromium headless (zero shared mocks):
+//   real Chrome for Testing (chromium-1259) + real MV3 extension build
+//   + real bridge (ws-server, mcp-http, cdp-relay, pw-executor)
+//   + real playwright-core@1.66.1 + local fixture HTTP server.
+//
+// Run explicitly (not part of `npm test`):
+//   npm run test:e2e
+//
+// Prerequisites: `npm --prefix bridge install`, `npm --prefix extension install`,
+// Chrome for Testing at ~/.cache/ms-playwright/chromium-1259 (override TB_CHROME_PATH).
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import http from "node:http";
+import { spawn, execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { WebSocket } from "../bridge/node_modules/ws/wrapper.mjs";
+import { PROTOCOL_VERSION } from "../shared/browser-protocol.mts";
+import { DeviceManager } from "../bridge/core/devices.mts";
+import { TaskManager } from "../bridge/core/tasks.mts";
+import { ToolExecutor } from "../bridge/core/tools.mts";
+import { JsonFileStore } from "../bridge/adapters/store-json.mts";
+import { ExtensionWsServer } from "../bridge/adapters/ws-server.mts";
+import { LoopbackMcpServer } from "../bridge/adapters/mcp-http.mts";
+import { InMemoryBotRegistry } from "../bridge/adapters/admin-socket.mts";
+import { CdpRelay } from "../bridge/adapters/cdp-relay.mts";
+import { PwExecutor } from "../bridge/adapters/pw-executor.mts";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const CHROME = process.env.TB_CHROME_PATH || path.join(os.homedir(), ".cache/ms-playwright/chromium-1259/chrome-linux64/chrome");
+const EXT_DIST = path.join(REPO_ROOT, "extension", "dist");
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// ---------------------------------------------------------------- fixture pages
+
+const FIXTURES: Record<string, string> = {
+  "/snapshot.html": `<!doctype html><html><head><meta charset="utf-8"><title>Snapshot Page</title></head><body>
+    <h1>Snapshot Heading</h1>
+    <button id="normal-button" onclick="document.getElementById('normal-out').textContent='normal-clicked'">Normal Button</button>
+    <span id="normal-out">0</span>
+    <button id="disabled-button" disabled>Disabled Action</button>
+    <label><input type="checkbox" id="accept-check" checked aria-label="Accept terms"> Accept terms</label>
+    <div style="visibility:hidden"><span>Invisible Hidden Text</span></div>
+    <div style="display:none"><button id="decoy-button">Hidden Decoy</button></div>
+    <p>Some visible text for the tree.</p>
+  </body></html>`,
+
+  "/click.html": `<!doctype html><html><head><meta charset="utf-8"><title>Click Page</title>
+    <style>
+      body{margin:0;padding-top:80px;font-family:sans-serif}
+      #fixed-header{position:fixed;top:0;left:0;right:0;height:64px;background:#112233;color:#fff;z-index:100;display:flex;align-items:center;justify-content:center}
+      .spacer{height:1400px}
+      #hover-wrap{display:inline-block;margin:20px;padding:8px;border:1px solid #333}
+      #hover-menu{display:none;background:#fff;padding:8px}
+      #hover-wrap:hover #hover-menu{display:block}
+      .narrow{width:180px;background:#f0f0f0;margin:20px}
+      #inline-link{display:inline}
+    </style></head><body>
+    <div id="fixed-header">Fixed Header Overlay</div>
+    <button id="normal-btn" onclick="document.getElementById('normal-out').textContent='clicked'">Normal Button</button>
+    <span id="normal-out">0</span>
+    <div class="spacer"></div>
+    <button id="under-fixed" onclick="document.getElementById('under-out').textContent='under-clicked'">Under Fixed Header</button>
+    <span id="under-out">0</span>
+    <div id="hover-wrap"><button id="hover-trigger">Hover Menu</button><div id="hover-menu"><button id="menu-action" onclick="document.getElementById('menu-out').textContent='menu-clicked'">Menu Action</button></div></div>
+    <span id="menu-out">0</span>
+    <p class="narrow">A paragraph with an <a id="inline-link" href="#inline-target" onclick="document.getElementById('link-out').textContent='link-clicked';return false;">inline link that wraps across several lines inside a narrow paragraph</a> end.</p>
+    <span id="link-out">0</span>
+  </body></html>`,
+
+  "/forms.html": `<!doctype html><html><head><meta charset="utf-8"><title>Forms Page</title></head><body>
+    <h1>Forms</h1>
+    <label for="controlled-input">Controlled Name</label>
+    <input id="controlled-input" name="controlled" type="text" aria-label="Controlled Name" value=""
+      oninput="window.__inputEvents=(window.__inputEvents||0)+1;window.__lastValue=this.value;document.getElementById('controlled-mirror').textContent=this.value"
+      onchange="window.__changeEvents=(window.__changeEvents||0)+1">
+    <span id="controlled-mirror"></span>
+    <div id="editor" contenteditable="true" role="textbox" aria-label="Rich Editor" style="min-height:24px;border:1px solid #999"
+      oninput="window.__editorInput=(window.__editorInput||0)+1;window.__editorText=this.textContent"></div>
+    <form id="search-form" action="/page2.html" onsubmit="event.preventDefault();window.__submitted=(window.__submitted||0)+1;document.getElementById('submit-out').textContent='form-submitted:'+document.getElementById('query').value;">
+      <label for="query">Search Query</label>
+      <input id="query" name="query" type="text" aria-label="Search Query">
+      <button type="submit" id="submit-btn">Run Search</button>
+    </form>
+    <span id="submit-out">none</span>
+    <label for="shortcut-input">Shortcut Target</label>
+    <input id="shortcut-input" name="shortcut" type="text" aria-label="Shortcut Target" value=""
+      onkeydown="window.__lastKey={key:event.key,ctrlKey:event.ctrlKey,metaKey:event.metaKey,altKey:event.altKey,shiftKey:event.shiftKey}">
+  </body></html>`,
+
+  "/page1.html": `<!doctype html><html><head><meta charset="utf-8"><title>Page One</title></head><body><h1>Page One</h1><p>first page</p></body></html>`,
+  "/page2.html": `<!doctype html><html><head><meta charset="utf-8"><title>Page Two</title></head><body><h1>Page Two</h1><p>second page navigated</p></body></html>`,
+
+  "/screenshot.html": `<!doctype html><html><head><meta charset="utf-8"><title>Screenshot Page</title>
+    <style>body{margin:0;background:linear-gradient(135deg,#0ea5e9,#f97316);font-family:sans-serif}#box{padding:40px;color:#fff;font-size:32px}</style></head>
+    <body><div id="box">Screenshot Ready</div></body></html>`,
+
+  "/tall.html": `<!doctype html><html><head><meta charset="utf-8"><title>Tall Page</title>
+    <style>body{margin:0}canvas{display:block}</style></head><body>
+    <canvas id="noise" width="1000" height="5200"></canvas>
+    <script>
+      const c=document.getElementById('noise');const ctx=c.getContext('2d');const img=ctx.createImageData(c.width,c.height);
+      let s=123456789;for(let i=0;i<img.data.length;i+=4){s=(s*1664525+1013904223)>>>0;img.data[i]=s&255;img.data[i+1]=(s>>>8)&255;img.data[i+2]=(s>>>16)&255;img.data[i+3]=255;}
+      ctx.putImageData(img,0,0);
+    </script></body></html>`,
+
+  "/open-ready.html": `<!doctype html><html><head><meta charset="utf-8"><title>Open Ready</title></head><body>
+    <h1>Open Page Ready</h1>
+    <button id="open-action" onclick="document.getElementById('open-out').textContent='open-clicked'">Open Action</button>
+    <span id="open-out">0</span>
+  </body></html>`,
+
+  "/iframe.html": `<!doctype html><html><head><meta charset="utf-8"><title>Iframe Page</title></head><body>
+    <h1>Iframe Host</h1>
+    <p>host content before frame</p>
+    <iframe id="frame" title="Inner Frame" src="/frame.html" width="420" height="220"></iframe>
+    <p>host content after frame</p>
+  </body></html>`,
+
+  "/frame.html": `<!doctype html><html><head><meta charset="utf-8"><title>Inner Frame</title></head><body>
+    <label for="frame-input">Frame Name</label>
+    <input id="frame-input" name="frame-name" type="text" aria-label="Frame Name"
+      oninput="document.getElementById('frame-typed').textContent=this.value">
+    <button id="frame-btn" onclick="document.getElementById('frame-status').textContent='frame-clicked'">Frame Button</button>
+    <span id="frame-status">frame-idle</span>
+    <span id="frame-typed"></span>
+  </body></html>`,
+
+  "/shadow.html": `<!doctype html><html><head><meta charset="utf-8"><title>Shadow Page</title></head><body>
+    <h1>Shadow DOM Host</h1>
+    <div id="shadow-host"></div>
+    <script>
+      const root=document.getElementById('shadow-host').attachShadow({mode:'open'});
+      root.innerHTML='<div><span>Shadow text</span><button id="shadow-btn">Shadow Button</button><span id="shadow-out">shadow-idle</span></div>';
+      root.getElementById('shadow-btn').addEventListener('click',()=>{root.getElementById('shadow-out').textContent='shadow-clicked';});
+    </script>
+  </body></html>`,
+
+  "/dialogs.html": `<!doctype html><html><head><meta charset="utf-8"><title>Dialogs Page</title></head><body>
+    <h1>Dialogs</h1>
+    <button id="ask-confirm" onclick="window.__confirmResult=confirm('Proceed with dialog?')?'accepted':'dismissed';document.getElementById('confirm-out').textContent=window.__confirmResult;">Trigger Choice</button>
+    <span id="confirm-out">confirm-idle</span>
+    <button id="ask-prompt" onclick="window.__promptResult=prompt('Your name?','default-name');document.getElementById('prompt-out').textContent=String(window.__promptResult);">Trigger Prompt</button>
+    <span id="prompt-out">prompt-idle</span>
+    <button id="after-dialog" onclick="document.getElementById('after-out').textContent='after-clicked'">After Dialog</button>
+    <span id="after-out">after-idle</span>
+  </body></html>`,
+
+  "/isolation.html": `<!doctype html><html><head><meta charset="utf-8"><title>Isolation Page</title></head><body>
+    <h1>Isolation Page</h1>
+    <p>TASK_TAB_CONTENT</p>
+    <button id="iso-btn" onclick="document.getElementById('iso-out').textContent='iso-clicked'">Isolation Button</button>
+    <span id="iso-out">iso-idle</span>
+  </body></html>`,
+
+  "/secret.html": `<!doctype html><html><head><meta charset="utf-8"><title>Other Tab Secret</title></head><body>
+    <h1>OTHER_TAB_SECRET</h1><p>This personal tab must stay invisible to the task relay.</p>
+  </body></html>`,
+};
+
+function startFixtureServer(): Promise<{ server: http.Server; origin: string; port: number }> {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      const body = FIXTURES[url.pathname];
+      if (!body) {
+        res.writeHead(404, { "content-type": "text/plain" });
+        res.end("not found");
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(body);
+    });
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      resolve({ server, port, origin: `http://127.0.0.1:${port}` });
+    });
+  });
+}
+
+// ---------------------------------------------------------------- raw CDP client (test orchestration only)
+
+class RawCdp {
+  ws: any;
+  seq = 0;
+  pending = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void; timer: any }>();
+
+  static async connect(port: number, wsPath: string): Promise<RawCdp> {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}${wsPath}`);
+    const cdp = new RawCdp();
+    cdp.ws = ws;
+    ws.on("message", (buf: Buffer) => {
+      const msg = JSON.parse(buf.toString("utf8"));
+      if (msg.id && cdp.pending.has(msg.id)) {
+        const p = cdp.pending.get(msg.id)!;
+        cdp.pending.delete(msg.id);
+        clearTimeout(p.timer);
+        if (msg.error) p.reject(new Error(`${msg.error.message ?? "CDP error"} (${msg.error.code})`));
+        else p.resolve(msg.result ?? {});
+      }
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    return cdp;
+  }
+
+  send(method: string, params: Record<string, unknown> = {}, sessionId?: string, timeoutMs = 15_000): Promise<any> {
+    const id = ++this.seq;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`raw CDP timeout: ${method}`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      this.ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+    });
+  }
+
+  async attach(targetId: string): Promise<string> {
+    const res = await this.send("Target.attachToTarget", { targetId, flatten: true });
+    return res.sessionId;
+  }
+
+  async evalValue(sessionId: string, expression: string): Promise<any> {
+    const res = await this.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, sessionId);
+    if (res.exceptionDetails) {
+      throw new Error(`Runtime.evaluate failed: ${res.exceptionDetails.text ?? JSON.stringify(res.exceptionDetails)}`);
+    }
+    return res.result?.value;
+  }
+
+  async targets(): Promise<any[]> {
+    return (await this.send("Target.getTargets")).targetInfos ?? [];
+  }
+}
+
+async function waitFor<T>(label: string, fn: () => Promise<T | null | undefined | false> | T | null | undefined | false, timeoutMs = 20_000, stepMs = 100): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr: unknown = null;
+  while (Date.now() < deadline) {
+    try {
+      const value = await fn();
+      if (value) return value as T;
+    } catch (err) {
+      lastErr = err;
+    }
+    await sleep(stepMs);
+  }
+  throw new Error(`timeout waiting for ${label}${lastErr ? `: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}` : ""}`);
+}
+
+// ---------------------------------------------------------------- test
+
+test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeout: 240_000, skip: !fs.existsSync(CHROME) }, async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tb-e2e-hands-"));
+  const fixture = await startFixtureServer();
+  const timings: Record<string, number[]> = {};
+  const recordMs = (label: string, ms: number) => {
+    (timings[label] ??= []).push(ms);
+  };
+  const timed = async <T>(label: string, fn: () => Promise<T>): Promise<T> => {
+    const started = performance.now();
+    try {
+      return await fn();
+    } finally {
+      recordMs(label, Math.round(performance.now() - started));
+    }
+  };
+
+  const store = new JsonFileStore(tmpDir);
+  const devices = new DeviceManager({ onChange: () => store.saveDevices(devices.listDevices()) });
+  const tasks = new TaskManager();
+  const bots = new InMemoryBotRegistry([], (list) => store.saveBots(list));
+  const mcpSeenAt = new Map<string, number>();
+  const wsServer = new ExtensionWsServer({ port: 0, threebotUrl: "https://example.ts.net:10005/", devices, tasks, store, mcpSeenAt });
+  const { port: wsPort } = await wsServer.listen();
+  const relay = new CdpRelay({ wsServer, tasks });
+  await relay.listen();
+  const hands = new PwExecutor({ tasks, wsServer, relay });
+  const tools = new ToolExecutor({ tasks, wsServer, devices, store, hands });
+  const mcpServer = new LoopbackMcpServer({ port: 0, bots, tools, store, mcpSeenAt, onMcpSeen: () => wsServer.pushMcpSeen() });
+  const { port: mcpPort } = await mcpServer.listen();
+  const { code: pairCode } = devices.createPairingCode(undefined, ["browser"]);
+  const { token: botToken } = bots.enable("max");
+
+  // Real extension build pointed at this throwaway bridge (localhost override).
+  execFileSync("npm", ["--prefix", "extension", "run", "build"], {
+    cwd: REPO_ROOT,
+    env: { ...process.env, TB_SPIKE_BRIDGE_WS_ORIGIN: `ws://127.0.0.1:${wsPort}` },
+    stdio: "pipe",
+  });
+
+  const profile = path.join(tmpDir, "chrome-profile");
+  let chromeOutput = "";
+  const chrome = spawn(CHROME, [
+    "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+    `--user-data-dir=${profile}`,
+    `--load-extension=${EXT_DIST}`, `--disable-extensions-except=${EXT_DIST}`,
+    "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
+    "--window-size=1280,800", "about:blank",
+  ], { stdio: ["ignore", "pipe", "pipe"] });
+  chrome.stdout.on("data", (d: Buffer) => { chromeOutput += d.toString(); });
+  chrome.stderr.on("data", (d: Buffer) => { chromeOutput += d.toString(); });
+
+  let cdp: RawCdp | null = null;
+  t.after(async () => {
+    try { await hands.dispose(); } catch { /* ignore */ }
+    try { await relay.close(); } catch { /* ignore */ }
+    try { await wsServer.close(); } catch { /* ignore */ }
+    try { await mcpServer.close(); } catch { /* ignore */ }
+    try { cdp?.ws?.close(); } catch { /* ignore */ }
+    try { chrome.kill("SIGKILL"); } catch { /* ignore */ }
+    try { fixture.server.close(); } catch { /* ignore */ }
+    await sleep(150);
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  });
+
+  const portFile = path.join(profile, "DevToolsActivePort");
+  const [cdpPort, wsPath] = await waitFor("chrome DevToolsActivePort", () => {
+    if (!fs.existsSync(portFile)) return null;
+    return fs.readFileSync(portFile, "utf8").trim().split("\n").slice(0, 2);
+  });
+  cdp = await RawCdp.connect(Number(cdpPort), wsPath!);
+
+  const swTarget = await waitFor("extension service worker", async () => {
+    const targets = await cdp!.targets();
+    return targets.find((x) => x.type === "service_worker" && String(x.url || "").includes("/src/sw/sw.js")) ?? null;
+  }, 25_000);
+  const extId = new URL(swTarget.url).host;
+
+  // Panel tab inside the real extension: pair the bridge and enable bot "max" through the
+  // exact messages the panel UI sends.
+  const panelTargetId = (await cdp.send("Target.createTarget", { url: `chrome-extension://${extId}/index.html` })).targetId;
+  const panelSession = await cdp.attach(panelTargetId);
+  await cdp.send("Runtime.enable", {}, panelSession);
+  await waitFor("panel mounted", async () => cdp!.evalValue(panelSession, `!!document.querySelector(".tb-header")`));
+  const evalPanel = (expr: string) => cdp!.evalValue(panelSession, expr);
+  const pairResult = await evalPanel(`chrome.runtime.sendMessage({type:"pair",bridgeWssUrl:"ws://127.0.0.1:${wsPort}/ws",code:${JSON.stringify(pairCode)},deviceName:"E2E-Hands"}).catch(e=>({ok:false,error:String(e)}))`);
+  assert.equal(pairResult?.ok, true, `pair failed: ${JSON.stringify(pairResult)}`);
+  await evalPanel(`chrome.runtime.sendMessage({type:"enableBot",botSlug:"max"})`);
+  const swState = () => evalPanel(`chrome.runtime.sendMessage({type:"getState"}).then(r=>r.state).catch(()=>null)`);
+  await waitFor("bridge paired and bot enabled", async () => {
+    const s = await swState();
+    return s?.paired && s?.wsState === "connected" && Array.isArray(s.enabledBots) && s.enabledBots.includes("max") ? s : null;
+  }, 20_000);
+  const deviceId = await waitFor("device connected", () => wsServer.findDeviceForBot("max"), 10_000);
+  assert.ok(deviceId);
+  assert.ok(wsServer.enabledBotsForDevice(deviceId).includes("max"));
+
+  // ---------------------------------------------------------------- MCP helpers
+
+  let rpcId = 0;
+  const callTool = async (name: string, args: Record<string, unknown>) => {
+    const res = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${botToken}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method: "tools/call", params: { name, arguments: args } }),
+    });
+    assert.equal(res.status, 200);
+    const json: any = await res.json();
+    return json.result;
+  };
+  const parseTool = (result: any) => JSON.parse(result.content[0].text);
+  const okPayload = (result: any, label = "") => {
+    assert.equal(Boolean(result?.isError), false, `${label}: unexpected tool error ${JSON.stringify(result?.content?.[0]?.text)}`);
+    return parseTool(result);
+  };
+  const errPayload = (result: any, label = "") => {
+    assert.equal(result?.isError, true, `${label}: expected tool error but got ${JSON.stringify(result?.content?.[0]?.text)}`);
+    return parseTool(result);
+  };
+  const refFor = (ariaTree: string, name: string): string => {
+    for (const line of ariaTree.split("\n")) {
+      if (line.includes(`"${name}"`)) {
+        const m = /\[ref=([a-zA-Z0-9_-]+)\]/.exec(line);
+        if (m) return m[1]!;
+      }
+    }
+    throw new Error(`No ref for ${JSON.stringify(name)} in aria tree:\n${ariaTree}`);
+  };
+  const lineFor = (ariaTree: string, name: string): string => {
+    const line = ariaTree.split("\n").find((l) => l.includes(`"${name}"`));
+    if (!line) throw new Error(`No line for ${JSON.stringify(name)} in aria tree:\n${ariaTree}`);
+    return line;
+  };
+  const openOwnTask = async (pathName: string) => {
+    const payload = okPayload(await timed("mybrowser_open", () => callTool("mybrowser_open", { url: `${fixture.origin}${pathName}` })), "open");
+    assert.match(payload.task, /^tsk_[0-9a-f]{32}$/);
+    assert.equal(typeof payload.tab, "number");
+    return payload as { task: string; tab: number };
+  };
+  const snapshot = async (task: string) => okPayload(await timed("mybrowser_snapshot", () => callTool("mybrowser_snapshot", { task })), "snapshot");
+  const act = async (args: Record<string, unknown>) => timed(`mybrowser_act:${String(args.action)}`, () => callTool("mybrowser_act", args));
+  const closeTask = async (task: string) => {
+    const payload = okPayload(await callTool("mybrowser_close", { task }), "close");
+    assert.equal(payload.ok, true);
+  };
+  const evalInPage = async (urlPart: string, expression: string) => {
+    const target = await waitFor(`page target ${urlPart}`, async () => {
+      const targets = await cdp!.targets();
+      return targets.find((x) => x.type === "page" && String(x.url || "").includes(urlPart)) ?? null;
+    }, 8000);
+    const session = await cdp!.attach(target.targetId);
+    try {
+      return await cdp!.evalValue(session, expression);
+    } finally {
+      await cdp!.send("Target.detachFromTarget", { sessionId: session }).catch(() => {});
+    }
+  };
+
+  // ================================================================ 1. snapshot
+  await t.test("1. mybrowser_snapshot: ARIA tree with refs, states, Shadow DOM, aria-hidden excluded", async () => {
+    const { task } = await openOwnTask("/snapshot.html");
+    const snap = await snapshot(task);
+    assert.equal(snap.untrusted, true);
+    assert.equal(typeof snap.snapshotId, "string");
+    assert.equal(snap.pendingDialog, null);
+    assert.match(snap.ariaTree, /Snapshot Heading/);
+    assert.match(snap.ariaTree, /\[ref=e\d+\]/);
+    const disabledLine = lineFor(snap.ariaTree, "Disabled Action");
+    assert.match(disabledLine, /\[disabled\]/);
+    assert.match(disabledLine, /\[ref=e\d+\]/);
+    const checkedLine = lineFor(snap.ariaTree, "Accept terms");
+    assert.match(checkedLine, /\[checked\]/);
+    assert.equal(snap.ariaTree.includes("Hidden Decoy"), false, "display:none subtree must not appear in the AI snapshot");
+    assert.equal(snap.ariaTree.includes("Invisible Hidden Text"), false, "visibility:hidden subtree must not appear in the AI snapshot");
+    // Snapshot works repeatedly (p50 timing sample); old snapshotId is rejected as stale_ref,
+    // while the latest snapshotId + ref clicks cleanly.
+    let latestSnap = snap;
+    for (let i = 0; i < 4; i++) latestSnap = await snapshot(task);
+    const oldErr = errPayload(await act({ task, action: "click", ref: refFor(snap.ariaTree, "Normal Button"), snapshotId: snap.snapshotId }), "stale snapshotId");
+    assert.equal(oldErr.code, "stale_ref");
+    const ref = refFor(latestSnap.ariaTree, "Normal Button");
+    const clicked = okPayload(await act({ task, action: "click", ref, snapshotId: latestSnap.snapshotId }), "click normal");
+    assert.equal(clicked.ok, true);
+    const after = await snapshot(task);
+    assert.match(after.ariaTree, /normal-clicked/);
+    await closeTask(task);
+    console.log("CASE 1 PASS snapshot");
+  });
+
+  // ================================================================ 2. click
+  await t.test("2. mybrowser_act click: normal, under fixed header, hover menu, inline multiline link", async () => {
+    const { task } = await openOwnTask("/click.html");
+    let snap = await snapshot(task);
+    // Normal button
+    let ref = refFor(snap.ariaTree, "Normal Button");
+    okPayload(await act({ task, action: "click", ref }), "click normal");
+    snap = await snapshot(task);
+    assert.match(snap.ariaTree, /clicked/);
+    // Button below the fold under a fixed header: Playwright scrolls it into view and clicks.
+    ref = refFor(snap.ariaTree, "Under Fixed Header");
+    okPayload(await act({ task, action: "click", ref }), "click under fixed header");
+    snap = await snapshot(task);
+    assert.match(snap.ariaTree, /under-clicked/);
+    // Menu revealed by hover
+    ref = refFor(snap.ariaTree, "Hover Menu");
+    okPayload(await act({ task, action: "hover", ref }), "hover menu");
+    snap = await snapshot(task);
+    const menuRef = refFor(snap.ariaTree, "Menu Action");
+    okPayload(await act({ task, action: "click", ref: menuRef, snapshotId: snap.snapshotId }), "click menu action");
+    snap = await snapshot(task);
+    assert.match(snap.ariaTree, /menu-clicked/);
+    // Inline link wrapped across multiple lines
+    ref = refFor(snap.ariaTree, "inline link that wraps across several lines inside a narrow paragraph");
+    okPayload(await act({ task, action: "click", ref, snapshotId: snap.snapshotId }), "click inline multiline link");
+    snap = await snapshot(task);
+    assert.match(snap.ariaTree, /link-clicked/);
+    // Hover is also stable across repeated snapshots/actions timing (p50 sample).
+    for (let i = 0; i < 3; i++) await snapshot(task);
+    await closeTask(task);
+    console.log("CASE 2 PASS click/hover/inline/fixed-header");
+  });
+
+  // ================================================================ 3. type
+  await t.test("3. mybrowser_act type: controlled input (input+change events) clear true/false + contenteditable", async () => {
+    const { task } = await openOwnTask("/forms.html");
+    let snap = await snapshot(task);
+    // clear: true (default) -> fill(), dispatches input (React onChange) and change on blur.
+    let ref = refFor(snap.ariaTree, "Controlled Name");
+    okPayload(await act({ task, action: "type", ref, text: "Ada Lovelace" }), "type clear true");
+    let state = await evalInPage("/forms.html", `({value:document.getElementById('controlled-input').value,inputEvents:window.__inputEvents||0,changeEvents:window.__changeEvents||0})`);
+    assert.equal(state.value, "Ada Lovelace");
+    assert.ok(state.inputEvents >= 1, "input event must fire on clear:true");
+    // Blur via Tab to verify native HTML change event commits too.
+    okPayload(await act({ task, action: "press", ref, key: "Tab" }), "press Tab to commit change");
+    state = await evalInPage("/forms.html", `({value:document.getElementById('controlled-input').value,inputEvents:window.__inputEvents||0,changeEvents:window.__changeEvents||0})`);
+    assert.ok(state.changeEvents >= 1, "change event must fire on blur after clear:true");
+    // clear: false -> pressSequentially(); does not wipe existing text, fires input; change fires on blur.
+    snap = await snapshot(task);
+    ref = refFor(snap.ariaTree, "Controlled Name");
+    const before = await evalInPage("/forms.html", `({inputEvents:window.__inputEvents||0,changeEvents:window.__changeEvents||0})`);
+    okPayload(await act({ task, action: "type", ref, text: "!!", clear: false }), "type clear false");
+    let mid = await evalInPage("/forms.html", `({value:document.getElementById('controlled-input').value,inputEvents:window.__inputEvents||0,changeEvents:window.__changeEvents||0})`);
+    assert.equal(mid.value, "Ada Lovelace!!");
+    assert.ok(mid.inputEvents > before.inputEvents, "input event must fire on clear:false");
+    // Blur via Tab to commit change event.
+    okPayload(await act({ task, action: "press", ref, key: "Tab" }), "press Tab to blur");
+    mid = await evalInPage("/forms.html", `({value:document.getElementById('controlled-input').value,inputEvents:window.__inputEvents||0,changeEvents:window.__changeEvents||0})`);
+    assert.ok(mid.changeEvents > before.changeEvents, "change event must fire after blur on clear:false");
+    // contenteditable
+    snap = await snapshot(task);
+    ref = refFor(snap.ariaTree, "Rich Editor");
+    okPayload(await act({ task, action: "type", ref, text: "hola editor" }), "type contenteditable");
+    const editor = await evalInPage("/forms.html", `({text:document.getElementById('editor').textContent,inputEvents:window.__editorInput||0})`);
+    assert.equal(editor.text, "hola editor");
+    assert.ok(editor.inputEvents >= 1);
+    await closeTask(task);
+    console.log("CASE 3 PASS type");
+  });
+
+  // ================================================================ 4. press
+  await t.test("4. mybrowser_act press: Enter submits form + modifier shortcut does not leave modifiers stuck", async () => {
+    const { task } = await openOwnTask("/forms.html?case=4");
+    let snap = await snapshot(task);
+    // Enter in the search input submits the form.
+    let ref = refFor(snap.ariaTree, "Search Query");
+    okPayload(await act({ task, action: "type", ref, text: "hello" }), "type query");
+    snap = await snapshot(task);
+    ref = refFor(snap.ariaTree, "Search Query");
+    okPayload(await act({ task, action: "press", ref, key: "Enter" }), "press Enter");
+    const afterEnter = await waitFor("form submitted", async () => {
+      const s = await snapshot(task);
+      return s.ariaTree.includes("form-submitted:hello") ? s : null;
+    }, 3000);
+    assert.match(afterEnter.ariaTree, /form-submitted:hello/);
+    // Modifier shortcut: Control+A selects all; the next plain key must not carry ctrlKey.
+    snap = await snapshot(task);
+    ref = refFor(snap.ariaTree, "Shortcut Target");
+    okPayload(await act({ task, action: "type", ref, text: "abc" }), "type shortcut");
+    snap = await snapshot(task);
+    ref = refFor(snap.ariaTree, "Shortcut Target");
+    okPayload(await act({ task, action: "press", ref, key: "Control+A" }), "press Control+A");
+    const afterShortcut = await evalInPage("/forms.html?case=4", `window.__lastKey`);
+    assert.equal(afterShortcut.ctrlKey, true, "Control+A keydown must carry ctrlKey");
+    assert.equal(String(afterShortcut.key).toLowerCase(), "a");
+    okPayload(await act({ task, action: "press", ref, key: "b" }), "press plain b");
+    const afterPlain = await evalInPage("/forms.html?case=4", `window.__lastKey`);
+    assert.equal(afterPlain.ctrlKey, false, "modifier Control must be released after press Control+A");
+    assert.equal(afterPlain.metaKey, false);
+    assert.equal(afterPlain.altKey, false);
+    assert.equal(afterPlain.shiftKey, false);
+    assert.equal(await evalInPage("/forms.html?case=4", `document.getElementById('shortcut-input').value`), "b", "selected text replaced by plain key");
+    await closeTask(task);
+    console.log("CASE 4 PASS press");
+  });
+
+  // ================================================================ 5. navigate
+  await t.test("5. mybrowser_act navigate: own group works, shared cross-origin origin_locked, javascript: url_blocked", async () => {
+    const { task } = await openOwnTask("/page1.html");
+    let snap = await snapshot(task);
+    assert.match(snap.ariaTree, /Page One/);
+    const nav = okPayload(await act({ task, action: "navigate", url: `${fixture.origin}/page2.html` }), "navigate own");
+    assert.equal(nav.ok, true);
+    assert.equal(nav.navigated, true);
+    snap = await snapshot(task);
+    assert.match(snap.ariaTree, /Page Two/);
+    assert.match(snap.ariaTree, /second page navigated/);
+    // javascript: is blocked everywhere.
+    const jsBlocked = errPayload(await act({ task, action: "navigate", url: "javascript:alert(1)" }), "javascript url");
+    assert.equal(jsBlocked.code, "url_blocked");
+    // Shared task locked to another origin: bridge refuses with origin_locked.
+    const shared = tasks.createShared({ deviceId, botSlug: "max", tabId: 987654, origin: fixture.origin });
+    assert.equal(shared.ok, true);
+    if (!shared.ok) throw new Error("shared task creation failed");
+    const cross = errPayload(await act({ task: shared.task.taskId, action: "navigate", url: "https://other.example/" }), "shared cross-origin");
+    assert.equal(cross.code, "origin_locked");
+    assert.match(cross.message, /locked/i);
+    tasks.endTask(shared.task.taskId, "bot_closed");
+    await closeTask(task);
+    console.log("CASE 5 PASS navigate");
+  });
+
+  // ================================================================ 6. screenshot
+  await t.test("6. mybrowser_screenshot: viewport and fullPage return a valid image under the 2 MB cap", async () => {
+    const { task } = await openOwnTask("/screenshot.html");
+    const shot = await timed("mybrowser_screenshot:viewport", () => callTool("mybrowser_screenshot", { task }));
+    const payload = okPayload(shot, "screenshot viewport");
+    assert.equal(payload.format, "png");
+    assert.ok(payload.bytes > 1000 && payload.bytes <= 2 * 1024 * 1024);
+    const imagePart = shot.content.find((c: any) => c.type === "image");
+    assert.ok(imagePart, "screenshot must include an MCP image part");
+    assert.equal(imagePart.mimeType, payload.format === "png" ? "image/png" : "image/jpeg");
+    const imageBytes = Buffer.from(imagePart.data, "base64");
+    assert.ok(imageBytes.length > 1000);
+    assert.equal(imageBytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a", "PNG magic");
+    // fullPage on a noisy tall page exceeds 2 MB as PNG -> compressed to JPEG or clipped with notice.
+    okPayload(await act({ task, action: "navigate", url: `${fixture.origin}/tall.html` }), "navigate tall");
+    const full = await timed("mybrowser_screenshot:fullPage", () => callTool("mybrowser_screenshot", { task, fullPage: true }));
+    const fullPayload = okPayload(full, "screenshot fullPage");
+    assert.ok(fullPayload.bytes > 1000 && fullPayload.bytes <= 2 * 1024 * 1024, `bytes ${fullPayload.bytes}`);
+    assert.ok(["png", "jpeg"].includes(fullPayload.format));
+    if (fullPayload.format === "jpeg" || fullPayload.truncated) {
+      assert.equal(typeof fullPayload.truncatedNotice, "string");
+      assert.ok(String(fullPayload.truncatedNotice).length > 10);
+    }
+    const fullImage = full.content.find((c: any) => c.type === "image");
+    assert.ok(fullImage);
+    assert.equal(Buffer.from(fullImage.data, "base64").length, fullPayload.bytes);
+    await closeTask(task);
+    console.log("CASE 6 PASS screenshot", JSON.stringify({ viewportBytes: payload.bytes, fullBytes: fullPayload.bytes, fullFormat: fullPayload.format, truncated: Boolean(fullPayload.truncated) }));
+  });
+
+  // ================================================================ 7. open waits load
+  await t.test("7. mybrowser_open (own group): creates tab in Tab Group, waits load, immediate snapshot sees real content and click works", async () => {
+    const opened = await openOwnTask("/open-ready.html");
+    const snap = await snapshot(opened.task); // no sleep: open must have waited for initial load
+    assert.match(snap.ariaTree, /Open Page Ready/);
+    assert.equal(snap.url.endsWith("/open-ready.html"), true, `immediate snapshot url=${snap.url}`);
+    const tabInfo = await evalPanel(`chrome.tabs.get(${opened.tab}).then(async t => { let g=null; try { g=await chrome.tabGroups.get(t.groupId); } catch {} return {groupId:t.groupId, url:t.url, title:g?.title||null}; })`);
+    assert.equal(typeof tabInfo.groupId, "number");
+    assert.ok(tabInfo.groupId >= 0, "tab must be in a Tab Group");
+    assert.match(String(tabInfo.title || ""), /max/i);
+    assert.equal(tabInfo.url.endsWith("/open-ready.html"), true);
+    const ref = refFor(snap.ariaTree, "Open Action");
+    okPayload(await act({ task: opened.task, action: "click", ref, snapshotId: snap.snapshotId }), "click open action");
+    const after = await snapshot(opened.task);
+    assert.match(after.ariaTree, /open-clicked/);
+    await closeTask(opened.task);
+    console.log("CASE 7 PASS open+immediate snapshot");
+  });
+
+  // ================================================================ 8. iframe
+  await t.test("8. iframe (same-origin): snapshot includes f1eN refs; click + type inside iframe mutate its DOM", async () => {
+    const { task } = await openOwnTask("/iframe.html");
+    const snap = await snapshot(task);
+    assert.match(snap.ariaTree, /Iframe Host/);
+    const frameButtonRef = refFor(snap.ariaTree, "Frame Button");
+    assert.match(frameButtonRef, /^f\d+e\d+$/, "iframe refs use f1eN form");
+    const frameInputRef = refFor(snap.ariaTree, "Frame Name");
+    assert.match(frameInputRef, /^f\d+e\d+$/);
+    okPayload(await act({ task, action: "click", ref: frameButtonRef, snapshotId: snap.snapshotId }), "click inside iframe");
+    okPayload(await act({ task, action: "type", ref: frameInputRef, text: "inside frame", snapshotId: snap.snapshotId }), "type inside iframe");
+    const frameDom = await waitFor("iframe DOM mutated", async () => {
+      const state = await evalInPage("/iframe.html", `(() => { const d=document.getElementById('frame').contentDocument; return {status:d?.getElementById('frame-status')?.textContent, typed:d?.getElementById('frame-typed')?.textContent, input:d?.getElementById('frame-input')?.value}; })()`);
+      return state.status === "frame-clicked" && state.typed === "inside frame" ? state : null;
+    }, 5000);
+    assert.equal(frameDom.input, "inside frame");
+    const snap2 = await snapshot(task);
+    assert.match(snap2.ariaTree, /frame-clicked/);
+    await closeTask(task);
+    console.log("CASE 8 PASS iframe", frameButtonRef, frameInputRef);
+  });
+
+  // ================================================================ 9. shadow DOM
+  await t.test("9. Shadow DOM: button inside open Shadow Root appears in snapshot and clicks", async () => {
+    const { task } = await openOwnTask("/shadow.html");
+    const snap = await snapshot(task);
+    assert.match(snap.ariaTree, /Shadow text/);
+    const ref = refFor(snap.ariaTree, "Shadow Button");
+    okPayload(await act({ task, action: "click", ref, snapshotId: snap.snapshotId }), "click shadow button");
+    const out = await waitFor("shadow DOM mutated", async () => {
+      const v = await evalInPage("/shadow.html", `document.getElementById('shadow-host').shadowRoot.getElementById('shadow-out').textContent`);
+      return v === "shadow-clicked" ? v : null;
+    }, 5000);
+    assert.equal(out, "shadow-clicked");
+    const snap2 = await snapshot(task);
+    assert.match(snap2.ariaTree, /shadow-clicked/);
+    await closeTask(task);
+    console.log("CASE 9 PASS shadow DOM");
+  });
+
+  // ================================================================ 10. dialogs
+  await t.test("10. JS dialogs (confirm + prompt): dialogOpened without hang, snapshot pendingDialog, dialog action resolves", async () => {
+    const { task } = await openOwnTask("/dialogs.html");
+    let snap = await snapshot(task);
+    // --- confirm
+    let ref = refFor(snap.ariaTree, "Trigger Choice");
+    const clickStarted = performance.now();
+    const confirmClick = okPayload(await act({ task, action: "click", ref, snapshotId: snap.snapshotId, timeoutMs: 8000 }), "click confirm");
+    const confirmElapsed = performance.now() - clickStarted;
+    assert.ok(confirmClick.ok, "click returns ok with dialogOpened");
+    assert.equal(confirmClick.dialogOpened?.type, "confirm");
+    assert.equal(confirmClick.dialogOpened?.message, "Proceed with dialog?");
+    assert.ok(confirmElapsed < 4000, `click must not hang until timeout (took ${Math.round(confirmElapsed)}ms)`);
+    const pendingSnap = await timed("mybrowser_snapshot:dialog", () => callTool("mybrowser_snapshot", { task }));
+    const pendingPayload = okPayload(pendingSnap, "snapshot pending dialog");
+    assert.equal(pendingPayload.pendingDialog?.type, "confirm");
+    assert.equal(pendingPayload.pendingDialog?.message, "Proceed with dialog?");
+    // Another action while blocked by dialog is refused cleanly.
+    const blocked = errPayload(await act({ task, action: "click", ref }), "click while dialog open");
+    assert.equal(blocked.code, "blocked_by_dialog");
+    const accepted = okPayload(await act({ task, action: "dialog", accept: true }), "accept confirm");
+    assert.equal(accepted.ok, true);
+    assert.equal(accepted.accepted, true);
+    await waitFor("confirm DOM updated", async () => {
+      const s = await snapshot(task);
+      return s.ariaTree.includes("accepted") && s.pendingDialog === null ? s : null;
+    }, 5000);
+    // --- prompt
+    snap = await snapshot(task);
+    ref = refFor(snap.ariaTree, "Trigger Prompt");
+    const promptClick = okPayload(await act({ task, action: "click", ref, snapshotId: snap.snapshotId, timeoutMs: 8000 }), "click prompt");
+    assert.equal(promptClick.dialogOpened?.type, "prompt");
+    assert.equal(promptClick.dialogOpened?.message, "Your name?");
+    assert.equal(promptClick.dialogOpened?.defaultValue, "default-name");
+    const pendingPrompt = await snapshot(task);
+    assert.equal(pendingPrompt.pendingDialog?.type, "prompt");
+    const promptAccepted = okPayload(await act({ task, action: "dialog", accept: true, promptText: "Dex" }), "accept prompt");
+    assert.equal(promptAccepted.accepted, true);
+    const afterPrompt = await waitFor("prompt DOM updated", async () => {
+      const s = await snapshot(task);
+      return s.ariaTree.includes("Dex") && s.pendingDialog === null ? s : null;
+    }, 5000);
+    assert.match(afterPrompt.ariaTree, /Dex/);
+    // Page is interactive again after the dialog.
+    const afterRef = refFor(afterPrompt.ariaTree, "After Dialog");
+    okPayload(await act({ task, action: "click", ref: afterRef, snapshotId: afterPrompt.snapshotId }), "click after dialog");
+    const finalSnap = await snapshot(task);
+    assert.match(finalSnap.ariaTree, /after-clicked/);
+    await closeTask(task);
+    console.log("CASE 10 PASS dialogs", `confirm click ${Math.round(confirmElapsed)}ms`);
+  });
+
+  // ================================================================ 11. isolation + security + stop all
+  await t.test("11. isolation & security: foreign tab invisible, invalid_arguments, Stop all detaches debugger immediately", async () => {
+    const { task, tab } = await openOwnTask("/isolation.html");
+    const snap = await snapshot(task);
+    assert.match(snap.ariaTree, /TASK_TAB_CONTENT/);
+    // A second, non-shared tab in the same browser must be invisible to this task's playwright-core connection.
+    const otherTarget = await cdp!.send("Target.createTarget", { url: `${fixture.origin}/secret.html` });
+    await waitFor("secret tab loaded", async () => {
+      const targets = await cdp!.targets();
+      return targets.some((x) => x.type === "page" && String(x.url || "").endsWith("/secret.html"));
+    }, 5000);
+    const visiblePages = hands.debugTaskPages(task);
+    assert.equal(visiblePages.some((p) => p.url.includes("/secret.html")), false, `foreign tab leaked: ${JSON.stringify(visiblePages)}`);
+    assert.equal(visiblePages.some((p) => p.url.includes("/isolation.html")), true);
+    const snapIso = await snapshot(task);
+    assert.equal(snapIso.ariaTree.includes("OTHER_TAB_SECRET"), false);
+    await cdp!.send("Target.closeTarget", { targetId: otherTarget.targetId });
+    // mybrowser_act without ref -> clear invalid_arguments (never a cdp_error / operation_not_allowed).
+    const missingRef = errPayload(await act({ task, action: "click" }), "click without ref");
+    assert.equal(missingRef.code, "invalid_arguments");
+    assert.match(missingRef.message, /ref/i);
+    const badRef = errPayload(await act({ task, action: "click", ref: "not-a-ref" }), "click bad ref");
+    assert.equal(badRef.code, "invalid_arguments");
+    // Direct CDP policy enforcement in the REAL running MV3 service worker:
+    // Storage.getCookies, Network.getAllCookies, Target.getTargets and foreign sessionId MUST be denied.
+    const liveTask = tasks.get(task)!;
+    const probeDenied = (method: string, sessionId?: string) => new Promise<any>((resolve, reject) => {
+      const cdpId = `probe_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+      const prev = (wsServer as any).cdpHandlers;
+      const origOnResult = prev.onResult;
+      const timer = setTimeout(() => { prev.onResult = origOnResult; reject(new Error(`timeout probing ${method}`)); }, 3000);
+      prev.onResult = (devId: string, msg: any) => {
+        if (msg.cdpId === cdpId) {
+          clearTimeout(timer);
+          prev.onResult = origOnResult;
+          resolve(msg);
+          return;
+        }
+        origOnResult?.(devId, msg);
+      };
+      wsServer.sendCdp(liveTask.deviceId, {
+        type: "cdp.send", cdpId, taskId: task, epoch: liveTask.epoch, method, params: {},
+        ...(sessionId ? { sessionId } : {}),
+      });
+    });
+    for (const [method, sid] of [
+      ["Storage.getCookies", undefined],
+      ["Storage.getCookies", `tb-tab-${tab}`],
+      ["Network.getAllCookies", `tb-tab-${tab}`],
+      ["Target.getTargets", undefined],
+      ["Page.getFrameTree", "tb-tab-999999999"],
+    ] as const) {
+      const res = await probeDenied(method, sid);
+      assert.equal(res.ok, false, `SW must deny ${method} (session=${sid ?? "root"})`);
+      assert.equal(res.error?.code, "operation_not_allowed", `expected operation_not_allowed for ${method}`);
+    }
+    // Real page still works.
+    okPayload(await act({ task, action: "click", ref: refFor(snapIso.ariaTree, "Isolation Button"), snapshotId: snapIso.snapshotId }), "click isolation");
+    const beforeStop = await swState();
+    assert.ok(beforeStop.tasks.some((x: any) => x.taskId === task), "task should be live before Stop all");
+    assert.ok(beforeStop.attachedTabIds.includes(tab), "debugger should be attached before Stop all");
+    assert.equal(relay.hasSession(task), true);
+    // Stop all from the real extension panel message path.
+    const stopResult = await evalPanel(`chrome.runtime.sendMessage({type:"stopAll"})`);
+    assert.equal(stopResult?.ok, true);
+    await waitFor("Stop all detached debuggers", async () => {
+      const s = await swState();
+      return Array.isArray(s.attachedTabIds) && s.attachedTabIds.length === 0 && s.tasks.length === 0 ? s : null;
+    }, 3000);
+    await waitFor("relay/playwright session closed after Stop all", () => (relay.hasSession(task) ? null : true), 3000);
+    await waitFor("playwright browser dropped after Stop all", () => (hands.debugTaskPages(task).length === 0 ? true : null), 3000);
+    const afterStop = errPayload(await callTool("mybrowser_snapshot", { task }), "snapshot after stop all");
+    assert.equal(afterStop.code, "task_ended");
+    console.log("CASE 11 PASS isolation+stop all");
+  });
+
+  // ---------------------------------------------------------------- timing summary (p50)
+  const summary: Record<string, { n: number; min: number; p50: number; max: number }> = {};
+  for (const [label, values] of Object.entries(timings)) {
+    const sorted = [...values].sort((a, b) => a - b);
+    const p50 = sorted[Math.floor((sorted.length - 1) / 2)]!;
+    summary[label] = { n: sorted.length, min: sorted[0]!, p50, max: sorted[sorted.length - 1]! };
+  }
+  console.log("E2E_TIMINGS " + JSON.stringify(summary));
+});

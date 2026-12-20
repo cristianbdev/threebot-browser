@@ -56,6 +56,16 @@ interface PendingRequest {
 
 const SLUG_RE = /^[a-z0-9._-]+$/i;
 
+/** Hooks for the B1 CDP relay + playwright-core executor (registered after construction). */
+export interface CdpBridgeHandlers {
+  onResult?: (deviceId: string, msg: Record<string, any>) => void;
+  onEvent?: (deviceId: string, msg: Record<string, any>) => void;
+  onDetach?: (deviceId: string, msg: Record<string, any>) => void;
+  onTaskEnded?: (deviceId: string, taskId: string, reason: string) => void;
+  onTaskIdle?: (deviceId: string, taskId: string) => void;
+  onDeviceOffline?: (deviceId: string) => void;
+}
+
 export class ExtensionWsServer {
   private server: http.Server;
   private wss: WebSocketServer;
@@ -65,6 +75,11 @@ export class ExtensionWsServer {
   private opts: WsServerOptions;
   private pingTimer: NodeJS.Timeout | null = null;
   private sweepTimer: NodeJS.Timeout | null = null;
+  private cdpHandlers: CdpBridgeHandlers = {};
+
+  setCdpHandlers(handlers: CdpBridgeHandlers): void {
+    this.cdpHandlers = { ...this.cdpHandlers, ...handlers };
+  }
 
   constructor(opts: WsServerOptions) {
     this.opts = opts;
@@ -137,6 +152,7 @@ export class ExtensionWsServer {
 
     this.sweepTimer = setInterval(() => {
       for (const rec of this.opts.tasks.sweepIdle()) {
+        this.cdpHandlers.onTaskIdle?.(rec.deviceId, rec.taskId);
         const conn = this.connected.get(rec.deviceId);
         if (conn?.ws.readyState === conn.ws.OPEN) {
           this.sendJson(conn.ws, { v: PROTOCOL_VERSION, type: "task.update", task: this.opts.tasks.toSummary(rec) });
@@ -248,6 +264,7 @@ export class ExtensionWsServer {
       });
     }
     this.opts.tasks.revokeAllForDevice(deviceId);
+    for (const summary of affected) this.cdpHandlers.onTaskEnded?.(deviceId, summary.taskId, "device_revoked");
     this.deviceBots.delete(deviceId);
   }
 
@@ -261,7 +278,20 @@ export class ExtensionWsServer {
         taskId: rec.taskId,
         reason,
       });
+      this.cdpHandlers.onTaskEnded?.(rec.deviceId, rec.taskId, reason);
     }
+  }
+
+  /**
+   * B1: send a task-scoped CDP relay message (cdp.send / cdp.detach) to an extension.
+   * Requires the browser scope and a live connection; returns false if not delivered.
+   */
+  sendCdp(deviceId: string, payload: Record<string, unknown>): boolean {
+    if (!this.hasBrowserScope(deviceId)) return false;
+    const conn = this.connected.get(deviceId);
+    if (!conn || conn.ws.readyState !== conn.ws.OPEN) return false;
+    this.sendJson(conn.ws, { v: PROTOCOL_VERSION, ...payload });
+    return true;
   }
 
   /** Correlated bridge -> extension request (task.create / task.createShared / cmd). */
@@ -313,6 +343,7 @@ export class ExtensionWsServer {
     this.connected.delete(deviceId);
     this.deviceBots.delete(deviceId);
     this.opts.tasks.markDeviceOffline(deviceId);
+    this.cdpHandlers.onDeviceOffline?.(deviceId);
   }
 
   private applyDeviceBots(deviceId: string, enabled: string[]): void {
@@ -326,7 +357,11 @@ export class ExtensionWsServer {
     this.deviceBots.set(deviceId, next);
     // Bots the human disabled in the extension end here even if a task.update races behind.
     for (const slug of prev) {
-      if (!next.has(slug)) this.opts.tasks.endAllForBot(slug, "bot_disabled");
+      if (!next.has(slug)) {
+        const records = this.opts.tasks.recordsForBot(slug);
+        this.opts.tasks.endAllForBot(slug, "bot_disabled");
+        for (const rec of records) this.cdpHandlers.onTaskEnded?.(rec.deviceId, rec.taskId, "bot_disabled");
+      }
     }
     this.opts.store?.appendAudit({ event: "device.bots", deviceId, outcome: "ok", detail: [...next].join(",") });
   }
@@ -340,6 +375,15 @@ export class ExtensionWsServer {
       }
     }, this.opts.helloTimeoutMs ?? HELLO_TIMEOUT_MS);
     helloTimer.unref();
+
+    ws.on("error", (err) => {
+      this.opts.store?.appendAudit({
+        event: "ws.error",
+        ...(authedDeviceId ? { deviceId: authedDeviceId } : {}),
+        outcome: "error",
+        detail: String((err as Error)?.message || err).slice(0, 160),
+      });
+    });
 
     ws.on("message", (raw) => {
       let msg: unknown;
@@ -435,6 +479,19 @@ export class ExtensionWsServer {
       }
       if (msg.type === "pong") return;
 
+      if (msg.type === "cdp.result") {
+        this.cdpHandlers.onResult?.(deviceId, msg as Record<string, any>);
+        return;
+      }
+      if (msg.type === "cdp.event") {
+        this.cdpHandlers.onEvent?.(deviceId, msg as Record<string, any>);
+        return;
+      }
+      if (msg.type === "cdp.detach") {
+        this.cdpHandlers.onDetach?.(deviceId, msg as Record<string, any>);
+        return;
+      }
+
       if (msg.type === "device.bots") {
         const enabled = Array.isArray(msg.enabled)
           ? msg.enabled.filter((s): s is string => typeof s === "string" && SLUG_RE.test(s) && s.length <= 64)
@@ -469,6 +526,9 @@ export class ExtensionWsServer {
             event: "task.update", deviceId, botSlug: updated.botSlug, outcome: "ok",
             detail: `${updated.state}:e${updated.epoch}`,
           });
+          if (updated.state === "ended") {
+            this.cdpHandlers.onTaskEnded?.(deviceId, updated.taskId, updated.endReason ?? "ended");
+          }
         }
         return;
       }

@@ -37,15 +37,8 @@ globalThis.chrome = {
   debugger: {
     onDetach: ev("debugger.onDetach"), onEvent: ev("debugger.onEvent"),
     attach: async () => {}, detach: async () => {}, getTargets: async () => [],
-    sendCommand: async (_t, method, params) => {
+    sendCommand: async (_t, method) => {
       cdpCalls.push(method);
-      if (method === "Accessibility.getFullAXTree") return { nodes: [
-        { nodeId: "1", role: { value: "RootWebArea" }, name: { value: "Cart" }, childIds: ["2", "3"] },
-        { nodeId: "2", role: { value: "textbox" }, name: { value: "Amount" }, backendDOMNodeId: 21, childIds: [] },
-        { nodeId: "3", role: { value: "button" }, name: { value: "Go" }, backendDOMNodeId: 22, childIds: [] },
-      ] };
-      if (method === "DOM.describeNode") return { node: { nodeName: "INPUT", attributes: ["type", "text", "name", "amount"] } };
-      if (method === "DOM.getBoxModel") return { content: [0, 0, 10, 0, 10, 10, 0, 10] };
       return {};
     },
   },
@@ -121,44 +114,55 @@ if (which === "coldstop") {
     }],
   });
   await sleep(10);
-  FakeWS.last.deliver({ type: "cmd", id: "c1", cmd: { taskId: SHARED.taskId, epoch: 1, op: "snapshot", args: {} } });
-  await sleep(50);
-  const snap = results().find((r) => r.id === "c1");
+  const cdpResults = () => sent.filter((m) => m.type === "cdp.result");
 
   if (which === "lockedorigin_snapshot") {
-    console.log(snap?.ok
-      ? `REPRODUCED: tab on ${tabUrl} (locked ${SHARED.lockedOrigin}); snapshot ok url=${snap.data.url}`
-      : `NOT_REPRODUCED: ${JSON.stringify(snap?.error)}`);
+    // B1: in a shared task whose tab moved away from lockedOrigin, confirm/CDP must fail and end the task.
+    FakeWS.last.deliver({
+      type: "cmd", id: "c1",
+      cmd: { taskId: SHARED.taskId, epoch: 1, op: "confirm", args: { tabId: 7, actionLabel: "leer" } },
+    });
+    await sleep(60);
+    const r = results().find((x) => x.id === "c1");
+    console.log(r?.ok
+      ? `REPRODUCED: tab on ${tabUrl} (locked ${SHARED.lockedOrigin}) allowed`
+      : `NOT_REPRODUCED: ${JSON.stringify(r?.error)}`);
   } else if (which === "lockedorigin_act") {
     tabUrl = "https://bank.example/account";
-    FakeWS.last.deliver({ type: "cmd", id: "c2", cmd: { taskId: SHARED.taskId, epoch: 1, op: "act", args: { action: "click", ref: "e3", snapshotId: snap.data.snapshotId } } });
+    FakeWS.last.deliver({
+      type: "cdp.send", cdpId: "cdp1", taskId: SHARED.taskId, epoch: 1,
+      sessionId: "tb-tab-7", method: "Page.navigate", params: { url: "https://bank.example/account" },
+    });
+    FakeWS.last.deliver({
+      type: "cmd", id: "c2",
+      cmd: { taskId: SHARED.taskId, epoch: 1, op: "confirm", args: { tabId: 7, actionLabel: "hacer clic" } },
+    });
     await sleep(150);
+    const cdpR = cdpResults().find((x) => x.cdpId === "cdp1");
     const r = results().find((x) => x.id === "c2");
     const stored = storageSession.tbTasks[SHARED.taskId];
-    console.log(r?.ok || stored.state !== "ended"
-      ? `REPRODUCED: act ok=${r?.ok} taskState=${stored.state}`
-      : `NOT_REPRODUCED: act error=${JSON.stringify(r?.error)} reason=${stored.endReason}`);
-  } else if (!snap?.ok) {
-    console.log(`REPRODUCED: snapshot itself failed: ${JSON.stringify(snap?.error)}`);
+    console.log(cdpR?.ok || r?.ok || stored.state !== "ended"
+      ? `REPRODUCED: cdpOk=${cdpR?.ok} cmdOk=${r?.ok} taskState=${stored.state}`
+      : `NOT_REPRODUCED: cdpErr=${JSON.stringify(cdpR?.error)} cmdErr=${JSON.stringify(r?.error)} reason=${stored.endReason}`);
   } else if (which === "sensitive_navigate") {
-    FakeWS.last.deliver({ type: "cmd", id: "c2", cmd: { taskId: SHARED.taskId, epoch: 1, op: "act", args: { action: "navigate", value: "https://shop.example/checkout" } } });
-    await sleep(400);
-    const navigated = cdpCalls.includes("Page.navigate");
-    console.log(navigated && !confirmAsked()
-      ? "REPRODUCED: navigate on sensitive domain executed without confirmation"
-      : `NOT_REPRODUCED: confirmAsked=${confirmAsked()} navigated=${navigated}`);
+    FakeWS.last.deliver({
+      type: "cmd", id: "c2",
+      cmd: { taskId: SHARED.taskId, epoch: 1, op: "confirm", args: { tabId: 7, targetUrl: "https://shop.example/checkout", actionLabel: "navegar a shop.example" } },
+    });
+    await sleep(200);
+    console.log(!confirmAsked()
+      ? "REPRODUCED: navigate on sensitive domain did not ask for confirmation"
+      : `NOT_REPRODUCED: confirmAsked=${confirmAsked()}`);
   } else {
-    const ref = which === "sensitive_press" ? "e3" : "e2";
-    const action = which === "sensitive_press"
-      ? { action: "press", ref, key: "Enter", snapshotId: snap.data.snapshotId }
-      : { action: "type", ref, value: "9999", snapshotId: snap.data.snapshotId };
-    FakeWS.last.deliver({ type: "cmd", id: "c2", cmd: { taskId: SHARED.taskId, epoch: 1, op: "act", args: action } });
-    await sleep(400);
-    const r = results().find((x) => x.id === "c2");
-    const mutated = cdpCalls.some((m) => m === "Input.insertText" || m === "Input.dispatchKeyEvent");
-    console.log(r?.ok && !confirmAsked()
-      ? `REPRODUCED: ${action.action} on sensitive domain shop.example executed without confirmation (CDP: ${cdpCalls.filter((m) => m.startsWith("Input.")).join(",")})`
-      : `NOT_REPRODUCED: result=${JSON.stringify(r)} confirmAsked=${confirmAsked()} mutated=${mutated}`);
+    const label = which === "sensitive_press" ? "pulsar Enter en «Go»" : "escribir en «Amount»";
+    FakeWS.last.deliver({
+      type: "cmd", id: "c2",
+      cmd: { taskId: SHARED.taskId, epoch: 1, op: "confirm", args: { tabId: 7, actionLabel: label } },
+    });
+    await sleep(200);
+    console.log(!confirmAsked()
+      ? `REPRODUCED: ${which} on sensitive domain shop.example did not ask for confirmation`
+      : `NOT_REPRODUCED: confirmAsked=${confirmAsked()}`);
   }
 }
 process.exit(0);

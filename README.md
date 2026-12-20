@@ -13,9 +13,9 @@ active-tab authority, one-shot confirmations, Stop/Stop all, and a 3+1-part diag
 
 - `shared/browser-protocol.mts` — zero-dependency v2 protocol (tasks, the single `browser` scope, typed errors), hard scheme denylist, and sanitization helpers. There is no chat relay anymore.
 - `bridge/core/` — pure logic (`devices.mts` pairing with TTL flags, `tasks.mts`, `tools.mts` for `mybrowser_*`).
-- `bridge/adapters/` — standalone adapters (`ws-server.mts`, loopback-only `mcp-http.mts`, Unix-socket `admin-socket.mts`, 0600 `store-json.mts`).
-- `extension/` — MV3 extension: service worker under `src/sw/` (closed CDP allowlist, DNR rule, shared-tab authority) and the lightweight React panel under `src/panel/` (iframe + pure `embedBridge.ts`). Build with `npm --prefix extension run build` → `extension/dist/` (load that folder unpacked).
-- `test/` — Node native test suite (`npm test`).
+- `bridge/adapters/` — standalone adapters (`ws-server.mts`, `cdp-relay.mts`, `pw-executor.mts` powered by `playwright-core@1.66.1`, loopback-only `mcp-http.mts`, Unix-socket `admin-socket.mts`, 0600 `store-json.mts`).
+- `extension/` — MV3 extension: service worker under `src/sw/` (strict task-scoped CDP relay `cdp-policy.js`, DNR rule, shared-tab authority) and the lightweight React panel under `src/panel/` (iframe + pure `embedBridge.ts`). Build with `npm --prefix extension run build` → `extension/dist/` (load that folder unpacked).
+- `test/` — Node native test suite (`npm test`) and real Chromium headless E2E smoke suite (`npm run test:e2e`).
 
 ## Run
 
@@ -26,7 +26,7 @@ active-tab authority, one-shot confirmations, Stop/Stop all, and a 3+1-part diag
 - Enable a bot for MCP: `node bridge/cli.mts bots enable <slug>`
 - Check health & security invariants: `node bridge/cli.mts doctor`
 - Build the extension: `npm --prefix extension run build`, then load `extension/dist/` unpacked
-- Run tests: `npm test`
+- Run tests: `npm test` (unit/policy/bridge) and `npm run test:e2e` (real Chromium headless hands smoke suite)
 
 State lives in `$XDG_STATE_HOME/threebot-browser` (fallback `~/.local/state/threebot-browser`, dir `0700`, files `0600`); the admin socket is `$XDG_RUNTIME_DIR/threebot-browser/admin.sock` (`0600`). Override both with `THREEBOT_BROWSER_DATA_DIR` / `THREEBOT_BROWSER_ADMIN_SOCK` (tests do).
 
@@ -114,11 +114,35 @@ TB_SPIKE_THREEBOT_ORIGIN=http://localhost:4310 TB_SPIKE_BRIDGE_WS_ORIGIN=ws://lo
 This appends those origins to `host_permissions` and `externally_connectable.matches` in
 `dist/manifest.json`. Never point a production build at a spike origin.
 
-## Security invariants (unchanged by Embed v3)
+## Hybrid automation engine (Option B1 — `playwright-core` over scoped CDP relay)
+
+Browser actions (`mybrowser_snapshot`, `mybrowser_act`, `mybrowser_screenshot`) run via
+**`playwright-core@1.66.1`** (`Apache-2.0`, zero transitive npm dependencies, zero bundled
+browser binaries) on the HP bridge, connected over an isolated per-task loopback CDP WebSocket
+relay (`cdp-relay.mts`) tunneled through the authenticated WSS link to the extension's
+`chrome.debugger` session (`sw.js` + `cdp-policy.js`):
+
+- **Why hybrid instead of hand-rolled CDP:** Playwright's `page.ariaSnapshot({ mode: 'ai' })`
+  and `page.getByRef('eN' | 'f1eN')` provide battle-tested actionability (visibility, scroll,
+  fixed-header occlusion checks, hover menus, multi-line inline links, React/Vue/`contenteditable`
+  inputs, Shadow DOM, same-origin/OOPIF iframes, and non-hanging JS dialog handling via
+  `mybrowser_act { action: "dialog", accept, promptText? }`).
+- **No `eval` exposed to the LLM:** MCP exposes only structured ref-based actions (`click`,
+  `type` with `clear: true|false`, `press`, `hover`, `select`, `scroll`, `navigate`, `dialog`).
+  Playwright's internal locator/actionability checks run exclusively in its isolated utility world.
+- **Strict per-task CDP boundary (three-layer enforcement):** both the bridge relay and the
+  extension (`cdp-policy.js` + `cdp-engine.js`) deny all browser-level cookie/storage/permission
+  and cross-tab discovery methods (`Storage.*`, `Network.getAllCookies`, `Network.getCookies`,
+  `Network.setCookie*`, `Browser.grantPermissions`, `Target.getTargets`, `Target.attachToTarget`,
+  `Target.createBrowserContext`, `Fetch.*`, etc.) and reject any `sessionId` not owned by the
+  task. Root commands are answered strictly from a tiny synthetic allowlist — closing the
+  sessionless-command cookie leak present in generic CDP relays.
+
+## Security invariants (unchanged by Embed v3 / B1)
 
 - Engine stays audited: `tasks.mts`/`tools.mts`, the six `mybrowser_*` tools, Unix-socket
-  admin (0600, Host/content-type checked), frozen CDP allowlist, 1-to-1 confirmations with
-  deny-on-timeout, 120 s idle detach, Stop/Stop all.
+  admin (0600, Host/content-type checked), strict task-scoped CDP policy (`cdp-policy.js`),
+  1-to-1 confirmations with deny-on-timeout, 120 s idle detach, Stop/Stop all.
 - `sensitiveDomains: []` and `blockedDomains: []` by default — empty means no extra
   per-domain rules; the hard scheme denylist (`chrome:`, `brave:`, `edge:`, `file:`, …)
   always applies.

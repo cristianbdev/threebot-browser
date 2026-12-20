@@ -80,19 +80,10 @@ class FakeExtension {
         }));
         return;
       }
-      if (cmd.op === "snapshot") {
-        this.reply(msg.id, {
-          snapshotId: "snap1", url: "https://example.com/", title_untrusted: "Example",
-          tree: [{ ref: "e1", role: "link", name: "Example" }],
-        });
-      } else if (cmd.op === "act") {
-        this.reply(msg.id, { ok: true, url: "https://example.com/next", navigated: cmd.args?.action === "navigate" });
-      } else if (cmd.op === "close") {
-        this.reply(msg.id, { ok: true });
+      if (cmd.op === "confirm" || cmd.op === "sensitiveCheck" || cmd.op === "close") {
+        this.reply(msg.id, { ok: true, sensitive: false });
       } else if (cmd.op === "openTab") {
         this.reply(msg.id, { ok: true, tabId: 12 });
-      } else if (cmd.op === "screenshot") {
-        this.reply(msg.id, { pngBase64: "iVBORw0KGgo=", host: "example.com" });
       }
     }
   }
@@ -118,7 +109,31 @@ test("vertical slice e2e: mybrowser_open -> snapshot -> act -> screenshot -> clo
   const tasks = new TaskManager();
   const bots = new InMemoryBotRegistry([], (list) => store.saveBots(list));
   const wsServer = new ExtensionWsServer({ port: 0, threebotUrl: "https://example.ts.net:10005/", devices, tasks, store });
-  const tools = new ToolExecutor({ tasks, wsServer, store });
+  const stubHands = {
+    snapshot: async (gated: { taskId: string; deviceId: string; epoch: number }) => {
+      const r = await wsServer.request(gated.deviceId, "cmd", { cmd: { taskId: gated.taskId, epoch: gated.epoch, op: "confirm", args: {} } });
+      if (!r.ok) return { ok: false as const, error: r.error };
+      return {
+        ok: true as const,
+        payload: {
+          taskId: gated.taskId, snapshotId: "snap1", url: "https://example.com/",
+          title: "Example", untrusted: true, ariaTree: '- link "Example" [ref=e1]', pendingDialog: null,
+        },
+      };
+    },
+    act: async (gated: { taskId: string; deviceId: string; epoch: number }, args: Record<string, unknown>) => {
+      const r = await wsServer.request(gated.deviceId, "cmd", { cmd: { taskId: gated.taskId, epoch: gated.epoch, op: "confirm", args } });
+      if (!r.ok) return { ok: false as const, error: r.error };
+      return { ok: true as const, payload: { ok: true, url: "https://example.com/next", navigated: args.action === "navigate" } };
+    },
+    screenshot: async (gated: { taskId: string; deviceId: string; epoch: number }) => {
+      const r = await wsServer.request(gated.deviceId, "cmd", { cmd: { taskId: gated.taskId, epoch: gated.epoch, op: "sensitiveCheck", args: { url: "https://example.com/" } } });
+      if (!r.ok) return { ok: false as const, error: r.error };
+      return { ok: true as const, payload: { taskId: gated.taskId, host: "example.com", format: "png", bytes: 8, fullPage: false }, imageBase64: "iVBORw0KGgo=", imageMimeType: "image/png" as const };
+    },
+    closeTask: async () => {},
+  };
+  const tools = new ToolExecutor({ tasks, wsServer, store, hands: stubHands });
   const mcpServer = new LoopbackMcpServer({ port: 0, bots, tools, store });
   const { port: wsPort } = await wsServer.listen();
   const { port: mcpPort } = await mcpServer.listen();
@@ -158,7 +173,7 @@ test("vertical slice e2e: mybrowser_open -> snapshot -> act -> screenshot -> clo
   // Snapshot + act.
   payload = parsePayload(await callTool("mybrowser_snapshot", { task: TASK_ID }));
   assert.equal(payload.snapshotId, "snap1");
-  assert.equal(payload.tree[0].ref, "e1");
+  assert.match(payload.ariaTree, /\[ref=e1\]/);
   assert.match(payload.notice, /no confiable/);
 
   payload = parsePayload(await callTool("mybrowser_act", { task: TASK_ID, action: "click", ref: "e1", snapshotId: "snap1" }));
@@ -178,7 +193,7 @@ test("vertical slice e2e: mybrowser_open -> snapshot -> act -> screenshot -> clo
   // Hand back: epoch 3, actions flow again (the fake ext tracks the new epoch).
   ext.sendTaskUpdate("standby", 3);
   await new Promise((r) => setTimeout(r, 30));
-  payload = parsePayload(await callTool("mybrowser_act", { task: TASK_ID, action: "navigate", value: "https://example.com/next" }));
+  payload = parsePayload(await callTool("mybrowser_act", { task: TASK_ID, action: "navigate", url: "https://example.com/next" }));
   assert.equal(payload.ok, true);
 
   // Close ends the task; further commands get task_ended.

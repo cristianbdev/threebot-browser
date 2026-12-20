@@ -141,7 +141,7 @@ export class LoopbackMcpServer {
         result: {
           protocolVersion: "2025-03-26",
           capabilities: { tools: {} },
-          serverInfo: { name: "mybrowser", version: "0.2.0" },
+          serverInfo: { name: "mybrowser", version: "0.3.0" },
           instructions: MCP_SERVER_INSTRUCTIONS,
         },
       });
@@ -174,8 +174,8 @@ export class LoopbackMcpServer {
         return;
       }
       const content: unknown[] = [{ type: "text", text: JSON.stringify(outcome.payload) }];
-      if (outcome.imagePngBase64) {
-        content.push({ type: "image", data: outcome.imagePngBase64, mimeType: "image/png" });
+      if (outcome.imageBase64) {
+        content.push({ type: "image", data: outcome.imageBase64, mimeType: outcome.imageMimeType ?? "image/png" });
       }
       this.sendJson(res, 200, { jsonrpc: "2.0", id, result: { content } });
       return;

@@ -5,6 +5,8 @@ import { JsonFileStore, resolveAdminSocketPath, resolveStateDir } from "./adapte
 import { ExtensionWsServer } from "./adapters/ws-server.mts";
 import { LoopbackMcpServer } from "./adapters/mcp-http.mts";
 import { AdminSocketServer, InMemoryBotRegistry } from "./adapters/admin-socket.mts";
+import { CdpRelay } from "./adapters/cdp-relay.mts";
+import { PwExecutor } from "./adapters/pw-executor.mts";
 
 const DATA_DIR = resolveStateDir();
 const ADMIN_SOCK = resolveAdminSocketPath();
@@ -31,7 +33,11 @@ const wsServer = new ExtensionWsServer({
   mcpSeenAt,
 });
 
-const tools = new ToolExecutor({ tasks, wsServer, devices, store });
+// Option B1: task-scoped loopback CDP relay + playwright-core hands.
+const relay = new CdpRelay({ wsServer, tasks });
+await relay.listen();
+const hands = new PwExecutor({ tasks, wsServer, relay });
+const tools = new ToolExecutor({ tasks, wsServer, devices, store, hands });
 const mcpServer = new LoopbackMcpServer({
   port: MCP_PORT, bots, tools, store, mcpSeenAt,
   onMcpSeen: () => wsServer.pushMcpSeen(),
@@ -47,6 +53,7 @@ const adminServer = new AdminSocketServer({
     mcpListen: `http://127.0.0.1:${MCP_PORT}/mcp`,
     dataDir: DATA_DIR,
     mcpSeenAt: Object.fromEntries(mcpSeenAt),
+    cdpRelaySessions: relay.sessionCount(),
   }),
 });
 
@@ -66,7 +73,8 @@ console.log(
 );
 
 const shutdown = async () => {
-  await Promise.all([wsServer.close(), mcpServer.close(), adminServer.close()]);
+  await hands.dispose().catch(() => {});
+  await Promise.all([wsServer.close(), mcpServer.close(), adminServer.close(), relay.close()]);
   process.exit(0);
 };
 process.on("SIGINT", shutdown);

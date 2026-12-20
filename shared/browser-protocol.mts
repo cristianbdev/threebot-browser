@@ -17,6 +17,14 @@ export const WAIT_MAX_MS = 15_000;
 export const MAX_BOT_JSON_BYTES = 256 * 1024;
 /** Max avatarDefinition size forwarded to the panel. */
 export const MAX_AVATAR_DEF_BYTES = 64 * 1024;
+/** Hard cap for the aria snapshot returned by mybrowser_snapshot (B1). */
+export const MAX_SNAPSHOT_BYTES = 40 * 1024;
+/** Hard cap for a single screenshot image returned by mybrowser_screenshot (B1). */
+export const MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024;
+/** Root auto-attach uses a task-owned virtual target session per tab. */
+export const VIRTUAL_TAB_SESSION_PREFIX = "tb-tab-";
+/** Synthetic browserContextId announced on task-owned tabs so Playwright accepts them. */
+export const VIRTUAL_BROWSER_CONTEXT_ID = "tb-default";
 
 export const CLOSE_CODES = {
   AUTH_FAILED: 4401,
@@ -64,8 +72,13 @@ export type BridgeErrorCode =
   | "confirmation_denied"
   | "confirmation_timeout"
   | "shared_tab_origin_locked"
+  | "origin_locked"
   | "origin_changed"
   | "tab_not_in_task"
+  | "element_not_found"
+  | "not_actionable"
+  | "blocked_by_dialog"
+  | "cdp_error"
   | "operation_not_allowed"
   | "thread_out_of_scope"
   | "t3_unavailable"
@@ -127,6 +140,7 @@ export const MESSAGE_TYPES = [
   "task.create", "task.createShared", "task.sharedCreated", "task.update", "task",
   "cmd", "result",
   "confirm.request", "confirm.result",
+  "cdp.send", "cdp.result", "cdp.event", "cdp.detach",
 ] as const;
 export type MessageType = (typeof MESSAGE_TYPES)[number];
 const MESSAGE_TYPE_SET = new Set<string>(MESSAGE_TYPES);

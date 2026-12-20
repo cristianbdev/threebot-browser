@@ -1,48 +1,24 @@
-// Closed CDP engine (Ada §5.3): the extension is the only place that speaks CDP,
-// and only through this frozen allowlist. The bridge never sends method names.
-// Forbidden forever: Runtime.*, Network.*, Fetch.*, Storage.*, Emulation.*,
-// cookie methods, Browser.*, Target.createTarget.
+// Thin chrome.debugger wrapper. CDP authorization lives in cdp-policy.js (B1): this
+// engine only attaches/detaches and sends already-authorized commands.
+// Raw chrome.debugger.sendCommand target shape: { tabId } for a task tab session, or
+// { tabId, sessionId } for a tracked OOPIF child session.
 
-export const CDP_ALLOWLIST = Object.freeze(new Set([
-  "Accessibility.getFullAXTree",
-  "Accessibility.queryAXTree",
-  "DOM.getDocument",
-  "DOM.describeNode",
-  "DOM.getBoxModel",
-  "DOM.scrollIntoViewIfNeeded",
-  "DOM.focus",
-  "DOM.resolveNode",
-  "Input.dispatchMouseEvent",
-  "Input.dispatchKeyEvent",
-  "Input.insertText",
-  "Page.enable",
-  "Page.navigate",
-  "Page.getFrameTree",
-  "Page.getLayoutMetrics",
-  "Page.captureScreenshot",
-  "Page.setLifecycleEventsEnabled",
-  "Page.handleJavaScriptDialog",
-  "Target.setAutoAttach",
-]));
-
-export function isAllowedCdpMethod(method) {
-  return typeof method === "string" && CDP_ALLOWLIST.has(method);
-}
+import { isDeniedCdpMethod } from "./cdp-policy.js";
 
 export class CdpDeniedError extends Error {
-  constructor(method) {
-    super(`CDP method not allowed: ${method}`);
+  constructor(method, message = `CDP method denied: ${method}`) {
+    super(message);
     this.name = "CdpDeniedError";
     this.code = "operation_not_allowed";
+    this.method = method;
   }
 }
 
 /**
- * @param debuggerApi chrome.debugger-shaped {attach, detach, sendCommand}
+ * @param chrome.debugger-shaped {attach, detach, sendCommand}
  */
 export function createCdpEngine(debuggerApi) {
   return {
-    allowlist: CDP_ALLOWLIST,
     async attach(tabId) {
       return debuggerApi.attach({ tabId }, "1.3");
     },
@@ -54,9 +30,9 @@ export function createCdpEngine(debuggerApi) {
         return false;
       }
     },
-    async call(tabId, method, params = {}, sessionId = undefined) {
-      if (!isAllowedCdpMethod(method)) throw new CdpDeniedError(method);
-      const target = sessionId ? { tabId, sessionId } : { tabId };
+    /** Send a raw (policy-approved) command to the debuggee; defense-in-depth check on denied methods. */
+    async send(target, method, params = {}) {
+      if (isDeniedCdpMethod(method)) throw new CdpDeniedError(method);
       return debuggerApi.sendCommand(target, method, params);
     },
   };

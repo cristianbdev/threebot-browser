@@ -57,7 +57,17 @@ test("ARGUS-01: a device whose browser scope was revoked cannot register bots or
   conn.ws.send(JSON.stringify({ v: PROTOCOL_VERSION, type: "device.bots", enabled: ["max"] }));
   await new Promise((r) => setTimeout(r, 30));
   assert.equal(server.isBotEnabledHere("max"), false);
-  const tools = new ToolExecutor({ tasks, wsServer: server, devices });
+  const stubHands = {
+    snapshot: async (gated: { taskId: string; deviceId: string; epoch: number }) => {
+      const r = await server.request(gated.deviceId, "cmd", { cmd: { taskId: gated.taskId, epoch: gated.epoch, op: "confirm", args: {} } });
+      if (!r.ok) return { ok: false as const, error: r.error };
+      return { ok: true as const, payload: { taskId: gated.taskId, snapshotId: "s1", ariaTree: "- button [ref=e1]" } };
+    },
+    act: async () => ({ ok: true as const, payload: { ok: true } }),
+    screenshot: async () => ({ ok: true as const, payload: { host: "example.com" }, imageBase64: "iVBORw0KGgo=", imageMimeType: "image/png" as const }),
+    closeTask: async () => {},
+  };
+  const tools = new ToolExecutor({ tasks, wsServer: server, devices, hands: stubHands });
   const res = await tools.call("max", "mybrowser_open", { url: "https://example.com/" });
   assert.equal(res.ok, false);
   if (!res.ok) assert.equal(res.error.code, "bot_not_enabled");
@@ -74,7 +84,17 @@ test("ARGUS-01/14: cmds route to the owning device; revoking browser scope cuts 
   const second = await connectDevice(server, port, ["browser"], (ws, m) => {
     void ws; void m;
   });
-  const tools = new ToolExecutor({ tasks, wsServer: server, devices });
+  const stubHands = {
+    snapshot: async (gated: { taskId: string; deviceId: string; epoch: number }) => {
+      const r = await server.request(gated.deviceId, "cmd", { cmd: { taskId: gated.taskId, epoch: gated.epoch, op: "confirm", args: {} } });
+      if (!r.ok) return { ok: false as const, error: r.error };
+      return { ok: true as const, payload: { taskId: gated.taskId, snapshotId: "s1", ariaTree: "- button [ref=e1]" } };
+    },
+    act: async () => ({ ok: true as const, payload: { ok: true } }),
+    screenshot: async () => ({ ok: true as const, payload: { host: "example.com" }, imageBase64: "iVBORw0KGgo=", imageMimeType: "image/png" as const }),
+    closeTask: async () => {},
+  };
+  const tools = new ToolExecutor({ tasks, wsServer: server, devices, hands: stubHands });
   // Task is created on the first device that answers (findDeviceForBot order); force ownership to second:
   const opened = await tools.call("max", "mybrowser_open", { url: "https://example.com/" });
   assert.equal(opened.ok, true);
