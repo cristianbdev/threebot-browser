@@ -78,7 +78,7 @@ if (cmd === "doctor") {
   try {
     const out = execFileSync("tailscale", ["serve", "status"], { encoding: "utf8" });
     const has10007Tailnet = out.includes(":10007 (tailnet only)");
-    const has10007Funnel = /Funnel on:[\s\S]*?:10007/.test(out);
+    const has10007Funnel = out.includes(":10007 (Funnel on)");
     checks.push({ check: "tailscale_serve_10007_tailnet_only", ok: has10007Tailnet && !has10007Funnel });
   } catch (err) {
     checks.push({ check: "tailscale_serve_10007_tailnet_only", ok: false, error: String(err) });
