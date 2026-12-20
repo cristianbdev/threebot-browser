@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Threebot Browser (Phase 0)",
-  "version": "0.1.0",
-  "description": "Supervised browser collaboration for Threebot Bots (Phase 0 G1/G2 verification harness).",
+  "name": "Threebot Browser",
+  "version": "0.2.0",
+  "description": "Side Panel nativo de Threebot con control supervisado del navegador por tarea (ADR-0002).",
   "minimum_chrome_version": "120",
   "permissions": [
     "sidePanel",
@@ -11,28 +11,42 @@
     "debugger",
     "alarms",
     "idle",
-    "storage"
+    "storage",
+    "notifications"
   ],
   "host_permissions": [
     "https://cristianbdev-hp.tail3c914c.ts.net:10005/*",
     "https://cristianbdev-hp.tail3c914c.ts.net:10007/*"
   ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
   "background": {
     "service_worker": "src/sw/sw.js",
     "type": "module"
   },
   "side_panel": {
-    "default_path": "src/panel/panel.html"
+    "default_path": "index.html"
   },
   "action": {
-    "default_title": "Threebot Browser"
+    "default_title": "Threebot Browser",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    }
   },
   "commands": {
     "stop-all": {
       "suggested_key": {
         "default": "Alt+Shift+X"
       },
-      "description": "Detener todos los accesos del navegador (Stop all)"
+      "description": "Detener todas las tareas del navegador (Stop all)"
     }
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'; worker-src 'self'"
   }
 }

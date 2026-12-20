@@ -1,57 +1,80 @@
-// Service Worker — source of truth for leases, local tabGroups isolation, scoped chrome.debugger, and WSS.
-// Phase 0 G1/G2 verification harness (zero external dependencies).
+// Service Worker — local authority for bot enablement, tasks and chrome.debugger control.
+// Tasks live in chrome.storage.session (fail closed on browser restart); enablement in
+// chrome.storage.local. CDP only happens through cdp-engine.js's frozen allowlist.
+import { createCdpEngine } from "./cdp-engine.js";
+import {
+  PROTOCOL_VERSION,
+  checkUrl,
+  colorForBotSlug,
+  groupTitleForBot,
+  hostOf,
+  isSensitiveDomain,
+  isSensitiveField,
+  needsConfirmation,
+  originOf,
+  sanitizeUntrustedTitle,
+  stripUrlForSummary,
+} from "./policy.js";
 
-const PROTOCOL_VERSION = 1;
 const DEFAULT_BRIDGE_WSS = "wss://cristianbdev-hp.tail3c914c.ts.net:10007/ws";
 const DEFAULT_THREEBOT_URL = "https://cristianbdev-hp.tail3c914c.ts.net:10005/";
 const CLIENT_KEEPALIVE_MS = 20_000;
 const WATCHDOG_ALARM = "threebot-browser-watchdog";
-const LEASE_IDLE_TTL_MS = 10 * 60 * 1000;
+const TASK_IDLE_DETACH_MS = 120_000;
+const CONFIRM_TIMEOUT_MS = 120_000;
+const WAIT_MAX_MS = 15_000;
+const ICON_URL = "icons/icon128.png";
+const RETRYABLE = new Set(["device_offline", "stale_ref", "t3_unavailable", "timeout", "rate_limited", "debugger_unavailable"]);
 
-const BLOCKED_SCHEMES = new Set([
-  "chrome:",
-  "chrome-extension:",
-  "brave:",
-  "edge:",
-  "vivaldi:",
-  "opera:",
-  "about:",
-  "file:",
-  "view-source:",
-  "devtools:",
-  "javascript:",
-  "data:",
-]);
+const cdp = createCdpEngine(chrome.debugger);
 
-const GROUP_COLORS = ["purple", "blue", "cyan", "green", "orange", "pink", "yellow", "red", "grey"];
+class CmdError extends Error {
+  constructor(code, message, extra = {}) {
+    super(message);
+    this.code = code;
+    this.extra = extra;
+  }
+  toWire() {
+    return { code: this.code, retryable: RETRYABLE.has(this.code), message: this.message, ...this.extra };
+  }
+}
 
-// In-memory state rehydrated from chrome.storage.local (pairing/settings) & chrome.storage.session (leases).
 let config = {
   bridgeWssUrl: DEFAULT_BRIDGE_WSS,
   threebotUrl: DEFAULT_THREEBOT_URL,
   deviceId: null,
   token: null,
   deviceName: "Brave-Lenovo",
+  enabledBots: [],
   blockedDomains: [],
+  sensitiveDomains: [],
   theme: "auto",
-  selectedBot: "bolt",
 };
 
-/** @type {Record<string, any>} */
-let leases = {}; // keyed by leaseId
-let attachedTabIds = new Set();
+/** taskId -> task record (persisted in storage.session) */
+let tasks = {};
+let attachedTabs = new Map(); // tabId -> { timer }
+let snapshotsByTab = new Map(); // tabId -> [{snapshotId, refs: Map, url}]
+let snapshotCounter = 0;
+let pendingDialogs = new Map(); // tabId -> {type, message}
+let loadWaiters = new Map(); // tabId -> Set<resolve>
+let recentTabs = new Map(); // tabId -> {openerTabId, windowId, at}
+let expectedNavigations = new Map(); // tabId -> {origin, until}
+let confirms = new Map(); // id -> pending confirmation
+let taskQueues = new Map(); // taskId -> Promise chain
+let lastActAt = new Map(); // taskId -> timestamp
 
 let ws = null;
-let wsState = "idle_disconnected"; // idle_disconnected | connecting | connected | reconnecting | revoked | incompatible | error
+let wsState = "idle_disconnected";
 let wsError = null;
+let wsScopes = [];
 let wsReconnectAttempt = 0;
 let wsReconnectTimer = null;
 let wsKeepaliveTimer = null;
-let wsLastRttMs = null;
-let wsConnectCount = 0;
 
-/** @type {Set<chrome.runtime.Port>} */
 const panelPorts = new Set();
+const chatReqs = new Map(); // bridge chat id -> {port, panelId, op}
+const chatSubs = new Map(); // subId -> port
 const recentEvents = [];
 
 function logEvent(kind, message, meta = {}) {
@@ -61,122 +84,84 @@ function logEvent(kind, message, meta = {}) {
   broadcastState();
 }
 
-function isBlockedUrl(rawUrl, blockedDomains = []) {
-  let u;
-  try {
-    u = new URL(rawUrl);
-  } catch {
-    return { blocked: true, reason: "invalid_url", scheme: true };
-  }
-  const proto = u.protocol.toLowerCase();
-  if (BLOCKED_SCHEMES.has(proto) || (proto !== "http:" && proto !== "https:")) {
-    return { blocked: true, reason: `scheme:${proto}`, scheme: true };
-  }
-  const host = u.hostname.toLowerCase();
-  for (const raw of blockedDomains) {
-    const d = String(raw || "").trim().toLowerCase().replace(/^\.+/, "");
-    if (!d) continue;
-    if (host === d || host.endsWith(`.${d}`)) {
-      return { blocked: true, reason: `domain:${d}`, scheme: false };
-    }
-  }
-  return { blocked: false, origin: u.origin, host };
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function colorForBot(botSlug) {
-  let hash = 0;
-  for (let i = 0; i < botSlug.length; i++) {
-    hash = (hash * 31 + botSlug.charCodeAt(i)) >>> 0;
-  }
-  return GROUP_COLORS[hash % GROUP_COLORS.length];
+function newTaskId() {
+  const uuid = crypto.randomUUID().replace(/-/g, "");
+  return `tsk_${uuid}`;
 }
 
-function groupTitleFor(botSlug, state, mode) {
-  const name = botSlug.slice(0, 18);
-  if (state === "human_control" || state === "paused_offline") return `${name} · pausado`;
-  return mode === "act" ? `${name} · actúa` : `${name} · lee`;
+function activeTasks() {
+  return Object.values(tasks).filter((t) => t.state !== "ended");
 }
 
-function activeLeasesList() {
-  return Object.values(leases).filter((l) => l.state !== "revoked" && l.state !== "expired");
+function taskByTab(tabId) {
+  return activeTasks().find((t) => t.tabs.some((tb) => tb.tabId === tabId)) || null;
 }
 
-function hasLiveLease() {
-  return activeLeasesList().length > 0;
+function botEnabled(slug) {
+  return config.enabledBots.includes(slug);
 }
 
-function shouldKeepWsConnected() {
-  return Boolean(config.deviceId && config.token) && (panelPorts.size > 0 || hasLiveLease());
-}
+// ---------------------------------------------------------------- storage
 
 async function saveConfig() {
   await chrome.storage.local.set({ tbConfig: config });
 }
 
-async function saveLeases() {
-  await chrome.storage.session.set({ tbLeases: leases });
-  await updateActionBadge();
+async function saveTasks() {
+  try {
+    await chrome.storage.session.set({ tbTasks: tasks });
+  } catch {
+    // storage.session unavailable: tasks still live in memory for this run.
+  }
+  await updateBadge();
 }
 
 async function loadState() {
   const [loc, sess] = await Promise.all([
     chrome.storage.local.get("tbConfig"),
-    chrome.storage.session.get("tbLeases"),
+    chrome.storage.session.get("tbTasks").catch(() => ({})),
   ]);
-  if (loc.tbConfig) {
-    config = { ...config, ...loc.tbConfig };
-  }
-  if (sess.tbLeases) {
-    leases = sess.tbLeases;
-  }
+  if (loc.tbConfig) config = { ...config, ...loc.tbConfig };
+  if (sess && sess.tbTasks) tasks = sess.tbTasks;
+  // Tasks only exist inside this browser session; any record rehydrated here is live.
   await cleanupOrphanDebuggers();
-  await updateActionBadge();
+  await updateBadge();
 }
 
 async function cleanupOrphanDebuggers() {
   try {
     const targets = await chrome.debugger.getTargets();
-    const allowedTabs = new Set();
-    for (const l of activeLeasesList()) {
-      if (l.state === "bot_active") {
-        for (const t of l.tabs || []) allowedTabs.add(t.tabId);
-      }
-    }
+    const allowed = new Set();
+    for (const t of activeTasks()) for (const tb of t.tabs) allowed.add(tb.tabId);
     for (const tgt of targets) {
-      if (tgt.attached && typeof tgt.tabId === "number" && !allowedTabs.has(tgt.tabId)) {
-        await detachTabSafe(tgt.tabId, "orphan_cleanup");
+      if (tgt.attached && typeof tgt.tabId === "number" && !allowed.has(tgt.tabId)) {
+        await safeDetach(tgt.tabId);
       }
     }
-  } catch {
-    // ignore
-  }
+  } catch { /* ignore */ }
 }
 
-async function updateActionBadge() {
-  const active = activeLeasesList();
+async function updateBadge() {
+  const live = activeTasks();
   let text = "";
   let color = "#475569";
-  if (wsState === "revoked" || wsState === "error" || wsState === "incompatible" || active.some((l) => l.state === "paused_offline")) {
-    text = "!";
-    color = "#dc2626";
-  } else if (active.some((l) => l.mode === "act" && l.state === "bot_active")) {
-    text = "A";
-    color = "#d97706";
-  } else if (active.some((l) => l.state === "bot_active" || l.state === "human_control")) {
-    text = "R";
-    color = "#2563eb";
-  }
+  if (live.some((t) => t.state === "active")) { text = String(Math.min(9, live.length)); color = "#b45309"; }
+  else if (live.length > 0) { text = String(Math.min(9, live.length)); color = "#2563eb"; }
+  if (wsState === "revoked" || wsState === "incompatible") { text = "!"; color = "#dc2626"; }
   try {
     await chrome.action.setBadgeText({ text });
     if (text) await chrome.action.setBadgeBackgroundColor({ color });
-    const title = active.length
-      ? `Threebot Browser · ${active.length} acceso(s) activo(s)`
-      : "Threebot Browser · Sin compartir";
-    await chrome.action.setTitle({ title });
-  } catch {
-    // ignore
-  }
+    await chrome.action.setTitle({
+      title: live.length ? `Threebot Browser · ${live.length} tarea(s)` : "Threebot Browser · Sin tareas",
+    });
+  } catch { /* ignore */ }
 }
+
+// ---------------------------------------------------------------- panel state
 
 function getPublicState() {
   return {
@@ -185,16 +170,18 @@ function getPublicState() {
     deviceName: config.deviceName,
     bridgeWssUrl: config.bridgeWssUrl,
     threebotUrl: config.threebotUrl,
-    blockedDomains: config.blockedDomains,
+    enabledBots: [...config.enabledBots],
+    blockedDomains: [...config.blockedDomains],
+    sensitiveDomains: [...config.sensitiveDomains],
     theme: config.theme,
-    selectedBot: config.selectedBot,
+    scopes: [...wsScopes],
     wsState,
     wsError,
-    wsLastRttMs,
-    wsConnectCount,
-    wsReconnectAttempt,
-    leases: activeLeasesList(),
-    attachedTabIds: [...attachedTabIds],
+    tasks: activeTasks(),
+    attachedTabIds: [...attachedTabs.keys()],
+    pendingConfirmations: [...confirms.values()].map((c) => ({
+      id: c.id, botSlug: c.botSlug, actionLabel: c.actionLabel, host: c.host, expiresAt: c.expiresAt,
+    })),
     recentEvents: recentEvents.slice(0, 12),
   };
 }
@@ -202,24 +189,778 @@ function getPublicState() {
 function broadcastState() {
   const payload = { type: "state", state: getPublicState() };
   for (const port of panelPorts) {
-    try {
-      port.postMessage(payload);
-    } catch {
-      panelPorts.delete(port);
-    }
+    try { port.postMessage(payload); } catch { panelPorts.delete(port); }
   }
 }
 
-function clearWsTimers() {
-  if (wsKeepaliveTimer) {
-    clearInterval(wsKeepaliveTimer);
-    wsKeepaliveTimer = null;
-  }
-  if (wsReconnectTimer) {
-    clearTimeout(wsReconnectTimer);
-    wsReconnectTimer = null;
+function broadcastToPanels(payload) {
+  for (const port of panelPorts) {
+    try { port.postMessage(payload); } catch { panelPorts.delete(port); }
   }
 }
+
+// ---------------------------------------------------------------- task lifecycle
+
+function sendTaskUpdate(task) {
+  wsSend({
+    type: "task.update",
+    task: {
+      taskId: task.taskId, botSlug: task.botSlug, kind: task.kind, state: task.state,
+      epoch: task.epoch, groupId: task.groupId, lockedOrigin: task.lockedOrigin,
+      endReason: task.endReason, tabs: task.tabs,
+    },
+  });
+}
+
+async function updateGroupTitle(task) {
+  if (task.kind !== "own" || task.groupId == null) return;
+  try {
+    const title = task.state === "ended"
+      ? `${task.botSlug} · ✓`
+      : groupTitleForBot(task.botSlug, task.titleHint || "");
+    await chrome.tabGroups.update(task.groupId, { title, color: colorForBotSlug(task.botSlug) });
+  } catch { /* group closed */ }
+}
+
+async function endTaskLocal(taskId, reason = "stop", notifyBridge = true) {
+  const task = tasks[taskId];
+  if (!task || task.state === "ended") return null;
+  task.state = "ended";
+  task.endReason = reason;
+  task.epoch += 1;
+  for (const tb of task.tabs) await safeDetach(tb.tabId);
+  snapshotsByTab.forEach((_v, tabId) => {
+    if (task.tabs.some((tb) => tb.tabId === tabId)) snapshotsByTab.delete(tabId);
+  });
+  await updateGroupTitle(task);
+  await saveTasks();
+  if (notifyBridge) sendTaskUpdate(task);
+  broadcastState();
+  return task;
+}
+
+async function stopAllLocal(reason = "stop_all") {
+  const live = activeTasks();
+  for (const task of live) await endTaskLocal(task.taskId, reason, true);
+  await cleanupOrphanDebuggers();
+  logEvent("stop", `Todas las tareas del navegador detenidas (${reason}, offline-safe)`, { count: live.length });
+  return { ok: true, count: live.length };
+}
+
+async function setTaskControl(taskId, target) {
+  const task = tasks[taskId];
+  if (!task || task.state === "ended") throw new CmdError("no_task", "Sin tarea activa.");
+  task.epoch += 1;
+  if (target === "human_control") {
+    task.state = "human_control";
+    task.stateBeforeOffline = undefined;
+    for (const tb of task.tabs) await safeDetach(tb.tabId);
+  } else {
+    task.state = "standby";
+    task.lastCommandAt = Date.now();
+  }
+  await saveTasks();
+  sendTaskUpdate(task);
+  broadcastState();
+  logEvent("control", target === "human_control" ? `Tomaste el control de la tarea de ${task.botSlug}` : `Control devuelto a ${task.botSlug}`);
+  return { ok: true, epoch: task.epoch, state: task.state };
+}
+
+async function notifyTaskStarted(task) {
+  const host = task.tabs[0]?.host || task.lockedOrigin || "";
+  try {
+    await chrome.notifications.create(`tb-task-${task.taskId}`, {
+      type: "basic",
+      iconUrl: ICON_URL,
+      title: `${task.botSlug} empezó a usar tu navegador`,
+      message: host ? `${task.kind === "shared" ? "Pestaña compartida" : "Grupo propio"} · ${host}` : "Nueva tarea",
+      buttons: [{ title: "Detener tarea" }],
+    });
+  } catch { /* notifications permission may be absent; panel remains the channel */ }
+}
+
+// ---------------------------------------------------------------- debugger attach / idle detach
+
+async function safeDetach(tabId) {
+  const entry = attachedTabs.get(tabId);
+  if (entry?.timer) clearTimeout(entry.timer);
+  attachedTabs.delete(tabId);
+  await cdp.detach(tabId);
+}
+
+async function ensureAttached(task, tabId) {
+  if (attachedTabs.has(tabId)) {
+    noteActivity(tabId);
+    return;
+  }
+  try {
+    await cdp.attach(tabId);
+  } catch (err) {
+    const msg = String(err?.message || err);
+    if (/Another debugger|already attached/i.test(msg)) {
+      throw new CmdError("debugger_unavailable", "Esta pestaña está en uso por DevTools u otro depurador. Ciérralo y reintenta.");
+    }
+    throw new CmdError("debugger_unavailable", `No se pudo adjuntar el depurador: ${msg}`);
+  }
+  attachedTabs.set(tabId, { timer: null });
+  try { await cdp.call(tabId, "Page.enable", {}); } catch { /* best effort */ }
+  try { await cdp.call(tabId, "Page.setLifecycleEventsEnabled", { enabled: true }); } catch { /* best effort */ }
+  noteActivity(tabId);
+}
+
+function noteActivity(tabId) {
+  const entry = attachedTabs.get(tabId);
+  if (!entry) return;
+  if (entry.timer) clearTimeout(entry.timer);
+  entry.timer = setTimeout(async () => {
+    await safeDetach(tabId);
+    const task = taskByTab(tabId);
+    if (task && task.state === "active") {
+      task.state = "standby";
+      await saveTasks();
+      sendTaskUpdate(task);
+      await updateGroupTitle(task);
+      broadcastState();
+    }
+  }, TASK_IDLE_DETACH_MS);
+  entry.timer.unref?.();
+}
+
+async function noteCommand(task) {
+  task.lastCommandAt = Date.now();
+  if (task.state === "standby") task.state = "active";
+  await saveTasks();
+}
+
+// ---------------------------------------------------------------- epoch + gating
+
+function assertEpoch(task, epoch) {
+  if (typeof epoch === "number" && epoch !== task.epoch) {
+    throw new CmdError("aborted_by_human", "La época de la tarea cambió (Stop o toma de control); comando descartado.");
+  }
+}
+
+function gateTask(taskId, epoch, botSlug) {
+  const task = tasks[taskId];
+  if (!task) throw new CmdError("no_task", "Tarea desconocida.");
+  if (botSlug && task.botSlug !== botSlug) throw new CmdError("no_task", "Tarea desconocida para este bot.");
+  if (task.state === "ended") throw new CmdError("task_ended", "La tarea terminó.");
+  assertEpoch(task, epoch);
+  if (task.state === "human_control") throw new CmdError("human_in_control", "Tienes el control de esta tarea.");
+  if (task.state === "paused_offline") throw new CmdError("device_offline", "Sin conexión; tarea en pausa.");
+  if (!botEnabled(task.botSlug)) throw new CmdError("bot_not_enabled", `${task.botSlug} ya no está habilitado en este navegador.`);
+  return task;
+}
+
+function enqueue(taskId, fn) {
+  const prev = taskQueues.get(taskId) || Promise.resolve();
+  const run = prev.catch(() => {}).then(fn);
+  taskQueues.set(taskId, run.catch(() => {}));
+  return run;
+}
+
+async function throttle(taskId) {
+  const last = lastActAt.get(taskId) || 0;
+  const wait = Math.max(0, 200 - (Date.now() - last));
+  if (wait > 0) await sleep(wait);
+  lastActAt.set(taskId, Date.now());
+}
+
+// ---------------------------------------------------------------- confirmations (fail closed)
+
+async function requestConfirmation({ task, actionLabel, host }) {
+  const id = `conf_${crypto.randomUUID().replace(/-/g, "")}`;
+  return new Promise((resolve) => {
+    const entry = {
+      id,
+      taskId: task.taskId,
+      botSlug: task.botSlug,
+      actionLabel,
+      host,
+      expiresAt: Date.now() + CONFIRM_TIMEOUT_MS,
+      resolved: false,
+      resolve: (decision) => {
+        if (entry.resolved) return;
+        entry.resolved = true;
+        clearTimeout(entry.timer);
+        confirms.delete(id);
+        try { chrome.notifications.clear(`tb-confirm-${id}`); } catch { /* ignore */ }
+        broadcastState();
+        resolve(decision);
+      },
+      timer: null,
+    };
+    entry.timer = setTimeout(() => entry.resolve("timeout"), CONFIRM_TIMEOUT_MS);
+    entry.timer.unref?.();
+    confirms.set(id, entry);
+    broadcastToPanels({ type: "confirm.request", confirmation: getPublicState().pendingConfirmations.find((c) => c.id === id) });
+    broadcastState();
+    if (panelPorts.size === 0) {
+      // Panel closed: ask via OS notification. Any failure here still ends in deny/timeout.
+      try {
+        chrome.notifications.create(`tb-confirm-${id}`, {
+          type: "basic",
+          iconUrl: ICON_URL,
+          title: `${task.botSlug} quiere ${actionLabel}`,
+          message: `${host} · caduca en 2 min`,
+          buttons: [{ title: "Permitir esta acción" }, { title: "Denegar" }],
+        }, () => { void chrome.runtime.lastError; });
+      } catch { /* fail closed at timeout */ }
+    }
+  });
+}
+
+function resolveConfirmation(id, decision) {
+  const entry = confirms.get(id);
+  if (!entry) return false;
+  entry.resolve(decision);
+  return true;
+}
+
+// ---------------------------------------------------------------- CDP operations
+
+async function axTree(tabId) {
+  const res = await cdp.call(tabId, "Accessibility.getFullAXTree", {});
+  return Array.isArray(res?.nodes) ? res.nodes : [];
+}
+
+function flattenAx(nodes) {
+  const byId = new Map(nodes.map((n) => [n.nodeId, n]));
+  const childIds = new Set();
+  for (const n of nodes) for (const c of n.childIds || []) childIds.add(c);
+  const out = [];
+  const visit = (node, depth) => {
+    out.push({ node, depth });
+    for (const childId of node.childIds || []) {
+      const child = byId.get(childId);
+      if (child) visit(child, depth + 1);
+    }
+  };
+  for (const n of nodes) {
+    if (!childIds.has(n.nodeId)) visit(n, 0);
+  }
+  // Detached cycles (should not happen): append leftovers flat.
+  const seen = new Set(out.map((o) => o.node.nodeId));
+  for (const n of nodes) if (!seen.has(n.nodeId)) out.push({ node: n, depth: 0 });
+  return out;
+}
+
+async function describeAttributes(tabId, backendDOMNodeId) {
+  try {
+    const desc = await cdp.call(tabId, "DOM.describeNode", { backendNodeId: backendDOMNodeId });
+    const attrs = desc?.node?.attributes || [];
+    const map = {};
+    for (let i = 0; i + 1 < attrs.length; i += 2) map[attrs[i]] = attrs[i + 1];
+    return { ...map, _tag: desc?.node?.nodeName || "" };
+  } catch {
+    return null;
+  }
+}
+
+async function buildSnapshot(task, tabId) {
+  await ensureAttached(task, tabId);
+  const nodes = await axTree(tabId);
+  const flat = flattenAx(nodes);
+  const refs = new Map();
+  const tree = [];
+  let counter = 0;
+  let described = 0;
+  for (const { node, depth } of flat) {
+    const role = node.role?.value || "";
+    const name = String(node.name?.value || "").replace(/[\r\n\t]+/g, " ").trim().slice(0, 160);
+    if (!role && !name) continue;
+    counter += 1;
+    const ref = `e${counter}`;
+    const isTextField = role === "textbox" || role === "searchbox" || role === "combobox";
+    let sensitive = false;
+    if (isTextField && typeof node.backendDOMNodeId === "number" && described < 250) {
+      described += 1;
+      const attrs = await describeAttributes(tabId, node.backendDOMNodeId);
+      if (attrs) {
+        sensitive = isSensitiveField({ type: attrs.type, autocomplete: attrs.autocomplete, name: attrs.name, id: attrs.id });
+        refs.set(ref, { backendDOMNodeId: node.backendDOMNodeId, frameId: node.frameId, role, name, sensitive, attrs });
+      } else {
+        refs.set(ref, { backendDOMNodeId: node.backendDOMNodeId, frameId: node.frameId, role, name, sensitive: false, attrs: null });
+      }
+    } else {
+      refs.set(ref, { backendDOMNodeId: node.backendDOMNodeId, frameId: node.frameId, role, name, sensitive: false, attrs: null });
+    }
+    const rawValue = node.value?.value;
+    const entry = { ref, role, name, depth };
+    if (rawValue !== undefined && rawValue !== null && rawValue !== "") {
+      entry.value = refs.get(ref).sensitive ? "[redactado]" : String(rawValue).slice(0, 500);
+    }
+    tree.push(entry);
+  }
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  const url = tab?.url ? stripUrlForSummary(tab.url) : "";
+  snapshotCounter += 1;
+  const snapshotId = `snap_${Date.now().toString(36)}_${snapshotCounter}`;
+  const list = snapshotsByTab.get(tabId) || [];
+  list.push({ snapshotId, refs, url, at: Date.now() });
+  while (list.length > 3) list.shift();
+  snapshotsByTab.set(tabId, list);
+  const dialog = pendingDialogs.get(tabId) || null;
+  return {
+    snapshotId,
+    url,
+    title_untrusted: sanitizeUntrustedTitle(tab?.title || ""),
+    tree,
+    ...(dialog ? { dialog } : {}),
+    notice: "frames: main + same-process iframes (cross-origin OOPIF llega en S9).",
+  };
+}
+
+function findRef(tabId, ref, snapshotId) {
+  const list = snapshotsByTab.get(tabId) || [];
+  const ordered = snapshotId ? [...list].reverse().find((s) => s.snapshotId === snapshotId) : list[list.length - 1];
+  const candidates = ordered ? [ordered] : [];
+  if (snapshotId && !ordered) return null;
+  for (const snap of candidates) {
+    const hit = snap.refs.get(ref);
+    if (hit) return hit;
+  }
+  // A ref from an older snapshot of the same tab is stale, never silently rebound.
+  return null;
+}
+
+async function freshAttrs(tabId, refInfo) {
+  const attrs = await describeAttributes(tabId, refInfo.backendDOMNodeId);
+  return attrs;
+}
+
+function sensitiveOf(refInfo, attrs) {
+  if (refInfo.sensitive) return true;
+  if (!attrs) return false;
+  return isSensitiveField({ type: attrs.type, autocomplete: attrs.autocomplete, name: attrs.name, id: attrs.id });
+}
+
+async function waitForLoad(tabId, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  let lastUrl = null;
+  let stableCount = 0;
+  while (Date.now() < deadline) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) throw new CmdError("tab_not_in_task", "La pestaña ya no existe.");
+    if (tab.status === "complete") {
+      if (tab.url === lastUrl) {
+        stableCount += 1;
+        if (stableCount >= 2) return;
+      } else {
+        lastUrl = tab.url;
+        stableCount = 0;
+      }
+    }
+    await sleep(250);
+  }
+  throw new CmdError("timeout", "La página no terminó de cargar a tiempo.");
+}
+
+async function collectNewTabs(task, tabId, since) {
+  const fresh = [];
+  for (const [newTabId, info] of recentTabs) {
+    if (info.openerTabId !== tabId || info.at < since) continue;
+    const tab = await chrome.tabs.get(newTabId).catch(() => null);
+    if (!tab) continue;
+    const win = await chrome.windows.get(tab.windowId).catch(() => null);
+    fresh.push({ tabId: newTabId, windowId: tab.windowId, windowType: win?.type || "normal", url: stripUrlForSummary(tab.url || "") });
+  }
+  const grouped = [];
+  let popupOutside = false;
+  for (const entry of fresh) {
+    if (entry.windowType === "normal" && task.kind === "own" && task.groupId != null) {
+      try {
+        await chrome.tabs.group({ groupId: task.groupId, tabIds: [entry.tabId] });
+        if (!task.tabs.some((tb) => tb.tabId === entry.tabId)) {
+          const tab = await chrome.tabs.get(entry.tabId);
+          task.tabs.push({
+            tabId: entry.tabId,
+            origin: originOf(tab.url || "") || "",
+            host: hostOf(tab.url || "") || "",
+            titleUntrusted: sanitizeUntrustedTitle(tab.title || ""),
+          });
+        }
+        grouped.push(entry);
+      } catch { /* racing close */ }
+    } else if (entry.windowType !== "normal") {
+      popupOutside = true;
+    }
+  }
+  if (grouped.length > 0) await saveTasks();
+  return { newTabs: grouped, ...(popupOutside ? { popup_outside_group: true } : {}) };
+}
+
+async function doConfirmIfNeeded(task, tab, { actionLabel, accessibleName = "", consequential = false, isFileInput = false, epoch }) {
+  const tabUrl = tab?.url || "";
+  const sensitive = isSensitiveDomain(tabUrl, config.sensitiveDomains);
+  const verdict = needsConfirmation({ accessibleName, consequential, sensitiveDomain: sensitive, isFileInput });
+  if (!verdict.needed) return;
+  const host = hostOf(tabUrl) || stripUrlForSummary(tabUrl) || "esta pestaña";
+  assertEpoch(task, epoch);
+  const decision = await requestConfirmation({ task, actionLabel, host });
+  assertEpoch(task, epoch);
+  if (decision === "timeout") throw new CmdError("confirmation_timeout", "La confirmación caducó (120 s); la acción no se realizó.");
+  if (decision !== "allowed") throw new CmdError("confirmation_denied", "El usuario denegó esta acción.");
+}
+
+const KEY_DEFS = {
+  Enter: { key: "Enter", code: "Enter", vk: 13, text: "\r" },
+  Tab: { key: "Tab", code: "Tab", vk: 9 },
+  Escape: { key: "Escape", code: "Escape", vk: 27 },
+  Backspace: { key: "Backspace", code: "Backspace", vk: 8 },
+  Delete: { key: "Delete", code: "Delete", vk: 46 },
+  ArrowDown: { key: "ArrowDown", code: "ArrowDown", vk: 40 },
+  ArrowUp: { key: "ArrowUp", code: "ArrowUp", vk: 38 },
+  ArrowLeft: { key: "ArrowLeft", code: "ArrowLeft", vk: 37 },
+  ArrowRight: { key: "ArrowRight", code: "ArrowRight", vk: 39 },
+  Home: { key: "Home", code: "Home", vk: 36 },
+  End: { key: "End", code: "End", vk: 35 },
+  PageDown: { key: "PageDown", code: "PageDown", vk: 34 },
+  PageUp: { key: "PageUp", code: "PageUp", vk: 33 },
+  " ": { key: " ", code: "Space", vk: 32, text: " " },
+};
+
+async function runAct(task, tabId, cmdArgs, epoch) {
+  const action = cmdArgs.action;
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) throw new CmdError("tab_not_in_task", "La pestaña ya no existe.");
+  const urlCheck = checkUrl(tab.url || "", config.blockedDomains);
+  if (urlCheck.blocked) throw new CmdError("url_blocked", "Esta URL está bloqueada.");
+  const since = Date.now();
+
+  if (action === "wait") {
+    const timeoutMs = Math.min(WAIT_MAX_MS, typeof cmdArgs.timeoutMs === "number" ? cmdArgs.timeoutMs : WAIT_MAX_MS);
+    const until = cmdArgs.until;
+    if (typeof until === "string" && until.startsWith("text:")) {
+      const needle = until.slice("text:".length);
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        assertEpoch(task, epoch);
+        const nodes = await axTree(tabId).catch(() => []);
+        const found = nodes.some((n) => String(n.name?.value || "").includes(needle) || String(n.value?.value || "").includes(needle));
+        if (found) return { ok: true, url: stripUrlForSummary(tab.url || ""), waited: "text" };
+        await sleep(250);
+      }
+      throw new CmdError("timeout", `El texto no apareció en ${timeoutMs} ms.`);
+    }
+    if (until === "load" || until === undefined) {
+      await waitForLoad(tabId, timeoutMs);
+      return { ok: true, url: stripUrlForSummary(tab.url || ""), waited: "load" };
+    }
+    const ms = typeof until === "number" ? until : Number(until);
+    if (Number.isFinite(ms)) {
+      await sleep(Math.min(WAIT_MAX_MS, Math.max(0, ms)));
+      return { ok: true, url: stripUrlForSummary(tab.url || ""), waited: "ms" };
+    }
+    throw new CmdError("invalid_arguments", "wait.until debe ser \"load\", \"text:<cadena>\" o milisegundos.");
+  }
+
+  if (action === "navigate") {
+    const target = typeof cmdArgs.value === "string" ? cmdArgs.value : "";
+    const targetCheck = checkUrl(target, config.blockedDomains);
+    if (targetCheck.blocked) throw new CmdError("url_blocked", "URL destino bloqueada.");
+    if (task.kind === "shared" && task.lockedOrigin && targetCheck.origin !== task.lockedOrigin) {
+      throw new CmdError("shared_tab_origin_locked", `La pestaña compartida está fijada a ${task.lockedOrigin}.`);
+    }
+    assertEpoch(task, epoch);
+    expectedNavigations.set(tabId, { origin: targetCheck.origin, until: Date.now() + 15_000 });
+    await ensureAttached(task, tabId);
+    assertEpoch(task, epoch);
+    await cdp.call(tabId, "Page.navigate", { url: target });
+    await waitForLoad(tabId, Math.min(WAIT_MAX_MS, typeof cmdArgs.timeoutMs === "number" ? cmdArgs.timeoutMs : WAIT_MAX_MS)).catch(() => {});
+    const after = await chrome.tabs.get(tabId).catch(() => null);
+    const popups = await collectNewTabs(task, tabId, since);
+    return { ok: true, url: stripUrlForSummary(after?.url || target), navigated: true, ...popups };
+  }
+
+  // click / type / press need a ref.
+  const ref = cmdArgs.ref;
+  const refInfo = findRef(tabId, ref, cmdArgs.snapshotId);
+  if (!refInfo) throw new CmdError("stale_ref", "La referencia ya no existe; pide un nuevo snapshot.");
+  const attrs = await freshAttrs(tabId, refInfo).catch(() => null);
+  if (!attrs && refInfo.backendDOMNodeId == null) throw new CmdError("stale_ref", "El nodo ya no existe; pide un nuevo snapshot.");
+  const sensitive = sensitiveOf(refInfo, attrs);
+  const isFile = String(attrs?.type || "").toLowerCase() === "file";
+
+  if (action === "type") {
+    if (sensitive) throw new CmdError("sensitive_field", "Ese campo es sensible; el bot no puede escribir en él.");
+    await ensureAttached(task, tabId);
+    assertEpoch(task, epoch);
+    await cdp.call(tabId, "DOM.focus", { backendNodeId: refInfo.backendDOMNodeId });
+    assertEpoch(task, epoch);
+    await cdp.call(tabId, "Input.insertText", { text: String(cmdArgs.value ?? "") });
+    return { ok: true, url: stripUrlForSummary(tab.url || "") };
+  }
+
+  if (action === "click") {
+    await throttle(task.taskId);
+    await doConfirmIfNeeded(task, tab, {
+      actionLabel: `hacer clic en «${refInfo.name || "un elemento"}»`,
+      accessibleName: refInfo.name,
+      consequential: cmdArgs.consequential === true,
+      isFileInput: isFile,
+      epoch,
+    });
+    await ensureAttached(task, tabId);
+    assertEpoch(task, epoch);
+    await cdp.call(tabId, "DOM.scrollIntoViewIfNeeded", { backendNodeId: refInfo.backendDOMNodeId });
+    assertEpoch(task, epoch);
+    const box = await cdp.call(tabId, "DOM.getBoxModel", { backendNodeId: refInfo.backendDOMNodeId }).catch(() => null);
+    const quad = box?.content || box?.border;
+    if (!quad || quad.length < 8) throw new CmdError("stale_ref", "El nodo ya no tiene caja visible; pide un nuevo snapshot.");
+    const cx = (quad[0] + quad[2] + quad[4] + quad[6]) / 4;
+    const cy = (quad[1] + quad[3] + quad[5] + quad[7]) / 4;
+    assertEpoch(task, epoch);
+    await cdp.call(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x: cx, y: cy, button: "left", clickCount: 1 });
+    assertEpoch(task, epoch);
+    await cdp.call(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x: cx, y: cy, button: "left", clickCount: 1 });
+    await sleep(250);
+    const after = await chrome.tabs.get(tabId).catch(() => null);
+    const popups = await collectNewTabs(task, tabId, since);
+    return { ok: true, url: stripUrlForSummary(after?.url || tab.url || ""), navigated: (after?.url || "") !== (tab.url || ""), ...popups };
+  }
+
+  if (action === "press") {
+    const keyName = String(cmdArgs.key || "");
+    const def = KEY_DEFS[keyName] || (keyName.length === 1 ? { key: keyName, code: `Key${keyName.toUpperCase()}`, vk: keyName.charCodeAt(0), text: keyName } : null);
+    if (!def) throw new CmdError("invalid_arguments", `Tecla no soportada en esta rebanada: ${keyName}`);
+    await throttle(task.taskId);
+    // Enter in a form that carries sensitive fields counts as consequential (Ada §3.5c).
+    let formHasSensitive = false;
+    if (keyName === "Enter") {
+      const list = snapshotsByTab.get(tabId) || [];
+      const latest = list[list.length - 1];
+      if (latest) for (const info of latest.refs.values()) if (info.sensitive) { formHasSensitive = true; break; }
+    }
+    if (formHasSensitive) {
+      await doConfirmIfNeeded(task, tab, {
+        actionLabel: "enviar un formulario con campos sensibles (Enter)",
+        accessibleName: "Enter",
+        consequential: true,
+        epoch,
+      });
+    } else if (cmdArgs.consequential === true) {
+      await doConfirmIfNeeded(task, tab, {
+        actionLabel: `pulsar ${keyName} en «${refInfo.name || "un elemento"}»`,
+        accessibleName: refInfo.name,
+        consequential: true,
+        epoch,
+      });
+    }
+    if (sensitive && keyName === "Enter") {
+      // Pressing on a sensitive field itself is not typing, but Enter submits: confirm above already gated it.
+    }
+    await ensureAttached(task, tabId);
+    assertEpoch(task, epoch);
+    const base = { key: def.key, code: def.code, windowsVirtualKeyCode: def.vk, nativeVirtualKeyCode: def.vk, modifiers: 0 };
+    await cdp.call(tabId, "Input.dispatchKeyEvent", { ...base, type: "keyDown", ...(def.text ? { text: def.text, unmodifiedText: def.text } : {}) });
+    assertEpoch(task, epoch);
+    await cdp.call(tabId, "Input.dispatchKeyEvent", { ...base, type: "keyUp" });
+    return { ok: true, url: stripUrlForSummary(tab.url || "") };
+  }
+
+  throw new CmdError("operation_not_allowed", `Acción no disponible en esta rebanada: ${action}`);
+}
+
+function resolveTaskTab(task, cmdArgs) {
+  const wanted = typeof cmdArgs.tabId === "number" ? cmdArgs.tabId : task.tabs[0]?.tabId;
+  if (typeof wanted !== "number") throw new CmdError("tab_not_in_task", "La tarea no tiene pestañas abiertas.");
+  if (!task.tabs.some((tb) => tb.tabId === wanted)) {
+    throw new CmdError("tab_not_in_task", "Esa pestaña no pertenece a esta tarea.");
+  }
+  return wanted;
+}
+
+async function handleCmd(msg) {
+  const cmd = msg.cmd || {};
+  const taskId = cmd.taskId;
+  const epoch = typeof cmd.epoch === "number" ? cmd.epoch : undefined;
+  const task = tasks[taskId];
+  if (!task) throw new CmdError("no_task", "Tarea desconocida.");
+  const gated = gateTask(taskId, epoch, task.botSlug);
+  const op = cmd.op;
+  const args = cmd.args || {};
+  return enqueue(task.taskId, async () => {
+    assertEpoch(gated, epoch);
+    let data;
+    if (op === "snapshot") {
+      const tabId = resolveTaskTab(gated, args);
+      data = await buildSnapshot(gated, tabId);
+    } else if (op === "act") {
+      const tabId = resolveTaskTab(gated, args);
+      data = await runAct(gated, tabId, args, epoch);
+    } else if (op === "screenshot") {
+      const tabId = resolveTaskTab(gated, args);
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!tab) throw new CmdError("tab_not_in_task", "La pestaña ya no existe.");
+      if (isSensitiveDomain(tab.url || "", config.sensitiveDomains)) {
+        throw new CmdError("sensitive_domain", "Captura denegada en un dominio sensible.");
+      }
+      if (gated.kind === "shared" && gated.lockedOrigin && originOf(tab.url || "") !== gated.lockedOrigin) {
+        throw new CmdError("shared_tab_origin_locked", "La pestaña compartida salió de su origen fijado.");
+      }
+      await ensureAttached(gated, tabId);
+      assertEpoch(gated, epoch);
+      const shot = await cdp.call(tabId, "Page.captureScreenshot", {
+        format: "png",
+        captureBeyondViewport: args.fullPage === true,
+      });
+      data = { pngBase64: shot?.data || "", host: hostOf(tab.url || "") || "" };
+      if (!data.pngBase64) throw new CmdError("debugger_unavailable", "La captura volvió vacía.");
+    } else if (op === "openTab") {
+      if (gated.kind === "shared") throw new CmdError("shared_tab_origin_locked", "Una pestaña compartida no abre pestañas nuevas; usa tu grupo propio.");
+      const target = typeof args.url === "string" ? args.url : "";
+      const check = checkUrl(target, config.blockedDomains);
+      if (check.blocked) throw new CmdError("url_blocked", "URL bloqueada.");
+      const tab = await chrome.tabs.create({ url: target, windowId: (await chrome.tabs.get(gated.tabs[0].tabId)).windowId, active: false });
+      if (gated.groupId != null) {
+        try { await chrome.tabs.group({ groupId: gated.groupId, tabIds: [tab.id] }); } catch { /* group closed */ }
+      }
+      gated.tabs.push({
+        tabId: tab.id,
+        origin: check.origin || "",
+        host: check.host || "",
+        titleUntrusted: sanitizeUntrustedTitle(tab.title || ""),
+      });
+      await saveTasks();
+      sendTaskUpdate(gated);
+      data = { ok: true, tabId: tab.id, url: target };
+    } else if (op === "close") {
+      if (typeof args.tabId === "number") {
+        const tabId = args.tabId;
+        if (!gated.tabs.some((tb) => tb.tabId === tabId)) throw new CmdError("tab_not_in_task", "Esa pestaña no pertenece a esta tarea.");
+        if (gated.kind === "shared") {
+          // Never close the user's personal tab: releasing ends the task.
+          await endTaskLocal(gated.taskId, "bot_closed", true);
+          data = { ok: true, released: true };
+        } else {
+          await safeDetach(tabId);
+          await chrome.tabs.remove(tabId).catch(() => {});
+          gated.tabs = gated.tabs.filter((tb) => tb.tabId !== tabId);
+          if (gated.tabs.length === 0) {
+            await endTaskLocal(gated.taskId, "bot_closed", true);
+          } else {
+            await saveTasks();
+            sendTaskUpdate(gated);
+          }
+          data = { ok: true, closedTabId: tabId };
+        }
+      } else {
+        await endTaskLocal(gated.taskId, "bot_closed", true);
+        data = { ok: true, ended: true };
+      }
+    } else {
+      throw new CmdError("operation_not_allowed", `Operación no disponible en esta rebanada: ${op}`);
+    }
+    await noteCommand(gated);
+    noteActivity(resolveTaskTabSafe(gated));
+    return data;
+  });
+}
+
+function resolveTaskTabSafe(task) {
+  return task.tabs[0]?.tabId;
+}
+
+// ---------------------------------------------------------------- task.create handlers
+
+async function handleTaskCreate(msg) {
+  const bot = String(msg.bot || "");
+  const url = typeof msg.url === "string" ? msg.url : "";
+  if (!botEnabled(bot)) throw new CmdError("bot_not_enabled", `${bot} no está habilitado en este navegador.`);
+  const check = checkUrl(url, config.blockedDomains);
+  if (check.blocked) throw new CmdError("url_blocked", "URL bloqueada.");
+  let windowId;
+  try {
+    const win = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
+    windowId = win.id;
+  } catch {
+    const win = await chrome.windows.getLastFocused();
+    windowId = win.id;
+  }
+  const tab = await chrome.tabs.create({ url, windowId, active: true });
+  const groupId = await chrome.tabs.group({ tabIds: [tab.id] });
+  const titleHint = typeof msg.title === "string" && msg.title ? msg.title : check.host || "";
+  const task = {
+    taskId: newTaskId(),
+    botSlug: bot,
+    kind: "own",
+    state: "standby",
+    epoch: 1,
+    groupId,
+    lockedOrigin: null,
+    clientMessageId: null,
+    endReason: null,
+    titleHint: sanitizeUntrustedTitle(titleHint),
+    tabs: [{
+      tabId: tab.id,
+      origin: check.origin || "",
+      host: check.host || "",
+      titleUntrusted: sanitizeUntrustedTitle(tab.title || ""),
+    }],
+    createdAt: Date.now(),
+    lastCommandAt: Date.now(),
+  };
+  tasks[task.taskId] = task;
+  await updateGroupTitle(task);
+  await saveTasks();
+  await notifyTaskStarted(task);
+  broadcastState();
+  logEvent("task", `${bot} creó un grupo propio (${check.host || check.origin})`);
+  return { taskId: task.taskId, groupId, tabId: tab.id, title: task.tabs[0].titleUntrusted };
+}
+
+async function handleTaskCreateShared(msg) {
+  const bot = String(msg.bot || "");
+  const tabId = msg.tabId;
+  const expectedOrigin = typeof msg.expectedOrigin === "string" ? msg.expectedOrigin : "";
+  const clientMessageId = typeof msg.clientMessageId === "string" ? msg.clientMessageId : null;
+  if (!botEnabled(bot)) throw new CmdError("bot_not_enabled", `${bot} no está habilitado en este navegador.`);
+  if (typeof tabId !== "number") throw new CmdError("invalid_arguments", "tabId requerido.");
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) throw new CmdError("tab_not_in_task", "La pestaña ya no existe.");
+  const check = checkUrl(tab.url || "", config.blockedDomains);
+  if (check.blocked) throw new CmdError("url_blocked", "La pestaña está en una URL bloqueada.");
+  const currentOrigin = check.origin;
+  if (expectedOrigin && currentOrigin !== expectedOrigin) {
+    throw new CmdError("origin_changed", "La pestaña cambió de origen.", { currentOrigin });
+  }
+  // Idempotent retry: same clientMessageId reuses the live task.
+  if (clientMessageId) {
+    const existing = activeTasks().find((t) => t.clientMessageId === clientMessageId && t.deviceId === undefined);
+    if (existing) return { taskId: existing.taskId, origin: existing.lockedOrigin, tabId, reused: true };
+  }
+  const clash = taskByTab(tabId);
+  if (clash) throw new CmdError("tab_not_in_task", "Esa pestaña ya pertenece a otra tarea viva.");
+  const task = {
+    taskId: newTaskId(),
+    botSlug: bot,
+    kind: "shared",
+    state: "standby",
+    epoch: 1,
+    groupId: null,
+    lockedOrigin: currentOrigin,
+    clientMessageId,
+    endReason: null,
+    titleHint: "",
+    tabs: [{
+      tabId,
+      origin: currentOrigin || "",
+      host: check.host || "",
+      titleUntrusted: sanitizeUntrustedTitle(tab.title || ""),
+    }],
+    createdAt: Date.now(),
+    lastCommandAt: Date.now(),
+  };
+  tasks[task.taskId] = task;
+  await saveTasks();
+  await notifyTaskStarted(task);
+  broadcastState();
+  logEvent("task", `${bot} recibió una pestaña compartida (${check.host || currentOrigin})`);
+  return { taskId: task.taskId, origin: currentOrigin, tabId };
+}
+
+// ---------------------------------------------------------------- WebSocket to bridge
 
 function wsSend(msg) {
   if (ws && ws.readyState === WebSocket.OPEN) {
@@ -229,21 +970,37 @@ function wsSend(msg) {
   return false;
 }
 
+function shouldKeepWsConnected() {
+  return Boolean(config.deviceId && config.token) &&
+    (config.enabledBots.length > 0 || panelPorts.size > 0 || activeTasks().length > 0);
+}
+
 function disconnectWsPolicy() {
   clearWsTimers();
   if (ws) {
     const old = ws;
     ws = null;
-    try {
-      old.close(1000, "idle_policy");
-    } catch {
-      // ignore
-    }
+    try { old.close(1000, "idle_policy"); } catch { /* ignore */ }
   }
   wsState = "idle_disconnected";
   wsError = null;
-  updateActionBadge();
+  updateBadge();
   broadcastState();
+}
+
+function clearWsTimers() {
+  if (wsKeepaliveTimer) { clearInterval(wsKeepaliveTimer); wsKeepaliveTimer = null; }
+  if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+}
+
+async function replyResult(id, producer) {
+  try {
+    const data = await producer();
+    wsSend({ type: "result", id, ok: true, data });
+  } catch (err) {
+    const wire = err instanceof CmdError ? err.toWire() : { code: "invalid_arguments", retryable: false, message: String(err?.message || err) };
+    wsSend({ type: "result", id, ok: false, error: wire });
+  }
 }
 
 function ensureWsConnection(force = false) {
@@ -253,160 +1010,145 @@ function ensureWsConnection(force = false) {
     return;
   }
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
-
   clearWsTimers();
   wsState = wsReconnectAttempt > 0 ? "reconnecting" : "connecting";
   wsError = null;
   broadcastState();
 
+  let sock;
   try {
-    const sock = new WebSocket(config.bridgeWssUrl);
-    ws = sock;
-
-    sock.addEventListener("open", () => {
-      if (ws !== sock) return;
-      wsConnectCount += 1;
-      wsReconnectAttempt = 0;
-      const summaryLeases = activeLeasesList().map((l) => ({
-        leaseId: l.leaseId,
-        botSlug: l.botSlug,
-        groupId: l.groupId,
-        state: l.state,
-        mode: l.mode,
-        epoch: l.epoch,
-      }));
-      wsSend({
-        type: "hello",
-        protocol: PROTOCOL_VERSION,
-        deviceId: config.deviceId,
-        token: config.token,
-        extVersion: chrome.runtime.getManifest().version,
-        leases: summaryLeases,
-      });
-      wsKeepaliveTimer = setInterval(() => {
-        wsSend({ type: "ping", t: Date.now() });
-      }, CLIENT_KEEPALIVE_MS);
-    });
-
-    sock.addEventListener("message", async (ev) => {
-      if (ws !== sock) return;
-      let msg;
-      try {
-        msg = JSON.parse(String(ev.data));
-      } catch {
-        return;
-      }
-      if (msg.type === "welcome") {
-        wsState = "connected";
-        wsError = null;
-        if (msg.threebotUrl && typeof msg.threebotUrl === "string") {
-          config.threebotUrl = msg.threebotUrl;
-          await saveConfig();
-        }
-        // Reconcile offline-paused leases with server response
-        for (const l of activeLeasesList()) {
-          if (l.state === "paused_offline") {
-            l.state = l.stateBeforeOffline || "human_control";
-            delete l.stateBeforeOffline;
-          }
-        }
-        await saveLeases();
-        logEvent("ws", "Conectado al bridge (hello verificado)", { connects: wsConnectCount });
-        updateActionBadge();
-        broadcastState();
-      } else if (msg.type === "ping") {
-        wsSend({ type: "pong", t: msg.t });
-      } else if (msg.type === "pong") {
-        if (typeof msg.t === "number") {
-          wsLastRttMs = Math.max(0, Date.now() - msg.t);
-          broadcastState();
-        }
-      } else if (msg.type === "lease" && msg.lease) {
-        const local = leases[msg.lease.leaseId];
-        if (local && local.state !== "revoked") {
-          local.expiresAt = msg.lease.expiresAt;
-          await saveLeases();
-          broadcastState();
-        }
-      } else if (msg.type === "lease.expired" && msg.leaseId) {
-        const local = leases[msg.leaseId];
-        if (local && local.state !== "revoked") {
-          await revokeLeaseLocal(msg.leaseId, "expired", false);
-          logEvent("lease", `Acceso de ${local.botSlug} caducado. Comparte de nuevo.`);
-        }
-      }
-    });
-
-    sock.addEventListener("close", async (ev) => {
-      if (ws !== sock) return;
-      clearWsTimers();
-      ws = null;
-
-      if (ev.code === 4403) {
-        wsState = "revoked";
-        wsError = "Dispositivo revocado o extensión no autorizada. Vuelve a vincular.";
-        logEvent("error", wsError);
-        updateActionBadge();
-        broadcastState();
-        return;
-      }
-      if (ev.code === 4426) {
-        wsState = "incompatible";
-        wsError = "Versiones incompatibles entre extensión y bridge.";
-        logEvent("error", wsError);
-        updateActionBadge();
-        broadcastState();
-        return;
-      }
-
-      // Mark active leases paused_offline while disconnected
-      let pausedAny = false;
-      for (const l of activeLeasesList()) {
-        if (l.state === "bot_active" || l.state === "human_control") {
-          l.stateBeforeOffline = l.state;
-          l.state = "paused_offline";
-          pausedAny = true;
-          await updateGroupTitleSafe(l);
-        }
-      }
-      if (pausedAny) await saveLeases();
-
-      if (!shouldKeepWsConnected()) {
-        wsState = "idle_disconnected";
-        updateActionBadge();
-        broadcastState();
-        return;
-      }
-
-      wsReconnectAttempt += 1;
-      wsState = "reconnecting";
-      const base = Math.min(30_000, 1000 * Math.pow(2, Math.min(5, wsReconnectAttempt - 1)));
-      const delay = Math.round(base * (0.8 + Math.random() * 0.4));
-      wsError = `Reconectando en ${Math.ceil(delay / 1000)} s… (código ${ev.code})`;
-      updateActionBadge();
-      broadcastState();
-      wsReconnectTimer = setTimeout(() => ensureWsConnection(), delay);
-    });
-
-    sock.addEventListener("error", () => {
-      // close event handles reconnect
-    });
+    sock = new WebSocket(config.bridgeWssUrl);
   } catch (err) {
     wsState = "error";
     wsError = String(err?.message || err);
-    updateActionBadge();
     broadcastState();
+    return;
   }
+  ws = sock;
+
+  sock.addEventListener("open", () => {
+    if (ws !== sock) return;
+    wsReconnectAttempt = 0;
+    wsSend({
+      type: "hello",
+      protocol: PROTOCOL_VERSION,
+      deviceId: config.deviceId,
+      token: config.token,
+      extVersion: chrome.runtime.getManifest().version,
+      botsEnabled: [...config.enabledBots],
+      tasks: activeTasks().map((t) => ({ taskId: t.taskId, state: t.state, epoch: t.epoch })),
+    });
+    wsKeepaliveTimer = setInterval(() => wsSend({ type: "ping", t: Date.now() }), CLIENT_KEEPALIVE_MS);
+  });
+
+  sock.addEventListener("message", async (ev) => {
+    if (ws !== sock) return;
+    let msg;
+    try { msg = JSON.parse(String(ev.data)); } catch { return; }
+    if (msg.type === "welcome") {
+      wsState = "connected";
+      wsError = null;
+      wsScopes = Array.isArray(msg.scopes) ? msg.scopes : [];
+      if (typeof msg.threebotUrl === "string") {
+        config.threebotUrl = msg.threebotUrl;
+        await saveConfig();
+      }
+      for (const task of activeTasks()) {
+        if (task.state === "paused_offline") {
+          task.state = task.stateBeforeOffline || "standby";
+          task.stateBeforeOffline = undefined;
+        }
+      }
+      await saveTasks();
+      logEvent("ws", "Conectado al bridge");
+      broadcastState();
+    } else if (msg.type === "ping") {
+      wsSend({ type: "pong", t: msg.t });
+    } else if (msg.type === "cmd") {
+      await replyResult(msg.id, () => handleCmd(msg));
+    } else if (msg.type === "task.create") {
+      await replyResult(msg.id, () => handleTaskCreate(msg));
+    } else if (msg.type === "task.createShared") {
+      await replyResult(msg.id, () => handleTaskCreateShared(msg));
+    } else if (msg.type === "task.update" && msg.task) {
+      // Bridge mirror (e.g. idle sweep): adopt newer epoch/state locally.
+      const local = tasks[msg.task.taskId];
+      if (local && local.state !== "ended" && typeof msg.task.epoch === "number" && msg.task.epoch >= local.epoch) {
+        local.epoch = msg.task.epoch;
+        if (msg.task.state && msg.task.state !== "ended") local.state = msg.task.state;
+        await saveTasks();
+        broadcastState();
+      }
+    } else if (msg.type === "chat.res") {
+      const entry = chatReqs.get(msg.id);
+      if (entry) {
+        chatReqs.delete(msg.id);
+        if (entry.op === "subscribe" && msg.ok && msg.data?.subId) {
+          chatSubs.set(msg.data.subId, entry.port);
+        }
+        try { entry.port.postMessage({ type: "chat.res", id: entry.panelId, ok: msg.ok === true, data: msg.data, error: msg.error }); } catch { /* port gone */ }
+      }
+    } else if (msg.type === "chat.frame" || msg.type === "chat.resync" || msg.type === "chat.end") {
+      const port = chatSubs.get(msg.subId);
+      if (port) {
+        try { port.postMessage({ v: PROTOCOL_VERSION, ...msg }); } catch { /* port gone */ }
+        if (msg.type === "chat.end") chatSubs.delete(msg.subId);
+      }
+    }
+  });
+
+  sock.addEventListener("close", async (ev) => {
+    if (ws !== sock) return;
+    clearWsTimers();
+    ws = null;
+    if (ev.code === 4403) {
+      wsState = "revoked";
+      wsError = "Dispositivo revocado. Vuelve a vincular.";
+      logEvent("error", wsError);
+      updateBadge();
+      broadcastState();
+      return;
+    }
+    if (ev.code === 4426) {
+      wsState = "incompatible";
+      wsError = "Versiones incompatibles entre extensión y bridge.";
+      logEvent("error", wsError);
+      updateBadge();
+      broadcastState();
+      return;
+    }
+    let pausedAny = false;
+    for (const task of activeTasks()) {
+      if (task.state === "standby" || task.state === "active" || task.state === "human_control") {
+        task.stateBeforeOffline = task.state;
+        task.state = "paused_offline";
+        pausedAny = true;
+      }
+    }
+    if (pausedAny) await saveTasks();
+    if (!shouldKeepWsConnected()) {
+      wsState = "idle_disconnected";
+      updateBadge();
+      broadcastState();
+      return;
+    }
+    wsReconnectAttempt += 1;
+    wsState = "reconnecting";
+    const base = Math.min(30_000, 1000 * Math.pow(2, Math.min(5, wsReconnectAttempt - 1)));
+    const delay = Math.round(base * (0.8 + Math.random() * 0.4));
+    wsError = `Reconectando en ${Math.ceil(delay / 1000)} s…`;
+    updateBadge();
+    broadcastState();
+    wsReconnectTimer = setTimeout(() => ensureWsConnection(), delay);
+  });
+
+  sock.addEventListener("error", () => { /* close handles reconnect */ });
 }
 
 async function pairWithBridge({ bridgeWssUrl, code, deviceName }) {
   return new Promise((resolve) => {
     let settled = false;
-    const finish = (res) => {
-      if (settled) return;
-      settled = true;
-      resolve(res);
-    };
+    const finish = (res) => { if (!settled) { settled = true; resolve(res); } };
     let sock;
     try {
       sock = new WebSocket(bridgeWssUrl);
@@ -415,44 +1157,34 @@ async function pairWithBridge({ bridgeWssUrl, code, deviceName }) {
       return;
     }
     const timer = setTimeout(() => {
-      try { sock.close(); } catch {}
+      try { sock.close(); } catch { /* ignore */ }
       finish({ ok: false, error: "No se puede conectar al bridge (timeout)." });
     }, 8000);
-
     sock.addEventListener("open", () => {
-      sock.send(
-        JSON.stringify({
-          v: PROTOCOL_VERSION,
-          type: "pair",
-          code,
-          deviceName: deviceName || "Brave-Lenovo",
-          extVersion: chrome.runtime.getManifest().version,
-        }),
-      );
+      sock.send(JSON.stringify({
+        v: PROTOCOL_VERSION, type: "pair", code,
+        deviceName: deviceName || "Brave-Lenovo",
+        extVersion: chrome.runtime.getManifest().version,
+      }));
     });
-
     sock.addEventListener("message", async (ev) => {
       let msg;
-      try {
-        msg = JSON.parse(String(ev.data));
-      } catch {
-        return;
-      }
+      try { msg = JSON.parse(String(ev.data)); } catch { return; }
       if (msg.type === "paired" && msg.deviceId && msg.token) {
         clearTimeout(timer);
         config.bridgeWssUrl = bridgeWssUrl;
         config.deviceId = msg.deviceId;
         config.token = msg.token;
         config.deviceName = deviceName || "Brave-Lenovo";
+        wsScopes = Array.isArray(msg.scopes) ? msg.scopes : [];
         if (msg.threebotUrl) config.threebotUrl = msg.threebotUrl;
         await saveConfig();
-        try { sock.close(1000, "paired"); } catch {}
+        try { sock.close(1000, "paired"); } catch { /* ignore */ }
         logEvent("pair", `Dispositivo conectado (${msg.deviceId})`);
         ensureWsConnection(true);
-        finish({ ok: true, deviceId: msg.deviceId, threebotUrl: config.threebotUrl });
+        finish({ ok: true, deviceId: msg.deviceId, scopes: wsScopes, threebotUrl: config.threebotUrl });
       }
     });
-
     sock.addEventListener("close", (ev) => {
       clearTimeout(timer);
       if (settled) return;
@@ -462,7 +1194,6 @@ async function pairWithBridge({ bridgeWssUrl, code, deviceName }) {
       else if (ev.code === 4403) errMsg = "Esta extensión no está autorizada para este bridge.";
       finish({ ok: false, error: errMsg });
     });
-
     sock.addEventListener("error", () => {
       clearTimeout(timer);
       finish({ ok: false, error: "No se puede conectar al bridge. Revisa Tailscale y el puerto :10007." });
@@ -470,367 +1201,256 @@ async function pairWithBridge({ bridgeWssUrl, code, deviceName }) {
   });
 }
 
-async function attachTabSafe(tabId) {
-  if (attachedTabIds.has(tabId)) return { ok: true, already: true };
-  const t0 = performance.now();
-  try {
-    await chrome.debugger.attach({ tabId }, "1.3");
-    attachedTabIds.add(tabId);
-    return { ok: true, ms: Math.round(performance.now() - t0) };
-  } catch (err) {
-    const msg = String(err?.message || err);
-    const busy = /Another debugger|already attached/i.test(msg);
-    return {
-      ok: false,
-      code: busy ? "debugger_unavailable" : "attach_failed",
-      message: busy
-        ? "No se puede controlar esta pestaña: DevTools u otra extensión podría estar usándola. Ciérralo y reintenta."
-        : msg,
-    };
+function sendDeviceBots() {
+  wsSend({ type: "device.bots", enabled: [...config.enabledBots] });
+}
+
+// ---------------------------------------------------------------- panel messages
+
+async function handlePanelMessage(msg) {
+  switch (msg?.type) {
+    case "getState":
+      return { ok: true, state: getPublicState() };
+    case "pair":
+      return pairWithBridge(msg);
+    case "forgetPairing": {
+      await stopAllLocal("device_revoked");
+      config.deviceId = null;
+      config.token = null;
+      config.enabledBots = [];
+      await saveConfig();
+      disconnectWsPolicy();
+      logEvent("pair", "Vinculación local olvidada.");
+      return { ok: true };
+    }
+    case "enableBot": {
+      const slug = String(msg.botSlug || "");
+      if (!slug) return { ok: false, error: "botSlug requerido" };
+      if (!config.enabledBots.includes(slug)) config.enabledBots.push(slug);
+      await saveConfig();
+      sendDeviceBots();
+      ensureWsConnection(true);
+      logEvent("bots", `${slug} habilitado en este navegador`);
+      return { ok: true, enabledBots: [...config.enabledBots] };
+    }
+    case "disableBot": {
+      const slug = String(msg.botSlug || "");
+      config.enabledBots = config.enabledBots.filter((s) => s !== slug);
+      await saveConfig();
+      for (const task of activeTasks().filter((t) => t.botSlug === slug)) {
+        await endTaskLocal(task.taskId, "bot_disabled", true);
+      }
+      sendDeviceBots();
+      logEvent("bots", `${slug} deshabilitado en este navegador`);
+      return { ok: true, enabledBots: [...config.enabledBots] };
+    }
+    case "updateSettings": {
+      if (typeof msg.theme === "string") config.theme = msg.theme;
+      if (Array.isArray(msg.blockedDomains)) config.blockedDomains = msg.blockedDomains.filter((d) => typeof d === "string").slice(0, 200);
+      if (Array.isArray(msg.sensitiveDomains)) config.sensitiveDomains = msg.sensitiveDomains.filter((d) => typeof d === "string").slice(0, 200);
+      if (typeof msg.bridgeWssUrl === "string" && msg.bridgeWssUrl.startsWith("wss://")) {
+        const changed = msg.bridgeWssUrl !== config.bridgeWssUrl;
+        config.bridgeWssUrl = msg.bridgeWssUrl;
+        if (changed) { disconnectWsPolicy(); }
+      }
+      await saveConfig();
+      broadcastState();
+      return { ok: true };
+    }
+    case "confirmResult": {
+      const ok = resolveConfirmation(String(msg.id || ""), msg.approved === true ? "allowed" : "denied");
+      return { ok };
+    }
+    case "stopTask": {
+      const taskId = String(msg.taskId || "");
+      const done = await endTaskLocal(taskId, "stop", true);
+      logEvent("stop", done ? `Tarea de ${done.botSlug} detenida` : "Tarea no encontrada");
+      return { ok: Boolean(done) };
+    }
+    case "stopAll":
+      return stopAllLocal("stop_all");
+    case "takeOver":
+      return setTaskControl(String(msg.taskId || ""), "human_control");
+    case "handBack":
+      return setTaskControl(String(msg.taskId || ""), "standby");
+    case "getActiveTab": {
+      let tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
+      if (!tabs?.length) {
+        try {
+          const win = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
+          tabs = await chrome.tabs.query({ active: true, windowId: win.id });
+        } catch { /* ignore */ }
+      }
+      const tab = tabs?.[0];
+      if (!tab || typeof tab.id !== "number") return { ok: false, error: "Sin pestaña activa" };
+      const check = checkUrl(tab.url || "", config.blockedDomains);
+      return {
+        ok: true,
+        tabId: tab.id,
+        url: tab.url || "",
+        origin: check.origin || originOf(tab.url || "") || "",
+        host: check.host || hostOf(tab.url || "") || "",
+        titleUntrusted: sanitizeUntrustedTitle(tab.title || ""),
+        faviconUrl: tab.favIconUrl || "",
+        blocked: check.blocked,
+        sensitive: isSensitiveDomain(tab.url || "", config.sensitiveDomains),
+      };
+    }
+    default:
+      return { ok: false, error: "unknown_message" };
   }
 }
 
-async function detachTabSafe(tabId, reason) {
-  const t0 = performance.now();
-  try {
-    await chrome.debugger.detach({ tabId });
-  } catch {
-    // already detached or tab closed
-  }
-  attachedTabIds.delete(tabId);
-  return Math.round(performance.now() - t0);
-}
-
-async function updateGroupTitleSafe(lease) {
-  try {
-    await chrome.tabGroups.update(lease.groupId, {
-      title: groupTitleFor(lease.botSlug, lease.state, lease.mode),
-      color: colorForBot(lease.botSlug),
-    });
-  } catch {
-    // group may be closed
-  }
-}
-
-async function shareCurrentTab({ botSlug, mode = "read", createNewTab = false }) {
-  let tab;
-  if (createNewTab) {
-    tab = await chrome.tabs.create({ url: "https://example.com", active: true });
-  } else {
-    const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    tab = active;
-  }
-  if (!tab || typeof tab.id !== "number") {
-    return { ok: false, error: "No se encontró ninguna pestaña activa." };
-  }
-
-  const check = isBlockedUrl(tab.url || "", config.blockedDomains);
-  if (check.blocked) {
-    const msg = check.scheme
-      ? "Esta página del sistema está bloqueada; el Bot no puede acceder."
-      : `Esta página (${check.reason}) está bloqueada en tus ajustes.`;
-    logEvent("policy", msg);
-    return { ok: false, error: msg };
-  }
-
-  // Reuse existing active lease for this bot if present
-  let existing = activeLeasesList().find((l) => l.botSlug === botSlug);
-  let groupId;
-  try {
-    if (existing) {
-      groupId = await chrome.tabs.group({ groupId: existing.groupId, tabIds: [tab.id] });
-    } else {
-      groupId = await chrome.tabs.group({ tabIds: [tab.id] });
-    }
-  } catch (err) {
-    return { ok: false, error: `No se pudo agrupar la pestaña: ${err?.message || err}` };
-  }
-
-  const attachRes = await attachTabSafe(tab.id);
-  if (!attachRes.ok) {
-    // Ungroup if we just created a brand new group and attach failed
-    if (!existing) {
-      try { await chrome.tabs.ungroup([tab.id]); } catch {}
-    }
-    logEvent("error", attachRes.message);
-    return { ok: false, error: attachRes.message };
-  }
-
-  const tabEntry = {
-    tabId: tab.id,
-    origin: check.origin,
-    titleUntrusted: String(tab.title || "").replace(/[\r\n\t]+/g, " ").trim().slice(0, 80),
-  };
-
-  let lease;
-  if (existing) {
-    existing.epoch += 1;
-    existing.mode = mode;
-    existing.state = "bot_active";
-    if (mode === "act" && check.origin && !existing.approvedOrigins.includes(check.origin)) {
-      existing.approvedOrigins.push(check.origin);
-    }
-    if (!existing.tabs.some((t) => t.tabId === tab.id)) {
-      existing.tabs.push(tabEntry);
-    }
-    lease = existing;
-    wsSend({
-      type: "lease.update",
-      leaseId: lease.leaseId,
-      state: lease.state,
-      mode: lease.mode,
-      epoch: lease.epoch,
-      approvedOrigins: lease.approvedOrigins,
-      tabs: lease.tabs,
-    });
-  } else {
-    const leaseId = `local_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-    lease = {
-      leaseId,
-      botSlug,
-      groupId,
-      state: "bot_active",
-      mode,
-      epoch: 1,
-      approvedOrigins: mode === "act" && check.origin ? [check.origin] : [],
-      tabs: [tabEntry],
-      createdAt: Date.now(),
-      expiresAt: Date.now() + LEASE_IDLE_TTL_MS,
-    };
-    leases[leaseId] = lease;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      wsSend({
-        type: "lease.grant",
-        botSlug,
-        groupId,
-        mode,
-        tabs: lease.tabs,
+let chatCounter = 0;
+function forwardChatReq(port, msg) {
+  chatCounter += 1;
+  const bridgeId = `sw${chatCounter}_${String(msg.id ?? chatCounter)}`;
+  chatReqs.set(bridgeId, { port, panelId: msg.id, op: String(msg.op || "") });
+  const sent = wsSend({ type: "chat.req", id: bridgeId, op: msg.op, args: msg.args || {} });
+  if (!sent) {
+    chatReqs.delete(bridgeId);
+    try {
+      port.postMessage({
+        type: "chat.res", id: msg.id, ok: false,
+        error: { code: "device_offline", retryable: true, message: "Sin conexión con el bridge." },
       });
-    }
+    } catch { /* port gone */ }
   }
-
-  await updateGroupTitleSafe(lease);
-  await saveLeases();
-  ensureWsConnection();
-  logEvent("lease", `Pestaña compartida con ${botSlug} (${mode === "act" ? "actúa" : "lee"}, attach ${attachRes.ms ?? 0} ms)`, {
-    origin: check.origin,
-    groupId,
-  });
-  return { ok: true, lease, attachMs: attachRes.ms ?? 0 };
 }
 
-async function setLeaseControl(leaseId, targetState) {
-  const lease = leases[leaseId];
-  if (!lease || lease.state === "revoked" || lease.state === "expired") return { ok: false, error: "Sin acceso activo." };
+// ---------------------------------------------------------------- listeners
 
-  const t0 = performance.now();
-  lease.epoch += 1;
-
-  if (targetState === "human_control") {
-    lease.state = "human_control";
-    for (const tb of lease.tabs) {
-      await detachTabSafe(tb.tabId, "take_over");
+chrome.debugger.onDetach.addListener(async (source, reason) => {
+  if (typeof source.tabId !== "number") return;
+  attachedTabs.delete(source.tabId);
+  if (reason === "canceled_by_user") {
+    const task = taskByTab(source.tabId);
+    if (task && task.state !== "ended") {
+      await endTaskLocal(task.taskId, "infobar_cancel", true);
+      logEvent("control", `Cancelaste la depuración: tarea de ${task.botSlug} terminada.`);
     }
-  } else if (targetState === "bot_active") {
-    for (const tb of lease.tabs) {
-      const r = await attachTabSafe(tb.tabId);
-      if (!r.ok) {
-        logEvent("error", r.message);
-        return { ok: false, error: r.message };
-      }
-    }
-    lease.state = "bot_active";
   }
+});
 
-  await updateGroupTitleSafe(lease);
-  await saveLeases();
-  wsSend({
-    type: "lease.update",
-    leaseId: lease.leaseId,
-    state: lease.state,
-    mode: lease.mode,
-    epoch: lease.epoch,
-    reason: targetState,
-  });
-  const ms = Math.round(performance.now() - t0);
-  logEvent("control", targetState === "human_control" ? `Tienes el control (${ms} ms, detach local)` : `Control devuelto a ${lease.botSlug} (${ms} ms)`);
-  return { ok: true, ms };
-}
-
-async function upgradeLeaseMode(leaseId, mode, approveOrigin) {
-  const lease = leases[leaseId];
-  if (!lease || lease.state === "revoked" || lease.state === "expired") return { ok: false, error: "Sin acceso activo." };
-  lease.epoch += 1;
-  lease.mode = mode;
-  if (mode === "act" && approveOrigin && !lease.approvedOrigins.includes(approveOrigin)) {
-    lease.approvedOrigins.push(approveOrigin);
-  }
-  await updateGroupTitleSafe(lease);
-  await saveLeases();
-  wsSend({
-    type: "lease.update",
-    leaseId: lease.leaseId,
-    state: lease.state,
-    mode: lease.mode,
-    epoch: lease.epoch,
-    approvedOrigins: lease.approvedOrigins,
-    reason: "mode_change",
-  });
-  logEvent("lease", mode === "act" ? `${lease.botSlug} ahora puede actuar en ${approveOrigin || "orígenes aprobados"}` : `${lease.botSlug} reducido a solo lectura`);
-  return { ok: true, lease };
-}
-
-async function revokeLeaseLocal(leaseId, finalState = "revoked", notifyBridge = true) {
-  const lease = leases[leaseId];
-  if (!lease) return { ok: false, ms: 0 };
-  const t0 = performance.now();
-  lease.state = finalState;
-  lease.epoch += 1;
-
-  for (const tb of lease.tabs || []) {
-    await detachTabSafe(tb.tabId, finalState);
-  }
-  await saveLeases();
-  if (notifyBridge) {
-    wsSend({
-      type: "lease.update",
-      leaseId: lease.leaseId,
-      state: finalState,
-      epoch: lease.epoch,
-      reason: "user_stop",
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  if (typeof source.tabId !== "number") return;
+  const tabId = source.tabId;
+  if (method === "Page.javascriptDialogOpening") {
+    pendingDialogs.set(tabId, {
+      type: String(params?.type || "alert"),
+      message: String(params?.message || "").replace(/[\r\n\t]+/g, " ").slice(0, 500),
     });
+  } else if (method === "Page.lifecycleEvent" && params?.name === "load") {
+    const waiters = loadWaiters.get(tabId);
+    if (waiters) for (const resolve of waiters) resolve();
   }
-  const ms = Math.round(performance.now() - t0);
-  if (!shouldKeepWsConnected()) disconnectWsPolicy();
-  return { ok: true, ms };
-}
+});
 
-async function stopAll(source = "button") {
-  const t0 = performance.now();
-  const active = activeLeasesList();
-  for (const l of active) {
-    await revokeLeaseLocal(l.leaseId, "revoked", true);
+chrome.tabs.onCreated.addListener((tab) => {
+  if (typeof tab.id === "number") {
+    recentTabs.set(tab.id, { openerTabId: tab.openerTabId ?? null, windowId: tab.windowId, at: Date.now() });
   }
-  // Extra belt-and-suspenders: detach anything still attached
-  await cleanupOrphanDebuggers();
-  const ms = Math.round(performance.now() - t0);
-  logEvent("stop", `Todos los accesos al navegador detenidos (${source}, ${ms} ms, offline-safe)`, { count: active.length, ms });
-  return { ok: true, count: active.length, ms };
-}
+});
 
-async function runPhase0AxTreeTest(leaseId) {
-  const lease = leases[leaseId];
-  if (!lease || lease.state !== "bot_active" || !lease.tabs?.length) {
-    return { ok: false, error: "Necesitas una pestaña compartida en estado activo para probar CDP." };
-  }
-  const tabId = lease.tabs[0].tabId;
-  const t0 = performance.now();
-  try {
-    const res = await chrome.debugger.sendCommand({ tabId }, "Accessibility.getFullAXTree", { depth: 3 });
-    const ms = Math.round(performance.now() - t0);
-    const nodeCount = Array.isArray(res?.nodes) ? res.nodes.length : 0;
-    logEvent("cdp", `AXTree OK en tab ${tabId}: ${nodeCount} nodos (${ms} ms, sin Runtime.evaluate)`);
-    return { ok: true, tabId, nodeCount, ms };
-  } catch (err) {
-    const msg = String(err?.message || err);
-    logEvent("error", `AXTree falló: ${msg}`);
-    return { ok: false, error: msg };
-  }
-}
-
-// Enforce hard local isolation on tab drag-out or navigation to blocked URL
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  for (const lease of activeLeasesList()) {
-    const idx = lease.tabs.findIndex((t) => t.tabId === tabId);
-    if (idx === -1) continue;
+  const task = taskByTab(tabId);
+  if (!task) return;
 
-    // 1. Tab dragged OUT of leased group -> immediate local detach!
-    if (changeInfo.groupId !== undefined && changeInfo.groupId !== lease.groupId) {
-      const ms = await detachTabSafe(tabId, "dragged_out_of_group");
-      lease.tabs.splice(idx, 1);
-      lease.epoch += 1;
-      if (lease.tabs.length === 0) {
-        await revokeLeaseLocal(lease.leaseId, "revoked", true);
-        logEvent("isolation", `Pestaña sacada del grupo → acceso de ${lease.botSlug} detenido (detach ${ms} ms)`);
-      } else {
-        await saveLeases();
-        wsSend({
-          type: "lease.update",
-          leaseId: lease.leaseId,
-          state: lease.state,
-          epoch: lease.epoch,
-          tabs: lease.tabs,
-          reason: "tab_removed_from_group",
-        });
-        logEvent("isolation", `Esta pestaña ya no está compartida con ${lease.botSlug} (detach ${ms} ms)`);
-      }
+  if (changeInfo.groupId !== undefined && task.kind === "own" && task.groupId != null && changeInfo.groupId !== task.groupId) {
+    await safeDetach(tabId);
+    task.tabs = task.tabs.filter((tb) => tb.tabId !== tabId);
+    task.epoch += 1;
+    if (task.tabs.length === 0) {
+      await endTaskLocal(task.taskId, "tab_left_group", true);
+      logEvent("isolation", `Pestaña fuera del grupo: tarea de ${task.botSlug} terminada.`);
+    } else {
+      await saveTasks();
+      sendTaskUpdate(task);
+      logEvent("isolation", `Pestaña retirada del grupo de ${task.botSlug}.`);
+    }
+    return;
+  }
+
+  if (changeInfo.url) {
+    const check = checkUrl(changeInfo.url, config.blockedDomains);
+    if (check.blocked) {
+      await endTaskLocal(task.taskId, "origin_changed", true);
+      logEvent("policy", `Navegación a URL bloqueada: tarea de ${task.botSlug} terminada.`);
       return;
     }
-
-    // 2. Tab navigated to blocked URL -> detach & reject
-    if (changeInfo.url) {
-      const check = isBlockedUrl(changeInfo.url, config.blockedDomains);
-      if (check.blocked) {
-        const ms = await detachTabSafe(tabId, "url_blocked");
-        logEvent("policy", `Navegación a página bloqueada (${check.reason}) → detach inmediato (${ms} ms)`);
-      } else {
-        lease.tabs[idx].origin = check.origin;
-        if (lease.mode === "act" && !lease.approvedOrigins.includes(check.origin)) {
-          logEvent("policy", `Nuevo origen ${check.origin} fuera de orígenes aprobados para act (solo lectura hasta aprobación).`);
-        }
-        await saveLeases();
+    if (task.kind === "shared" && task.lockedOrigin && check.origin !== task.lockedOrigin) {
+      const expected = expectedNavigations.get(tabId);
+      const botInitiated = expected && expected.origin === check.origin && expected.until > Date.now();
+      if (!botInitiated) {
+        await endTaskLocal(task.taskId, "origin_changed", true);
+        logEvent("task", `La pestaña compartida cambió de origen: acceso de ${task.botSlug} terminado.`);
+        return;
       }
+      expectedNavigations.delete(tabId);
+    }
+    const entry = task.tabs.find((tb) => tb.tabId === tabId);
+    if (entry) {
+      entry.origin = check.origin || entry.origin;
+      entry.host = check.host || entry.host;
+      await saveTasks();
+      sendTaskUpdate(task);
     }
   }
 });
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
-  attachedTabIds.delete(tabId);
-  for (const lease of activeLeasesList()) {
-    const idx = lease.tabs.findIndex((t) => t.tabId === tabId);
-    if (idx === -1) continue;
-    lease.tabs.splice(idx, 1);
-    lease.epoch += 1;
-    if (lease.tabs.length === 0) {
-      await revokeLeaseLocal(lease.leaseId, "revoked", true);
-      logEvent("lease", `Pestaña cerrada → acceso de ${lease.botSlug} detenido.`);
-    } else {
-      await saveLeases();
-    }
+  attachedTabs.delete(tabId);
+  snapshotsByTab.delete(tabId);
+  recentTabs.delete(tabId);
+  const task = taskByTab(tabId);
+  if (!task) return;
+  if (task.kind === "shared") {
+    await endTaskLocal(task.taskId, "tab_closed", true);
+    logEvent("task", `Pestaña compartida cerrada: tarea de ${task.botSlug} terminada.`);
+    return;
+  }
+  task.tabs = task.tabs.filter((tb) => tb.tabId !== tabId);
+  task.epoch += 1;
+  if (task.tabs.length === 0) {
+    await endTaskLocal(task.taskId, "tab_closed", true);
+  } else {
+    await saveTasks();
+    sendTaskUpdate(task);
   }
 });
 
-chrome.debugger.onDetach.addListener(async (source, reason) => {
-  if (typeof source.tabId === "number") {
-    attachedTabIds.delete(source.tabId);
-    if (reason === "canceled_by_user") {
-      // User clicked "Cancel" on Chrome/Brave's native debugging banner -> immediate Take over!
-      for (const lease of activeLeasesList()) {
-        if (lease.tabs.some((t) => t.tabId === source.tabId) && lease.state === "bot_active") {
-          await setLeaseControl(lease.leaseId, "human_control");
-          logEvent("control", "Banner de depuración cancelado por usuario → control humano activado.");
-        }
-      }
-    }
+chrome.tabGroups.onRemoved.addListener(async (group) => {
+  for (const task of activeTasks().filter((t) => t.kind === "own" && t.groupId === group.id)) {
+    await endTaskLocal(task.taskId, "group_closed", true);
+    logEvent("task", `Grupo de ${task.botSlug} cerrado por el usuario.`);
   }
 });
 
 chrome.commands.onCommand.addListener(async (command) => {
-  if (command === "stop-all") {
-    await stopAll("shortcut");
-  }
+  if (command === "stop-all") await stopAllLocal("stop_all");
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === WATCHDOG_ALARM && shouldKeepWsConnected()) {
-    ensureWsConnection();
-  }
+  if (alarm.name === WATCHDOG_ALARM && shouldKeepWsConnected()) ensureWsConnection();
 });
 
 chrome.idle.onStateChanged.addListener((newState) => {
-  if (newState === "active" && shouldKeepWsConnected()) {
-    logEvent("ws", "Equipo reanudado (idle → active), verificando conexión…");
-    ensureWsConnection();
+  if (newState === "active" && shouldKeepWsConnected()) ensureWsConnection();
+});
+
+chrome.notifications.onButtonClicked.addListener(async (notificationId, buttonIndex) => {
+  if (notificationId.startsWith("tb-confirm-")) {
+    resolveConfirmation(notificationId.slice("tb-confirm-".length), buttonIndex === 0 ? "allowed" : "denied");
+  } else if (notificationId.startsWith("tb-task-") && buttonIndex === 0) {
+    const taskId = notificationId.slice("tb-task-".length);
+    await endTaskLocal(taskId, "stop", true);
+    logEvent("stop", `Tarea detenida desde la notificación.`);
+  }
+});
+
+chrome.notifications.onClosed.addListener((notificationId, byUser) => {
+  if (byUser && notificationId.startsWith("tb-confirm-")) {
+    resolveConfirmation(notificationId.slice("tb-confirm-".length), "denied");
   }
 });
 
@@ -838,81 +1458,46 @@ chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== "panel") return;
   panelPorts.add(port);
   ensureWsConnection();
-  port.postMessage({ type: "state", state: getPublicState() });
+  try { port.postMessage({ type: "state", state: getPublicState() }); } catch { /* ignore */ }
+  port.onMessage.addListener((msg) => {
+    if (msg?.type === "chat.req") {
+      forwardChatReq(port, msg);
+      return;
+    }
+    void handlePanelMessage(msg).then((res) => {
+      try { port.postMessage({ type: "panel.res", ...(res || {}) }); } catch { /* ignore */ }
+    }).catch((err) => {
+      try { port.postMessage({ type: "panel.res", ok: false, error: String(err?.message || err) }); } catch { /* ignore */ }
+    });
+  });
   port.onDisconnect.addListener(() => {
     panelPorts.delete(port);
-    if (!shouldKeepWsConnected()) {
-      disconnectWsPolicy();
+    for (const [subId, subPort] of chatSubs) {
+      if (subPort === port) chatSubs.delete(subId);
     }
+    if (!shouldKeepWsConnected()) disconnectWsPolicy();
   });
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  (async () => {
-    switch (msg?.type) {
-      case "getState":
-        return { ok: true, state: getPublicState() };
-      case "pair":
-        return await pairWithBridge(msg);
-      case "forgetPairing":
-        await stopAll("forget_pairing");
-        config.deviceId = null;
-        config.token = null;
-        await saveConfig();
-        disconnectWsPolicy();
-        logEvent("pair", "Vinculación local olvidada.");
-        return { ok: true };
-      case "updateSettings":
-        if (typeof msg.selectedBot === "string") config.selectedBot = msg.selectedBot;
-        if (typeof msg.theme === "string") config.theme = msg.theme;
-        if (typeof msg.threebotUrl === "string" && msg.threebotUrl.startsWith("https://")) config.threebotUrl = msg.threebotUrl;
-        if (Array.isArray(msg.blockedDomains)) config.blockedDomains = msg.blockedDomains;
-        await saveConfig();
-        broadcastState();
-        return { ok: true };
-      case "shareCurrentTab":
-        return await shareCurrentTab({ botSlug: msg.botSlug || config.selectedBot, mode: msg.mode || "read", createNewTab: Boolean(msg.createNewTab) });
-      case "takeOver":
-        return await setLeaseControl(msg.leaseId, "human_control");
-      case "handBack":
-        return await setLeaseControl(msg.leaseId, "bot_active");
-      case "upgradeMode":
-        return await upgradeLeaseMode(msg.leaseId, msg.mode, msg.approveOrigin);
-      case "stopLease": {
-        const r = await revokeLeaseLocal(msg.leaseId, "revoked", true);
-        logEvent("stop", `Acceso al navegador detenido (${r.ms} ms, offline-safe)`);
-        return r;
-      }
-      case "stopAll":
-        return await stopAll("panel_button");
-      case "pingBridge":
-        if (wsSend({ type: "ping", t: Date.now() })) return { ok: true };
-        ensureWsConnection(true);
-        return { ok: false, error: "WebSocket no conectado aún; reconectando…" };
-      case "testAxTree":
-        return await runPhase0AxTreeTest(msg.leaseId);
-      case "getCurrentTabOrigin": {
-        const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-        if (!active?.url) return { ok: false };
-        const check = isBlockedUrl(active.url, config.blockedDomains);
-        return { ok: !check.blocked, origin: check.origin || "", title: active.title || "", blockedReason: check.reason || null };
-      }
-      default:
-        return { ok: false, error: "unknown_message" };
-    }
-  })()
+  handlePanelMessage(msg)
     .then(sendResponse)
     .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
   return true;
 });
 
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {});
+  try { chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }); } catch { /* ignore */ }
   chrome.alarms.create(WATCHDOG_ALARM, { periodInMinutes: 0.5 });
 });
 
-chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {});
+chrome.runtime.onStartup.addListener(() => {
+  chrome.alarms.create(WATCHDOG_ALARM, { periodInMinutes: 0.5 });
+  void loadState().then(() => { if (shouldKeepWsConnected()) ensureWsConnection(true); });
+});
+
+try { chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }); } catch { /* ignore */ }
 chrome.alarms.create(WATCHDOG_ALARM, { periodInMinutes: 0.5 });
-loadState().then(() => {
-  if (shouldKeepWsConnected()) ensureWsConnection();
+void loadState().then(() => {
+  if (shouldKeepWsConnected()) ensureWsConnection(true);
 });
