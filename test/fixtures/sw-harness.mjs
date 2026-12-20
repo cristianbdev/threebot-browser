@@ -55,7 +55,7 @@ globalThis.chrome = {
   },
   tabs: {
     TAB_ID_NONE: -1,
-    onCreated: ev("tabs.onCreated"), onUpdated: ev("tabs.onUpdated"), onRemoved: ev("tabs.onRemoved"),
+    onCreated: ev("tabs.onCreated"), onUpdated: ev("tabs.onUpdated"), onRemoved: ev("tabs.onRemoved"), onActivated: ev("tabs.onActivated"),
     get: async (id) => ({ id, url: tabUrl, title: "T", status: "complete", windowId: 1 }),
     query: async () => [], create: async () => ({ id: 99 }), group: async () => 1, remove: async () => {},
   },
