@@ -14,6 +14,9 @@ export interface McpHttpServerOptions {
   bots: InMemoryBotRegistry;
   tools: ToolExecutor;
   store?: JsonFileStore;
+  /** Shared signal (Embed v3 row 3): slug -> last authenticated MCP call (epoch ms). */
+  mcpSeenAt?: Map<string, number>;
+  onMcpSeen?: (botSlug: string) => void;
 }
 
 /**
@@ -45,6 +48,10 @@ export class LoopbackMcpServer {
       }
       this.sendJson(res, 404, { error: "not found" });
     });
+  }
+
+  mcpSeenAtFor(botSlug: string): number | null {
+    return this.opts.mcpSeenAt?.get(botSlug) ?? null;
   }
 
   getObservedHeaderNames(): string[][] {
@@ -110,6 +117,10 @@ export class LoopbackMcpServer {
     if (this.observedMcpHeaderNames.length > 20) this.observedMcpHeaderNames.shift();
 
     const botSlug = this.authenticateBot(req);
+    if (botSlug) {
+      this.opts.mcpSeenAt?.set(botSlug, Date.now());
+      this.opts.onMcpSeen?.(botSlug);
+    }
     if (!botSlug) {
       this.opts.store?.appendAudit({ event: "mcp.auth_failed", outcome: "denied" });
       this.sendJson(res, 401, { error: "unauthorized" });

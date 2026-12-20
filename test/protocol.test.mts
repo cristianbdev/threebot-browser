@@ -19,18 +19,20 @@ test("envelope validation requires v=2 objects with a type", () => {
   assert.equal(protocol.isValidEnvelope([1, 2]), false);
 });
 
-test("known message types cover tasks, chat relay and confirmations", () => {
+test("known message types cover tasks, shared creation and confirmations (no chat relay)", () => {
   for (const t of [
     "hello", "welcome", "paired", "device.bots",
-    "task.create", "task.createShared", "task.update",
+    "task.create", "task.createShared", "task.sharedCreated", "task.update",
     "cmd", "result",
     "confirm.request", "confirm.result",
-    "chat.req", "chat.res", "chat.frame", "chat.resync", "chat.end",
   ]) {
     assert.equal(protocol.isKnownMessageType(t), true, t);
   }
-  assert.equal(protocol.isKnownMessageType("lease.grant"), false);
-  assert.equal(protocol.isKnownMessageType("eval"), false);
+  for (const t of ["chat.req", "chat.res", "chat.frame", "chat.resync", "chat.end", "lease.grant", "eval"]) {
+    assert.equal(protocol.isKnownMessageType(t), false, t);
+  }
+  assert.deepEqual([...protocol.DEVICE_SCOPES], ["browser"]);
+  assert.equal("CHAT_TEXT_MAX_BYTES" in protocol, false);
 });
 
 test("originOf returns only http(s) origins, without path or query", () => {

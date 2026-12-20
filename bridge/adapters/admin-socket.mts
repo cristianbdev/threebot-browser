@@ -1,7 +1,7 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
-import { generateOpaqueToken, normalizeScopes, sha256Hex, type DeviceManager } from "../core/devices.mts";
+import { generateOpaqueToken, normalizeScopes, parsePairTtl, PAIRING_CODE_TTL_MS, sha256Hex, type DeviceManager } from "../core/devices.mts";
 import { deviceScopesOf } from "../core/devices.mts";
 import type { BotTokenRecord, JsonFileStore } from "./store-json.mts";
 import type { TaskManager } from "../core/tasks.mts";
@@ -134,20 +134,36 @@ export class AdminSocketServer {
       const body = (await this.readJson(req)) ?? {};
       const scopes = normalizeScopes(body.scopes ?? ["browser"]);
       if (!scopes || scopes.length === 0) {
-        this.sendJson(res, 400, { error: "invalid scopes (expected subset of browser,chat)" });
+        this.sendJson(res, 400, { error: "invalid scopes (expected [browser])" });
         return;
       }
-      const pair = this.opts.devices.createPairingCode(undefined, scopes);
-      this.sendJson(res, 200, { ...pair, scopes });
+      // D2: --ttl is the one-time redemption window only (`1h|24h|7d`, default 24h).
+      let ttlMs = PAIRING_CODE_TTL_MS;
+      if (typeof body.ttl === "string") {
+        const parsed = parsePairTtl(body.ttl);
+        if (parsed === null) {
+          this.sendJson(res, 400, { error: "invalid ttl (expected 1h, 24h or 7d; max 7d)" });
+          return;
+        }
+        ttlMs = parsed;
+      } else if (typeof body.ttlMs === "number") {
+        ttlMs = body.ttlMs;
+      }
+      try {
+        const pair = this.opts.devices.createPairingCode(ttlMs, scopes);
+        this.sendJson(res, 200, { ...pair, scopes, ttlMs });
+      } catch (err) {
+        this.sendJson(res, 400, { error: err instanceof Error ? err.message : "invalid pairing" });
+      }
       return;
     }
 
     if (route === "POST /devices/grant" || route === "POST /devices/revoke") {
       const body = (await this.readJson(req)) ?? {};
       const deviceId = typeof body.deviceId === "string" ? body.deviceId : "";
-      const scope = body.scope === "chat" || body.scope === "browser" ? body.scope : null;
+      const scope = body.scope === "browser" ? body.scope : null;
       if (!deviceId || !scope) {
-        this.sendJson(res, 400, { error: "deviceId and scope (browser|chat) are required" });
+        this.sendJson(res, 400, { error: "deviceId and scope (browser) are required" });
         return;
       }
       const ok = route === "POST /devices/grant"

@@ -5,15 +5,12 @@ import { JsonFileStore, resolveAdminSocketPath, resolveStateDir } from "./adapte
 import { ExtensionWsServer } from "./adapters/ws-server.mts";
 import { LoopbackMcpServer } from "./adapters/mcp-http.mts";
 import { AdminSocketServer, InMemoryBotRegistry } from "./adapters/admin-socket.mts";
-import { T3ChatAdapter } from "./adapters/t3-chat.mts";
 
 const DATA_DIR = resolveStateDir();
 const ADMIN_SOCK = resolveAdminSocketPath();
 const WS_PORT = Number(process.env.THREEBOT_BROWSER_WS_PORT ?? 3791);
 const MCP_PORT = Number(process.env.THREEBOT_BROWSER_MCP_PORT ?? 3792);
 const THREEBOT_URL = process.env.THREEBOT_URL ?? "https://cristianbdev-hp.tail3c914c.ts.net:10005/";
-const BOTS_ROOT = process.env.THREEBOT_BROWSER_BOTS_ROOT ?? "/home/cristianbdev/threebot/home/bots";
-const T3_BASE_URL = process.env.THREEBOT_BROWSER_T3_URL ?? "http://127.0.0.1:3773";
 
 const store = new JsonFileStore(DATA_DIR);
 const devices = new DeviceManager({
@@ -22,31 +19,7 @@ const devices = new DeviceManager({
 });
 const tasks = new TaskManager();
 const bots = new InMemoryBotRegistry(store.loadBots(), (list) => store.saveBots(list));
-
-// Late binding: chat needs the WS server (shared-task creation) and vice versa.
-let wsServerRef: ExtensionWsServer | null = null;
-const requireWs = (): ExtensionWsServer => {
-  if (!wsServerRef) throw new Error("ws server not ready");
-  return wsServerRef;
-};
-
-const chat = new T3ChatAdapter({
-  botsRoot: BOTS_ROOT,
-  baseUrl: T3_BASE_URL,
-  getToken: () => store.loadT3Token(),
-  tasks,
-  createSharedTask: async (deviceId, payload) => requireWs().request(deviceId, "task.createShared", payload),
-  findDeviceForBot: (slug) => requireWs().findDeviceForBot(slug),
-  onTaskDispatchFailed: (deviceId, taskId, epochBeforeEnd) => {
-    // ARGUS-07: the epoch captured before the bridge record was ended, plus an
-    // ungated task.end so the extension cannot keep a zombie task alive.
-    const ws = requireWs();
-    void ws.request(deviceId, "cmd", {
-      cmd: { taskId, epoch: epochBeforeEnd, op: "close", args: {} },
-    }, 5_000).catch(() => {});
-    ws.sendToDevice(deviceId, { type: "task.end", taskId, reason: "dispatch_failed" });
-  },
-});
+const mcpSeenAt = new Map<string, number>();
 
 const wsServer = new ExtensionWsServer({
   host: "127.0.0.1",
@@ -55,12 +28,14 @@ const wsServer = new ExtensionWsServer({
   devices,
   tasks,
   store,
-  chat,
+  mcpSeenAt,
 });
-wsServerRef = wsServer;
 
 const tools = new ToolExecutor({ tasks, wsServer, devices, store });
-const mcpServer = new LoopbackMcpServer({ port: MCP_PORT, bots, tools, store });
+const mcpServer = new LoopbackMcpServer({
+  port: MCP_PORT, bots, tools, store, mcpSeenAt,
+  onMcpSeen: () => wsServer.pushMcpSeen(),
+});
 const adminServer = new AdminSocketServer({
   socketPath: ADMIN_SOCK,
   devices,
@@ -71,8 +46,7 @@ const adminServer = new AdminSocketServer({
   extraStatus: () => ({
     mcpListen: `http://127.0.0.1:${MCP_PORT}/mcp`,
     dataDir: DATA_DIR,
-    t3TokenPresent: Boolean(store.loadT3Token()),
-    botsRoot: BOTS_ROOT,
+    mcpSeenAt: Object.fromEntries(mcpSeenAt),
   }),
 });
 
@@ -92,7 +66,6 @@ console.log(
 );
 
 const shutdown = async () => {
-  chat.close();
   await Promise.all([wsServer.close(), mcpServer.close(), adminServer.close()]);
   process.exit(0);
 };

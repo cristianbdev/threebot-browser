@@ -124,7 +124,7 @@ test("vertical slice e2e: mybrowser_open -> snapshot -> act -> screenshot -> clo
   const { port: mcpPort } = await mcpServer.listen();
   t.after(async () => { await wsServer.close(); await mcpServer.close(); });
 
-  const { code } = devices.createPairingCode(undefined, ["browser", "chat"]);
+  const { code } = devices.createPairingCode(undefined, ["browser"]);
   const ext = new FakeExtension();
   await ext.connect(wsPort, code);
   t.after(() => ext.close());

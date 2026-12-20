@@ -2,7 +2,6 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { normalizeScopes } from "./core/devices.mts";
 import { resolveAdminSocketPath, resolveStateDir } from "./adapters/store-json.mts";
 
 const ADMIN_SOCK = resolveAdminSocketPath();
@@ -52,23 +51,24 @@ async function mustAdmin(method: string, route: string, body?: unknown): Promise
 const argv = process.argv.slice(2);
 const [cmd, arg, arg2] = argv;
 
-function parseScopesFlag(): string[] {
-  const idx = argv.indexOf("--scope");
-  if (idx === -1) return ["browser"];
+function parseTtlFlag(): string {
+  const idx = argv.indexOf("--ttl");
+  if (idx === -1) return "24h";
   const raw = argv[idx + 1] ?? "";
-  const scopes = normalizeScopes(raw.split(",").map((s) => s.trim()).filter(Boolean));
-  if (!scopes || scopes.length === 0) {
-    console.error("Usage: --scope browser|chat|browser,chat");
+  if (!["1h", "24h", "7d"].includes(raw)) {
+    console.error("Usage: --ttl 1h|24h|7d (the one-time code redemption window; default 24h)");
     process.exit(1);
   }
-  return scopes;
+  return raw;
 }
 
 if (cmd === "pair") {
-  const data = await mustAdmin("POST", "/pair", { scopes: parseScopesFlag() });
+  const ttl = parseTtlFlag();
+  const data = await mustAdmin("POST", "/pair", { scopes: ["browser"], ttl });
   console.log(`Bridge WSS: wss://cristianbdev-hp.tail3c914c.ts.net:10007/ws`);
   console.log(`Scopes: ${(data.scopes as string[]).join(",")}`);
-  console.log(`One-time code (10 min TTL, max 5 tries): ${data.code}`);
+  console.log(`One-time code (redeem within ${ttl}; max 5 tries): ${data.code}`);
+  console.log("The TTL is only the window to redeem this code once. After pairing, the device stays paired until revoked.");
   process.exit(0);
 }
 
@@ -85,8 +85,8 @@ if (cmd === "devices") {
   }
   if ((arg === "grant" || arg === "revoke") && arg2) {
     const scope = argv[3];
-    if (scope !== "browser" && scope !== "chat") {
-      console.error(`Usage: node bridge/cli.mts devices ${arg} <deviceId> <browser|chat>`);
+    if (scope !== "browser") {
+      console.error(`Usage: node bridge/cli.mts devices ${arg} <deviceId> browser`);
       process.exit(1);
     }
     const data = await mustAdmin("POST", `/devices/${arg}`, { deviceId: arg2, scope });
@@ -122,35 +122,6 @@ if (cmd === "enable-bot" && arg) {
   process.exit(0);
 }
 
-if (cmd === "t3" && arg === "setup") {
-  let token: string;
-  try {
-    token = execFileSync("t3", [
-      "auth", "session", "issue",
-      "--label", "threebot-browser",
-      "--ttl", "365d",
-      "--scope", "orchestration:read",
-      "--scope", "orchestration:operate",
-      "--token-only",
-    ], { encoding: "utf8", timeout: 30_000 }).trim();
-  } catch (err) {
-    console.error(`t3 auth session issue failed: ${err instanceof Error ? err.message : String(err)}`);
-    process.exit(1);
-  }
-  if (!token) {
-    console.error("t3 returned an empty token.");
-    process.exit(1);
-  }
-  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  const tokenPath = path.join(DATA_DIR, "t3-token");
-  const tmp = `${tokenPath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, token + "\n", { mode: 0o600 });
-  fs.chmodSync(tmp, 0o600);
-  fs.renameSync(tmp, tokenPath);
-  console.log(`T3 token stored at ${tokenPath} (0600). Revoke with: t3 auth session revoke`);
-  process.exit(0);
-}
-
 if (cmd === "doctor") {
   const checks: Array<Record<string, unknown>> = [];
   try {
@@ -168,14 +139,13 @@ if (cmd === "doctor") {
   if (fs.existsSync(DATA_DIR)) {
     const mode = fs.statSync(DATA_DIR).mode & 0o777;
     checks.push({ check: "data_dir_mode_0700", ok: mode === 0o700, mode: mode.toString(8) });
-    for (const f of ["devices.json", "bots.json", "audit.jsonl", "t3-token"]) {
+    for (const f of ["devices.json", "bots.json", "audit.jsonl"]) {
       const p = path.join(DATA_DIR, f);
       if (fs.existsSync(p)) {
         const fm = fs.statSync(p).mode & 0o777;
         checks.push({ check: `file_${f}_mode_0600`, ok: fm === 0o600, mode: fm.toString(8) });
       }
     }
-    checks.push({ check: "t3_token_present", ok: fs.existsSync(path.join(DATA_DIR, "t3-token")) });
   }
   try {
     const out = execFileSync("tailscale", ["serve", "status"], { encoding: "utf8" });
@@ -190,4 +160,4 @@ if (cmd === "doctor") {
   process.exit(allOk ? 0 : 1);
 }
 
-console.log("Usage: node bridge/cli.mts <pair [--scope browser,chat] | status | devices <list|grant|revoke ...> | bots <enable|disable> <slug> | t3 setup | doctor>");
+console.log("Usage: node bridge/cli.mts <pair [--ttl 1h|24h|7d] | status | devices <list|grant|revoke ...> | bots <enable|disable> <slug> | doctor>");

@@ -5,20 +5,38 @@ export function normalizeScopes(raw: unknown): DeviceScope[] | null {
   if (!Array.isArray(raw)) return null;
   const out = new Set<DeviceScope>();
   for (const value of raw) {
-    if (value !== "browser" && value !== "chat") return null;
+    if (value !== "browser") return null;
     out.add(value);
   }
   return DEVICE_SCOPES.filter((s) => out.has(s));
 }
 
-/** Scopes for a stored record; legacy records written before scopes read as browser-only. */
+/** Scopes for a stored record; legacy records written before scopes read as browser-only
+ * (and any retired `chat` scope on old records is filtered away). */
 export function deviceScopesOf(device: Pick<DeviceRecord, "scopes">): DeviceScope[] {
-  return device.scopes ?? ["browser"];
+  const scopes = device.scopes ?? ["browser"];
+  return DEVICE_SCOPES.filter((s) => scopes.includes(s));
 }
 
 const BASE32_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // unambiguous Crockford-like 32 chars
-export const PAIRING_CODE_TTL_MS = 10 * 60 * 1000;
+/** D2: the pairing code is a one-time redemption window (default 24 h, max 7 d). Once a
+ * device redeems it, the device stays paired indefinitely until revoked — the TTL never
+ * expires a paired device. */
+export const PAIRING_CODE_TTL_MS = 24 * 60 * 60 * 1000;
+export const PAIRING_CODE_TTL_MIN_MS = 60 * 1000;
+export const PAIRING_CODE_TTL_MAX_MS = 7 * 24 * 60 * 60 * 1000;
 export const PAIRING_MAX_ATTEMPTS = 5;
+
+/** Parse a `--ttl` value (`1h`, `24h`, `7d`, also `30m`): bounded to [1 min, 7 d], never indefinite. */
+export function parsePairTtl(raw: string): number | null {
+  const match = /^(\d+)(m|h|d)$/.exec(raw.trim().toLowerCase());
+  if (!match) return null;
+  const n = Number(match[1]);
+  const unit = match[2] === "m" ? 60_000 : match[2] === "h" ? 3_600_000 : 86_400_000;
+  const ms = n * unit;
+  if (!Number.isSafeInteger(ms) || ms < PAIRING_CODE_TTL_MIN_MS || ms > PAIRING_CODE_TTL_MAX_MS) return null;
+  return ms;
+}
 
 export interface DeviceRecord {
   deviceId: string;
@@ -91,6 +109,9 @@ export class DeviceManager {
   }
 
   createPairingCode(ttlMs = PAIRING_CODE_TTL_MS, scopes: readonly string[] = ["browser"]): { code: string; expiresAt: number } {
+    if (!Number.isFinite(ttlMs) || ttlMs < PAIRING_CODE_TTL_MIN_MS || ttlMs > PAIRING_CODE_TTL_MAX_MS) {
+      throw new Error(`Invalid pairing TTL ${ttlMs} ms (allowed: ${PAIRING_CODE_TTL_MIN_MS}..${PAIRING_CODE_TTL_MAX_MS} ms).`);
+    }
     const normalized = normalizeScopes(scopes);
     if (!normalized || normalized.length === 0) {
       throw new Error(`Invalid pairing scopes: ${JSON.stringify(scopes)}`);

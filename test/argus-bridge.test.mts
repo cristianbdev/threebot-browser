@@ -41,19 +41,27 @@ async function connectDevice(server: ExtensionWsServer, port: number, scopes: st
   return { ws, paired, welcome, received };
 }
 
-test("ARGUS-01: chat-only device cannot register bots or receive task.create", async (t) => {
+test("ARGUS-01: a device whose browser scope was revoked cannot register bots or receive task.create", async (t) => {
   const devices = new DeviceManager();
   const tasks = new TaskManager();
   const server = new ExtensionWsServer({ port: 0, threebotUrl: "x", devices, tasks, allowTestOrigin: true });
   const { port } = await server.listen();
   t.after(async () => { await server.close(); });
-  const { received } = await connectDevice(server, port, ["chat"]);
+  const conn = await connectDevice(server, port, ["browser"]);
+  t.after(() => conn.ws.close());
+  assert.equal(server.isBotEnabledHere("max"), true);
+  devices.revokeScope(conn.paired.deviceId, "browser");
+  server.onScopeRevoked(conn.paired.deviceId, "browser");
+  assert.equal(server.isBotEnabledHere("max"), false);
+  // Even if the extension re-announces bots, the scope gate keeps it unregistered.
+  conn.ws.send(JSON.stringify({ v: PROTOCOL_VERSION, type: "device.bots", enabled: ["max"] }));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(server.isBotEnabledHere("max"), false);
   const tools = new ToolExecutor({ tasks, wsServer: server, devices });
   const res = await tools.call("max", "mybrowser_open", { url: "https://example.com/" });
   assert.equal(res.ok, false);
   if (!res.ok) assert.equal(res.error.code, "bot_not_enabled");
-  assert.equal(received.some((m) => m.type === "task.create"), false);
-  assert.equal(server.isBotEnabledHere("max"), false);
+  assert.equal(conn.received.some((m) => m.type === "task.create"), false);
 });
 
 test("ARGUS-01/14: cmds route to the owning device; revoking browser scope cuts control", async (t) => {
@@ -62,8 +70,8 @@ test("ARGUS-01/14: cmds route to the owning device; revoking browser scope cuts 
   const server = new ExtensionWsServer({ port: 0, threebotUrl: "x", devices, tasks, allowTestOrigin: true });
   const { port } = await server.listen();
   t.after(async () => { await server.close(); });
-  const first = await connectDevice(server, port, ["browser", "chat"]);
-  const second = await connectDevice(server, port, ["browser", "chat"], (ws, m) => {
+  const first = await connectDevice(server, port, ["browser"]);
+  const second = await connectDevice(server, port, ["browser"], (ws, m) => {
     void ws; void m;
   });
   const tools = new ToolExecutor({ tasks, wsServer: server, devices });

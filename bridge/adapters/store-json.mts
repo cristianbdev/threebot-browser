@@ -88,21 +88,6 @@ export class JsonFileStore {
     this.atomicWriteJson(path.join(this.dir, "bots.json"), { version: 2, bots });
   }
 
-  loadT3Token(): string | null {
-    const p = path.join(this.dir, "t3-token");
-    if (!fs.existsSync(p)) return null;
-    const token = fs.readFileSync(p, "utf8").trim();
-    return token || null;
-  }
-
-  saveT3Token(token: string): void {
-    const p = path.join(this.dir, "t3-token");
-    const tmp = `${p}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, token.trim() + "\n", { mode: 0o600 });
-    fs.chmodSync(tmp, 0o600);
-    fs.renameSync(tmp, p);
-  }
-
   appendAudit(entry: Omit<AuditEntry, "ts">): void {
     const line = JSON.stringify({ ts: new Date().toISOString(), ...entry }) + "\n";
     const p = path.join(this.dir, "audit.jsonl");

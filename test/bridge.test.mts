@@ -87,16 +87,21 @@ test("E2E bridge v2: WS auth, admin unix socket, MCP guards, mybrowser_status wi
   const devices = new DeviceManager({ onChange: () => store.saveDevices(devices.listDevices()) });
   const tasks = new TaskManager();
   const bots = new InMemoryBotRegistry([], (list) => store.saveBots(list));
+  const mcpSeenAt = new Map<string, number>();
   const wsServer = new ExtensionWsServer({
     port: 0,
     threebotUrl: "https://example.ts.net:10005/",
     devices,
     tasks,
     store,
+    mcpSeenAt,
     helloTimeoutMs: 250,
   });
   const tools = new ToolExecutor({ tasks, wsServer, store });
-  const mcpServer = new LoopbackMcpServer({ port: 0, bots, tools, store });
+  const mcpServer = new LoopbackMcpServer({
+    port: 0, bots, tools, store, mcpSeenAt,
+    onMcpSeen: () => wsServer.pushMcpSeen(),
+  });
   const adminServer = new AdminSocketServer({
     socketPath: path.join(tmpDir, "admin.sock"),
     devices,
@@ -116,10 +121,13 @@ test("E2E bridge v2: WS auth, admin unix socket, MCP guards, mybrowser_status wi
   });
   assert.equal(fs.statSync(socketPath).mode & 0o777, 0o600);
 
-  // Admin over the Unix socket: pair with both scopes, enable a bot, grant/revoke chat.
-  const pairRes = await adminRequest(socketPath, "POST", "/pair", { scopes: ["browser", "chat"] });
+  // Admin over the Unix socket: pair (browser scope, 24h default TTL), enable a bot.
+  const badTtl = await adminRequest(socketPath, "POST", "/pair", { ttl: "31d" });
+  assert.equal(badTtl.status, 400);
+  const pairRes = await adminRequest(socketPath, "POST", "/pair", { scopes: ["browser"], ttl: "24h" });
   assert.equal(pairRes.status, 200);
-  assert.deepEqual(pairRes.data.scopes, ["browser", "chat"]);
+  assert.deepEqual(pairRes.data.scopes, ["browser"]);
+  assert.equal(pairRes.data.ttlMs, 24 * 60 * 60 * 1000);
   const enableRes = await adminRequest(socketPath, "POST", "/bots/enable", { botSlug: "max" });
   assert.equal(enableRes.status, 200);
   const botToken = enableRes.data.token as string;
@@ -168,7 +176,7 @@ test("E2E bridge v2: WS auth, admin unix socket, MCP guards, mybrowser_status wi
   extWs.send(JSON.stringify({ v: PROTOCOL_VERSION, type: "pair", code: pairRes.data.code, deviceName: "Brave-Win", extVersion: "0.2.0" }));
   const paired = await nextMsg();
   assert.equal(paired.type, "paired");
-  assert.deepEqual(paired.scopes, ["browser", "chat"]);
+  assert.deepEqual(paired.scopes, ["browser"]);
   assert.ok(paired.deviceId && paired.token);
 
   // Real extensions pair on a throwaway socket, then hello on a fresh one.
@@ -197,8 +205,9 @@ test("E2E bridge v2: WS auth, admin unix socket, MCP guards, mybrowser_status wi
   }));
   const welcome = await nextHello();
   assert.equal(welcome.type, "welcome");
-  assert.deepEqual(welcome.scopes, ["browser", "chat"]);
+  assert.deepEqual(welcome.scopes, ["browser"]);
   assert.deepEqual(welcome.botsEnabled, ["max"]);
+  assert.deepEqual(welcome.mcpSeenAt, {});
 
   // MCP guards: bad Host, Origin present, wrong content-type, proxy header all 403.
   const badHostStatus = await new Promise<number>((resolve, reject) => {
@@ -256,10 +265,39 @@ test("E2E bridge v2: WS auth, admin unix socket, MCP guards, mybrowser_status wi
   assert.equal(statusPayload.activeTasks, 0);
   assert.equal(JSON.stringify(statusPayload).includes("tsk_"), false);
 
-  // Revoking chat scope over admin is reflected in device records.
-  const revokeRes = await adminRequest(socketPath, "POST", "/devices/revoke", { deviceId: paired.deviceId, scope: "chat" });
+  // The authenticated MCP call above recorded mcpSeenAt and pushed it to the extension.
+  assert.ok(mcpServer.mcpSeenAtFor("max"));
+  const seenPush = await nextHello();
+  assert.equal(seenPush.type, "device.bots");
+  assert.equal(typeof seenPush.mcpSeenAt.max, "number");
+
+  // Embed v3: extension-reported shared task registers idempotently by clientMessageId.
+  const sharedTaskId = `tsk_${"c".repeat(32)}`;
+  const sendShared = (bot: string) => {
+    helloWs.send(JSON.stringify({
+      v: PROTOCOL_VERSION, type: "task.sharedCreated", id: "sc-1",
+      taskId: sharedTaskId, bot, tabId: 77, origin: "https://example.com", clientMessageId: "cm-1",
+    }));
+    return nextHello();
+  };
+  const ack1 = await sendShared("max");
+  assert.equal(ack1.ok, true);
+  assert.equal(ack1.taskId, sharedTaskId);
+  assert.equal(tasks.get(sharedTaskId)?.botSlug, "max");
+  const ack2 = await sendShared("max");
+  assert.equal(ack2.ok, true);
+  assert.equal(ack2.reused, true, "same clientMessageId reuses the bridge record");
+  const ack3 = await sendShared("ada");
+  assert.equal(ack3.ok, false);
+  assert.equal(ack3.error.code, "bot_not_enabled", "only bots enabled on this browser may be reported");
+
+  // The retired chat scope cannot be granted or revoked; browser revocation cuts control.
+  const badRevoke = await adminRequest(socketPath, "POST", "/devices/revoke", { deviceId: paired.deviceId, scope: "chat" });
+  assert.equal(badRevoke.status, 400);
+  const revokeRes = await adminRequest(socketPath, "POST", "/devices/revoke", { deviceId: paired.deviceId, scope: "browser" });
   assert.equal(revokeRes.status, 200);
-  assert.deepEqual(revokeRes.data.scopes, ["browser"]);
+  assert.deepEqual(revokeRes.data.scopes, []);
+  assert.equal(tasks.get(sharedTaskId)?.state, "ended");
 
   helloWs.close();
 });

@@ -29,12 +29,6 @@ export interface ConnectedDevice {
   extVersion: string;
 }
 
-/** Chat relay hookup (implemented by adapters/t3-chat.mts, wired in main). */
-export interface ChatRelay {
-  handleChatRequest(device: { deviceId: string; scopes: string[] }, msg: Record<string, unknown>, send: (payload: Record<string, unknown>) => void): void;
-  handleDeviceDisconnect(deviceId: string): void;
-}
-
 export interface WsServerOptions {
   host?: string;
   port: number;
@@ -42,7 +36,8 @@ export interface WsServerOptions {
   devices: DeviceManager;
   tasks: TaskManager;
   store?: JsonFileStore;
-  chat?: ChatRelay;
+  /** Shared with the MCP listener (main.mts): last authenticated MCP call per bot slug. */
+  mcpSeenAt?: Map<string, number>;
   helloTimeoutMs?: number;
   pingIntervalMs?: number;
   pongTimeoutMs?: number;
@@ -200,12 +195,23 @@ export class ExtensionWsServer {
     return null;
   }
 
-  /** ARGUS-01/12/21: side effects of an admin scope revocation on live state. */
-  onScopeRevoked(deviceId: string, scope: "browser" | "chat"): void {
-    if (scope === "chat") {
-      this.opts.chat?.handleDeviceDisconnect(deviceId);
-      return;
+  mcpSeenSnapshot(): Record<string, number> {
+    return Object.fromEntries(this.opts.mcpSeenAt ?? []);
+  }
+
+  /** Push the current mcpSeenAt signal to every connected extension (diagnosis row 3). */
+  pushMcpSeen(): void {
+    for (const deviceId of this.connected.keys()) {
+      this.sendToDevice(deviceId, {
+        type: "device.bots",
+        enabled: this.enabledBotsForDevice(deviceId),
+        mcpSeenAt: this.mcpSeenSnapshot(),
+      });
     }
+  }
+
+  /** ARGUS-01/12/21: side effects of an admin scope revocation on live state. */
+  onScopeRevoked(deviceId: string, scope: "browser"): void {
     const affected = this.opts.tasks.listForDevice(deviceId);
     for (const summary of affected) {
       this.sendToDevice(deviceId, {
@@ -267,7 +273,6 @@ export class ExtensionWsServer {
       this.deviceBots.delete(deviceId);
     }
     this.opts.tasks.revokeAllForDevice(deviceId);
-    this.opts.chat?.handleDeviceDisconnect(deviceId);
   }
 
   private sendJson(ws: WebSocket, payload: Record<string, unknown>): void {
@@ -281,7 +286,6 @@ export class ExtensionWsServer {
     this.connected.delete(deviceId);
     this.deviceBots.delete(deviceId);
     this.opts.tasks.markDeviceOffline(deviceId);
-    this.opts.chat?.handleDeviceDisconnect(deviceId);
   }
 
   private applyDeviceBots(deviceId: string, enabled: string[]): void {
@@ -383,6 +387,7 @@ export class ExtensionWsServer {
             threebotUrl: this.opts.threebotUrl,
             scopes: deviceScopesOf(check.device),
             botsEnabled: enabled,
+            mcpSeenAt: this.mcpSeenSnapshot(),
             tasks: reconciled,
           });
           return;
@@ -408,6 +413,12 @@ export class ExtensionWsServer {
           ? msg.enabled.filter((s): s is string => typeof s === "string" && SLUG_RE.test(s) && s.length <= 64)
           : [];
         this.applyDeviceBots(deviceId, enabled);
+        // Answer with the same type so the extension learns the mcpSeenAt signal (row 3).
+        this.sendJson(ws, {
+          v: PROTOCOL_VERSION, type: "device.bots",
+          enabled: this.enabledBotsForDevice(deviceId),
+          mcpSeenAt: this.mcpSeenSnapshot(),
+        });
         return;
       }
 
@@ -458,16 +469,45 @@ export class ExtensionWsServer {
         return;
       }
 
-      if (msg.type === "chat.req") {
-        const scopes = deviceScopesOf(this.opts.devices.getDevice(deviceId) ?? { scopes: [] as never });
-        if (!this.opts.chat) {
-          this.sendJson(ws, {
-            v: PROTOCOL_VERSION, type: "chat.res", id: msg.id, ok: false,
-            error: bridgeError("operation_not_allowed", "Chat relay is not configured on this bridge."),
-          });
+      if (msg.type === "task.sharedCreated") {
+        // Embed v3: the extension created a shared task locally (user gesture checked in
+        // the panel) and reports it here; the bridge mirrors it idempotently by
+        // clientMessageId and acks before the extension answers the iframe.
+        const reply = (payload: Record<string, unknown>) =>
+          this.sendJson(ws, { v: PROTOCOL_VERSION, type: "task.sharedCreated", ...payload });
+        if (!this.hasBrowserScope(deviceId)) {
+          this.opts.store?.appendAudit({ event: "task.sharedCreated", deviceId, outcome: "denied", detail: "scope_missing:browser" });
+          reply({ id: msg.id, ok: false, error: bridgeError("scope_missing", "This device does not have the browser scope.") });
           return;
         }
-        this.opts.chat.handleChatRequest({ deviceId, scopes: [...scopes] }, msg, (payload) => this.sendJson(ws, { v: PROTOCOL_VERSION, ...payload }));
+        const bot = typeof msg.bot === "string" && SLUG_RE.test(msg.bot) ? msg.bot : "";
+        const tabId = typeof msg.tabId === "number" && Number.isSafeInteger(msg.tabId) && msg.tabId >= 0 ? msg.tabId : null;
+        const origin = typeof msg.origin === "string" ? msg.origin : "";
+        const clientMessageId = typeof msg.clientMessageId === "string" && msg.clientMessageId ? msg.clientMessageId : null;
+        const extTaskId = typeof msg.taskId === "string" && /^tsk_[0-9a-f]{32}$/.test(msg.taskId) ? msg.taskId : undefined;
+        if (!bot || tabId === null || !origin) {
+          reply({ id: msg.id, ok: false, error: bridgeError("invalid_arguments", "task.sharedCreated needs bot, tabId and origin.") });
+          return;
+        }
+        if (!this.deviceBots.get(deviceId)?.has(bot)) {
+          this.opts.store?.appendAudit({ event: "task.sharedCreated", deviceId, botSlug: bot, outcome: "denied", detail: "bot_not_enabled" });
+          reply({ id: msg.id, ok: false, error: bridgeError("bot_not_enabled", `${bot} is not enabled on this browser.`) });
+          return;
+        }
+        const created = this.opts.tasks.createShared({
+          deviceId, botSlug: bot, tabId, origin,
+          ...(extTaskId ? { taskId: extTaskId } : {}),
+          ...(clientMessageId ? { clientMessageId } : {}),
+        });
+        if (!created.ok) {
+          reply({ id: msg.id, ok: false, error: bridgeError(created.code, created.message) });
+          return;
+        }
+        this.opts.store?.appendAudit({
+          event: "task.sharedCreated", deviceId, botSlug: bot, outcome: "ok",
+          detail: `${created.task.taskId}${created.reused ? ":reused" : ""}`,
+        });
+        reply({ id: msg.id, ok: true, taskId: created.task.taskId, reused: created.reused });
         return;
       }
     });

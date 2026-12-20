@@ -1,4 +1,4 @@
-// Shared protocol contract for Threebot Browser Extension ↔ Bridge (PROTOCOL_VERSION = 2, ADR-0002).
+// Shared protocol contract for Threebot Browser Extension ↔ Bridge (PROTOCOL_VERSION = 2, ADR-0002/0003).
 // Zero runtime dependencies; designed to be portable directly into swk-tools/threebot/shared/.
 
 export const PROTOCOL_VERSION = 2 as const;
@@ -13,8 +13,6 @@ export const TASK_IDLE_DETACH_MS = 120_000;
 export const CONFIRM_TIMEOUT_MS = 120_000;
 /** Hard cap for a single `wait` action. */
 export const WAIT_MAX_MS = 15_000;
-/** Max user text in one chat.send (64 KiB of UTF-8). */
-export const CHAT_TEXT_MAX_BYTES = 64 * 1024;
 /** Max .bot/bot.json size the bridge will read. */
 export const MAX_BOT_JSON_BYTES = 256 * 1024;
 /** Max avatarDefinition size forwarded to the panel. */
@@ -27,8 +25,8 @@ export const CLOSE_CODES = {
   RATE_LIMITED: 4429,
 } as const;
 
-export type DeviceScope = "browser" | "chat";
-export const DEVICE_SCOPES: readonly DeviceScope[] = ["browser", "chat"];
+export type DeviceScope = "browser";
+export const DEVICE_SCOPES: readonly DeviceScope[] = ["browser"];
 
 /** Task lifecycle (Ada §3.2). `ended` is the only terminal state. */
 export type TaskState = "standby" | "active" | "human_control" | "paused_offline" | "ended";
@@ -126,10 +124,9 @@ export interface TaskSummary {
 export const MESSAGE_TYPES = [
   "hello", "welcome", "paired", "ping", "pong",
   "device.bots",
-  "task.create", "task.createShared", "task.update", "task",
+  "task.create", "task.createShared", "task.sharedCreated", "task.update", "task",
   "cmd", "result",
   "confirm.request", "confirm.result",
-  "chat.req", "chat.res", "chat.frame", "chat.resync", "chat.end",
 ] as const;
 export type MessageType = (typeof MESSAGE_TYPES)[number];
 const MESSAGE_TYPE_SET = new Set<string>(MESSAGE_TYPES);

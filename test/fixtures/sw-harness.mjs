@@ -110,7 +110,7 @@ if (which === "coldstop") {
   await sleep(20);
   // Realistic welcome: the bridge knows this task (it reconciled our hello).
   FakeWS.last.deliver({
-    type: "welcome", scopes: ["browser", "chat"],
+    type: "welcome", scopes: ["browser"],
     tasks: [{
       taskId: SHARED.taskId, botSlug: "max", kind: "shared", state: "standby", epoch: 1,
       groupId: null, lockedOrigin: "https://shop.example", endReason: null,
