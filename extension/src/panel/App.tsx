@@ -85,8 +85,8 @@ function renderRichText(text: string, keyPrefix: string) {
   );
 }
 
-function UserEntry({ entry, threebotUrl }: { entry: Extract<Entry, { kind: "user" }>; threebotUrl: string }) {
-  const ref = parseMyBrowserRef(entry.text);
+function UserEntry({ entry, threebotUrl, knownTaskIds }: { entry: Extract<Entry, { kind: "user" }>; threebotUrl: string; knownTaskIds: ReadonlySet<string> }) {
+  const ref = parseMyBrowserRef(entry.text, knownTaskIds);
   const display = ref ? stripMyBrowserRef(entry.text) : entry.text;
   return (
     <div className="tb-msg-user">
@@ -101,7 +101,7 @@ function UserEntry({ entry, threebotUrl }: { entry: Extract<Entry, { kind: "user
   );
 }
 
-function EntryRow({ entry, threebotUrl, secretThreadId }: { entry: Entry; threebotUrl: string; secretThreadId?: string }) {
+function EntryRow({ entry, threebotUrl, secretThreadId, knownTaskIds }: { entry: Entry; threebotUrl: string; secretThreadId?: string; knownTaskIds: ReadonlySet<string> }) {
   switch (entry.kind) {
     case "date":
       return (
@@ -110,7 +110,7 @@ function EntryRow({ entry, threebotUrl, secretThreadId }: { entry: Entry; threeb
         </div>
       );
     case "user":
-      return <UserEntry entry={entry} threebotUrl={threebotUrl} />;
+      return <UserEntry entry={entry} threebotUrl={threebotUrl} knownTaskIds={knownTaskIds} />;
     case "bot":
       return (
         <div className="tb-msg-bot">
@@ -153,6 +153,77 @@ function EntryRow({ entry, threebotUrl, secretThreadId }: { entry: Entry; threeb
       return <div className="tb-event-line">{text}</div>;
     }
   }
+}
+
+/** ARGUS-15: modal dialog with initial focus, Tab trap, Escape and focus return. */
+function ModalDialog({
+  titleId,
+  onClose,
+  children,
+}: {
+  titleId: string;
+  onClose: () => void;
+  children: React.ReactNode;
+}) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const restoreRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    restoreRef.current = document.activeElement as HTMLElement | null;
+    const dlg = dialogRef.current;
+    const focusables = () =>
+      Array.from(
+        dlg?.querySelectorAll<HTMLElement>(
+          "button:not(:disabled), [href], input:not(:disabled), select, textarea, [tabindex]:not([tabindex='-1'])",
+        ) ?? [],
+      ).filter((el) => el.offsetParent !== null || el === document.activeElement);
+    const first = focusables()[0];
+    first?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      if (e.key === "Tab" && dlg) {
+        const items = focusables();
+        if (items.length === 0) return;
+        const firstItem = items[0]!;
+        const lastItem = items[items.length - 1]!;
+        if (e.shiftKey && document.activeElement === firstItem) {
+          e.preventDefault();
+          lastItem.focus();
+        } else if (!e.shiftKey && document.activeElement === lastItem) {
+          e.preventDefault();
+          firstItem.focus();
+        }
+      }
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("keydown", onKey, true);
+      restoreRef.current?.focus?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  return (
+    <div
+      className="tb-dialog-scrim"
+      onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}
+    >
+      <div
+        ref={dialogRef}
+        className="tb-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        {children}
+      </div>
+    </div>
+  );
 }
 
 export function App() {
@@ -198,6 +269,12 @@ export function App() {
   const drawerTriggerRef = useRef<HTMLElement | null>(null);
   const dialogTriggerRef = useRef<HTMLElement | null>(null);
   const prevStreamingRef = useRef(false);
+  const menuBtnRef = useRef<HTMLButtonElement | null>(null);
+  // ARGUS-13: the draft keeps its clientMessageId across retries until ok/definitive rejection.
+  const draftMessageIdRef = useRef<string | null>(null);
+  const uncertainTextRef = useRef<string>("");
+  const [uncertainSend, setUncertainSend] = useState(false);
+  const seenConfirmIdsRef = useRef<Set<string>>(new Set());
 
   const selectedBot = useMemo(
     () => bots?.find((b) => b.slug === selectedSlug) ?? bots?.[0] ?? null,
@@ -215,7 +292,8 @@ export function App() {
       setPairUrl((prev) => (prev === INITIAL_STATE.bridgeWssUrl ? state.bridgeWssUrl : prev));
     });
     const offFrame = client.onFrame((msg) => {
-      if (msg.subId && subIdRef.current && msg.subId !== subIdRef.current) return;
+      // ARGUS-09c: only the current subscription may drive this chat state.
+      if (!msg.subId || msg.subId !== subIdRef.current) return;
       if (msg.type === "chat.frame" && msg.frame !== undefined) {
         setChat((prev) => applyChatFrame(prev, msg.frame));
       } else if (msg.type === "chat.resync" || msg.type === "chat.end") {
@@ -265,19 +343,25 @@ export function App() {
     setChat(EMPTY_CHAT_STATE);
     if (!threadId || sw.wsState !== "connected" || !sw.scopes.includes("chat")) return;
     let cancelled = false;
+    let localSubId: string | null = null;
     void client.chatRequest("subscribe", { threadId }).then((res) => {
-      if (cancelled) return;
       if (res.ok && typeof res.data?.subId === "string") {
-        subIdRef.current = res.data.subId;
-      } else {
+        localSubId = res.data.subId;
+        // ARGUS-09c: a late-arriving subId after unmount/switch is cancelled at once.
+        if (cancelled) {
+          void client.chatRequest("unsubscribe", { subId: localSubId });
+          return;
+        }
+        subIdRef.current = localSubId;
+      } else if (!cancelled) {
         setChat((prev) => ({ ...prev, ended: true }));
       }
     });
     return () => {
       cancelled = true;
-      const subId = subIdRef.current;
+      const subId = localSubId ?? subIdRef.current;
       if (subId) void client.chatRequest("unsubscribe", { subId });
-      subIdRef.current = null;
+      if (subIdRef.current === subId) subIdRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [threadId, sw.wsState, sw.scopes.join(",")]);
@@ -328,6 +412,18 @@ export function App() {
     }
     prevStreamingRef.current = streaming;
   }, [activeRunId, selectedBot]);
+
+  // ARGUS-15: announce each new consequential confirmation politely, once per id.
+  useEffect(() => {
+    for (const confirm of sw.pendingConfirmations) {
+      if (!seenConfirmIdsRef.current.has(confirm.id)) {
+        seenConfirmIdsRef.current.add(confirm.id);
+        setPoliteMsg(`${confirm.botSlug} quiere ${confirm.actionLabel} en ${confirm.host}. Responde en la tarjeta de confirmación.`);
+      }
+    }
+  }, [sw.pendingConfirmations]);
+
+  const knownTaskIds = useMemo(() => new Set(sw.tasks.map((t) => t.taskId)), [sw.tasks]);
 
   // Confirmation countdown tick (visual only, aria-hidden).
   const hasPendingConfirm = sw.pendingConfirmations.length > 0;
@@ -420,15 +516,20 @@ export function App() {
     if (!text) return;
     setSending(true);
     setSendError(null);
+    // ARGUS-13: same clientMessageId across retries (bridge idempotency), 120 s panel
+    // timeout so an uncertain result is reconciled, never silently duplicated.
+    if (!draftMessageIdRef.current) draftMessageIdRef.current = crypto.randomUUID();
     const share = shareOverride ?? (chip ? { tabId: chip.tabId, origin: chip.origin } : undefined);
     const res = await client.chatRequest("send", {
       threadId,
-      clientMessageId: crypto.randomUUID(),
+      clientMessageId: draftMessageIdRef.current,
       text,
       ...(share ? { share: { tabId: share.tabId, expectedOrigin: share.origin } } : {}),
-    });
+    }, 120_000);
     setSending(false);
     if (res.ok) {
+      draftMessageIdRef.current = null;
+      setUncertainSend(false);
       setDraft("");
       if (share) {
         setChip(null);
@@ -440,7 +541,18 @@ export function App() {
       setOriginDialog({ currentOrigin: res.error.currentOrigin });
       return;
     }
-    setSendError(res.error?.message || "No se pudo enviar.");
+    const code = res.error?.code ?? "";
+    if (code === "timeout" || code === "device_offline" || code === "t3_unavailable") {
+      // Uncertain: T3 may have accepted it. Keep the id; retry reconciles by idempotency.
+      uncertainTextRef.current = draft;
+      setUncertainSend(true);
+      setSendError("Envío incierto: puede que el mensaje sí se haya enviado. Revisa el transcript antes de reintentar.");
+    } else {
+      // Definitive rejection: next attempt is a new message.
+      draftMessageIdRef.current = null;
+      setUncertainSend(false);
+      setSendError(res.error?.message || "No se pudo enviar.");
+    }
     // Draft and chip stay put so nothing is lost (Iris C/K).
   }, [chip, client, draft, sending, threadId]);
 
@@ -545,26 +657,45 @@ export function App() {
         </button>
         <div style={{ position: "relative" }}>
           <button
+            ref={menuBtnRef}
             type="button"
             className="tb-icon-btn"
             aria-label="Más acciones"
-            aria-haspopup="menu"
+            aria-haspopup="true"
             aria-expanded={menuOpen}
             onClick={() => setMenuOpen((v) => !v)}
           >
             ···
           </button>
           {menuOpen && (
-            <div className="tb-menu" role="menu" aria-label="Acciones del panel">
+            <div
+              className="tb-menu"
+              aria-label="Acciones del panel"
+              onKeyDown={(e) => {
+                const items = Array.from(e.currentTarget.querySelectorAll<HTMLElement>("button:not(:disabled), a[href]"));
+                const idx = items.indexOf(document.activeElement as HTMLElement);
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setMenuOpen(false);
+                  menuBtnRef.current?.focus();
+                } else if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  items[Math.min(items.length - 1, idx + 1)]?.focus();
+                } else if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  items[Math.max(0, idx - 1)]?.focus();
+                }
+              }}
+            >
               <button
-                type="button" role="menuitem"
+                type="button"
                 disabled={sw.tasks.length === 0}
                 onClick={async () => { setMenuOpen(false); await client.request({ type: "stopAll" }); }}
               >
                 Detener todas las tareas del navegador
               </button>
               <button
-                type="button" role="menuitem"
+                type="button"
                 onClick={() => { setMenuOpen(false); setView("settings"); }}
               >
                 Ajustes
@@ -702,7 +833,7 @@ export function App() {
               <p className="tb-hint">Todavía no hay mensajes en el chat principal de {selectedBot?.name ?? "este bot"}.</p>
             )}
             {entries.map((entry) => (
-              <EntryRow key={entry.id} entry={entry} threebotUrl={sw.threebotUrl} secretThreadId={threadId ?? undefined} />
+              <EntryRow key={entry.id} entry={entry} threebotUrl={sw.threebotUrl} secretThreadId={threadId ?? undefined} knownTaskIds={knownTaskIds} />
             ))}
           </div>
 
@@ -814,7 +945,15 @@ export function App() {
                 id="tb-draft"
                 rows={1}
                 value={draft}
-                onChange={(e) => setDraft(e.target.value)}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setDraft(next);
+                  if (uncertainSend && next !== uncertainTextRef.current) {
+                    // Edited after an uncertain send: a genuinely new message.
+                    draftMessageIdRef.current = null;
+                    setUncertainSend(false);
+                  }
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
@@ -839,7 +978,12 @@ export function App() {
             </div>
             {sendError && (
               <div className="tb-notice-bar" role="status">
-                No se pudo enviar: {sendError} El borrador se conserva.
+                {uncertainSend ? sendError : `No se pudo enviar: ${sendError} El borrador se conserva.`}
+                {uncertainSend && (
+                  <button type="button" className="tb-btn tb-btn-sm" style={{ marginLeft: 8 }} disabled={sending} onClick={() => void sendWithShare()}>
+                    Reintentar envío
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -850,66 +994,65 @@ export function App() {
         const bot = bots?.find((b) => b.slug === enableDialogSlug);
         const name = bot?.name || enableDialogSlug;
         return (
-          <div className="tb-dialog-scrim">
-            <div className="tb-dialog" role="dialog" aria-modal="true" aria-labelledby="tb-enable-title">
-              <h2 id="tb-enable-title">Permitir que {name} use este navegador</h2>
-              <p>
-                {name} podrá crear un grupo propio y actuar en él cuando se lo pidas. Solo accederá a tus
-                pestañas personales si las compartes. Habilitar no inicia una tarea. Algunas acciones
-                pedirán tu confirmación. Puedes deshabilitarla cuando quieras.
-              </p>
-              <p className="tb-hint">
-                La habilitación persiste en este dispositivo. Otras conversaciones o rutinas del bot pueden
-                iniciar su propio grupo cuando tengan acceso a la herramienta. Durante el control puede
-                aparecer la barra de depuración de Brave.
-              </p>
-              <div className="tb-row">
-                <button
-                  type="button" className="tb-btn"
-                  onClick={() => { setEnableDialogSlug(null); requestAnimationFrame(() => dialogTriggerRef.current?.focus()); }}
-                >
-                  Cancelar
-                </button>
-                <button type="button" className="tb-btn tb-btn-primary" onClick={() => void confirmEnable()}>
-                  Habilitar a {name}
-                </button>
-              </div>
-            </div>
-          </div>
-        );
-      })()}
-
-      {originDialog && (
-        <div className="tb-dialog-scrim">
-          <div className="tb-dialog" role="dialog" aria-modal="true" aria-labelledby="tb-origin-title">
-            <h2 id="tb-origin-title">La pestaña cambió de sitio</h2>
+          <ModalDialog titleId="tb-enable-title" onClose={() => setEnableDialogSlug(null)}>
+            <h2 id="tb-enable-title">Permitir que {name} use este navegador</h2>
             <p>
-              La pestaña pasó a <strong>{hostOfUrl(originDialog.currentOrigin)}</strong>. ¿Compartir esa pestaña?
+              {name} podrá crear un grupo propio y actuar en él cuando se lo pidas. Solo accederá a tus
+              pestañas personales si las compartes. Habilitar no inicia una tarea. Algunas acciones
+              pedirán tu confirmación. Puedes deshabilitarla cuando quieras.
+            </p>
+            <p className="tb-hint">
+              La habilitación persiste en este dispositivo. Otras conversaciones o rutinas del bot pueden
+              iniciar su propio grupo cuando tengan acceso a la herramienta. Durante el control puede
+              aparecer la barra de depuración de Brave.
             </p>
             <div className="tb-row">
               <button
                 type="button" className="tb-btn"
-                onClick={() => { setOriginDialog(null); setChip(null); }}
+                onClick={() => setEnableDialogSlug(null)}
               >
-                Quitar pestaña
+                Cancelar
               </button>
-              <button
-                type="button" className="tb-btn tb-btn-primary"
-                onClick={() => {
-                  const currentOrigin = originDialog.currentOrigin;
-                  setOriginDialog(null);
-                  if (chip) {
-                    const updated = { ...chip, origin: currentOrigin, host: hostOfUrl(currentOrigin) };
-                    setChip(updated);
-                    void sendWithShare({ tabId: updated.tabId, origin: currentOrigin });
-                  }
-                }}
-              >
-                Compartir {hostOfUrl(originDialog.currentOrigin)}
+              <button type="button" className="tb-btn tb-btn-primary" onClick={() => void confirmEnable()}>
+                Habilitar a {name}
               </button>
             </div>
+          </ModalDialog>
+        );
+      })()}
+
+      {originDialog && (
+        <ModalDialog
+          titleId="tb-origin-title"
+          onClose={() => { setOriginDialog(null); setChip(null); }}
+        >
+          <h2 id="tb-origin-title">La pestaña cambió de sitio</h2>
+          <p>
+            La pestaña pasó a <strong>{hostOfUrl(originDialog.currentOrigin)}</strong>. ¿Compartir esa pestaña?
+          </p>
+          <div className="tb-row">
+            <button
+              type="button" className="tb-btn"
+              onClick={() => { setOriginDialog(null); setChip(null); }}
+            >
+              Quitar pestaña
+            </button>
+            <button
+              type="button" className="tb-btn tb-btn-primary"
+              onClick={() => {
+                const currentOrigin = originDialog.currentOrigin;
+                setOriginDialog(null);
+                if (chip) {
+                  const updated = { ...chip, origin: currentOrigin, host: hostOfUrl(currentOrigin) };
+                  setChip(updated);
+                  void sendWithShare({ tabId: updated.tabId, origin: currentOrigin });
+                }
+              }}
+            >
+              Compartir {hostOfUrl(originDialog.currentOrigin)}
+            </button>
           </div>
-        </div>
+        </ModalDialog>
       )}
     </div>
   );

@@ -23,7 +23,7 @@ import {
 } from "../core/chat-policy.mts";
 import type { TaskManager } from "../core/tasks.mts";
 import type { ExtensionResult } from "./ws-server.mts";
-import { createSharedT3Client, sanitizeSocketDetail, T3Client } from "../../vendor/threebot/server/t3rpc.mts";
+import { createSharedT3Client, isT3Timeout, sanitizeSocketDetail, T3Client } from "../../vendor/threebot/server/t3rpc.mts";
 
 export interface BotInfo {
   slug: string;
@@ -119,8 +119,32 @@ export interface T3ChatAdapterOptions {
   findDeviceForBot: (botSlug: string) => string | null;
   createClient?: () => Promise<T3ClientLike>;
   createSharedClient?: () => Promise<T3ClientLike>;
-  onTaskDispatchFailed?: (deviceId: string, taskId: string) => void;
+  /** ARGUS-07: third argument is the task epoch captured before the bridge ends it. */
+  onTaskDispatchFailed?: (deviceId: string, taskId: string, epochBeforeEnd: number) => void;
   shellCacheMs?: number;
+  /** ARGUS-10: bounded reconnect backoff between attempts before chat.end. */
+  reconnectDelaysMs?: number[];
+}
+
+export const MAX_SUBS_PER_DEVICE_THREAD = 4;
+export const MAX_SUBS_PER_DEVICE = 16;
+
+function sleepUnref(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+}
+
+/**
+ * ARGUS-07: a dispatch timeout/connection failure is ambiguous — T3 may have
+ * accepted the message — so the shared task must survive for an idempotent retry.
+ * Only definitive rejections end it.
+ */
+export function isAmbiguousDispatchError(err: unknown): boolean {
+  if (isT3Timeout(err)) return true;
+  const message = err instanceof Error ? err.message : String(err);
+  return /socket not open|ECONNREFUSED|socket closed|T3SocketError|timed out|TimeoutError|token not configured/i.test(message);
 }
 
 interface Subscription {
@@ -213,7 +237,8 @@ export class T3ChatAdapter {
       this.sharedClient = createSharedT3Client((() => {
         const token = getToken();
         if (!token) throw new Error("t3 token not configured (run: node bridge/cli.mts t3 setup)");
-        return new T3Client({ baseUrl: this.opts.baseUrl, token, clientLabel: "threebot-browser" });
+        // ARGUS-10: unary calls get a hard 30 s bound so serialPerThread never hangs.
+        return new T3Client({ baseUrl: this.opts.baseUrl, token, clientLabel: "threebot-browser", timeoutMs: 30_000 });
       }) as never) as unknown as () => Promise<T3ClientLike>;
     }
     return this.sharedClient();
@@ -295,6 +320,17 @@ export class T3ChatAdapter {
           const scope = await this.assertBotThread(threadId, bots);
           if (!scope.ok) return { ok: false, error: bridgeError(scope.code, scope.message) };
           if (!send) return { ok: false, error: bridgeError("invalid_arguments", "subscribe requires a live channel.") };
+          // ARGUS-09d: reference-counted subscriptions with a hard per-device bound.
+          let perThread = 0;
+          let perDevice = 0;
+          for (const sub of this.subscriptions.values()) {
+            if (sub.deviceId !== deviceId) continue;
+            perDevice += 1;
+            if (sub.threadId === threadId) perThread += 1;
+          }
+          if (perThread >= MAX_SUBS_PER_DEVICE_THREAD || perDevice >= MAX_SUBS_PER_DEVICE) {
+            return { ok: false, error: bridgeError("rate_limited", "Too many chat subscriptions for this device.") };
+          }
           const subId = await this.openSubscription(deviceId, threadId, afterSequence, send);
           return { ok: true, data: { subId, threadId } };
         }
@@ -363,7 +399,9 @@ export class T3ChatAdapter {
     };
     if (afterSequence !== undefined) payload.afterSequence = afterSequence;
     sub.handle = client.stream("orchestration.subscribeThread", payload, (frame: any) => {
-      const seq = typeof frame?.sequence === "number" ? frame.sequence
+      // ARGUS-11: the real snapshot sequence field is frame.snapshotSequence.
+      const seq = typeof frame?.snapshotSequence === "number" ? frame.snapshotSequence
+        : typeof frame?.sequence === "number" ? frame.sequence
         : typeof frame?.projection?.sequence === "number" ? frame.projection.sequence : undefined;
       if (seq !== undefined) sub.lastSequence = seq;
       sub.send({ type: "chat.frame", subId: sub.subId, frame });
@@ -374,17 +412,27 @@ export class T3ChatAdapter {
     ).catch(() => {});
   }
 
-  private async onStreamEnded(sub: Subscription, client: T3ClientLike, reason: string): Promise<void> {
+  private async onStreamEnded(sub: Subscription, _client: T3ClientLike, reason: string): Promise<void> {
     if (sub.cancelled || !this.subscriptions.has(sub.subId)) return;
-    // One bounded reopen after a T3 reconnect, announced with chat.resync (Ada §2.3).
     sub.send({ type: "chat.resync", subId: sub.subId });
-    try {
-      const fresh = await this.client().catch(() => client);
-      this.attachStream(sub, fresh, sub.lastSequence);
-    } catch {
-      this.subscriptions.delete(sub.subId);
-      sub.send({ type: "chat.end", subId: sub.subId, reason });
+    // ARGUS-10: bounded retries with backoff against a FRESH client only.
+    // A stream on a closed socket never settles in the vendor client, so a
+    // dead client must never be reused; exhausting attempts ends honestly.
+    const delays = this.opts.reconnectDelaysMs ?? [40, 80, 120];
+    for (const delay of delays) {
+      await sleepUnref(delay);
+      if (sub.cancelled || !this.subscriptions.has(sub.subId)) return;
+      try {
+        const fresh = await this.client();
+        const readyState = (fresh as { ws?: { readyState?: unknown } }).ws?.readyState;
+        if (readyState !== undefined && readyState !== 1) throw new Error("T3 socket not open");
+        this.attachStream(sub, fresh, sub.lastSequence);
+        return;
+      } catch { /* next backoff step */ }
     }
+    if (sub.cancelled || !this.subscriptions.has(sub.subId)) return;
+    this.subscriptions.delete(sub.subId);
+    sub.send({ type: "chat.end", subId: sub.subId, reason });
   }
 
   private async sendMessage(deviceId: string, args: Record<string, unknown>): Promise<ChatOpResult> {
@@ -409,6 +457,10 @@ export class T3ChatAdapter {
       if (typeof tabId !== "number" || !Number.isInteger(tabId) || typeof expectedOrigin !== "string" || !expectedOrigin) {
         return { ok: false, error: bridgeError("invalid_arguments", "share requires numeric tabId and expectedOrigin.") };
       }
+      // ARGUS-08: validate text (and the exact reference length) BEFORE creating any task.
+      // The placeholder taskId has the same length as the real one, so sizes match exactly.
+      const plannedReference = buildShareReference({ taskId: `tsk_${"0".repeat(32)}`, origin: expectedOrigin });
+      buildSendCommand({ threadId, clientMessageId, text, shareReference: plannedReference });
       const taskResult = await this.opts.createSharedTask(deviceId, {
         bot: botSlug,
         tabId,
@@ -426,6 +478,10 @@ export class T3ChatAdapter {
         deviceId, botSlug, tabId, origin, taskId: taskId || undefined, clientMessageId,
       });
       if (!created.ok) {
+        // Extension already created its side; tell it to drop the task (ARGUS-08 cleanup).
+        if (taskId) {
+          try { this.opts.onTaskDispatchFailed?.(deviceId, taskId, 1); } catch { /* best effort */ }
+        }
         return { ok: false, error: bridgeError(created.code, created.message) };
       }
       createdTaskId = created.task.taskId;
@@ -433,20 +489,23 @@ export class T3ChatAdapter {
       shareReference = buildShareReference({ taskId: createdTaskId, origin });
     }
 
-    const command = buildSendCommand({
-      threadId,
-      clientMessageId,
-      text,
-      ...(typeof args.freshContext === "boolean" ? { freshContext: args.freshContext } : {}),
-      ...(shareReference ? { shareReference } : {}),
-    });
     try {
+      const command = buildSendCommand({
+        threadId,
+        clientMessageId,
+        text,
+        ...(typeof args.freshContext === "boolean" ? { freshContext: args.freshContext } : {}),
+        ...(shareReference ? { shareReference } : {}),
+      });
       const client = await this.client();
       await client.dispatch(command);
     } catch (err) {
-      if (createdTaskId) {
+      if (createdTaskId && !isAmbiguousDispatchError(err)) {
+        // ARGUS-07: notify the extension with the epoch BEFORE the bridge bumps it,
+        // then end the bridge record. Ambiguous failures keep the task for retry.
+        const epochBeforeEnd = this.opts.tasks.get(createdTaskId)?.epoch ?? 1;
+        try { this.opts.onTaskDispatchFailed?.(createdDeviceId ?? deviceId, createdTaskId, epochBeforeEnd); } catch { /* best effort */ }
         this.opts.tasks.endTask(createdTaskId, "dispatch_failed");
-        try { this.opts.onTaskDispatchFailed?.(createdDeviceId ?? deviceId, createdTaskId); } catch { /* best effort */ }
       }
       return { ok: false, error: toChatError(err) };
     }

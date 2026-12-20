@@ -174,7 +174,7 @@ test("subscribe forwards raw frames and unsubscribe cancels the stream", async (
   assert.equal(stream?.cancelled, true);
 });
 
-test("dispatch failure after share creation ends the bridge task", async (t) => {
+test("dispatch failure after share creation ends the bridge task (definitive rejection)", async (t) => {
   const root = makeBotsRoot(t);
   const client = new FakeT3Client();
   client.failDispatch = true;
@@ -185,6 +185,55 @@ test("dispatch failure after share creation ends the bridge task", async (t) => 
     share: { tabId: 3, expectedOrigin: "https://example.com" },
   });
   assert.equal(result.ok, false);
+  // "socket not open" is ambiguous (ARGUS-07): the task must survive for idempotent retry.
+  assert.equal(tasks.get("tsk_0123456789abcdef0123456789abcdef")?.state, "standby");
+});
+
+test("definitive dispatch rejection cleans up share task via hook with pre-end epoch", async (t) => {
+  const root = makeBotsRoot(t);
+  const tasks = new TaskManager();
+  const hookEpochs: number[] = [];
+  const adapter = new T3ChatAdapter({
+    botsRoot: root,
+    baseUrl: "http://127.0.0.1:1",
+    getToken: () => "x",
+    tasks,
+    createClient: async () => ({
+      call: async () => ({}),
+      stream: () => ({ done: new Promise(() => {}), cancel() {} }),
+      dispatch: async () => { throw new Error("T3 rejected: boom"); },
+    }),
+    createSharedTask: async () => ({ ok: true, data: { taskId: "tsk_0123456789abcdef0123456789abcdef", origin: "https://example.com", tabId: 3 } }),
+    findDeviceForBot: () => "dev_1",
+    onTaskDispatchFailed: (_d, _t, epochBeforeEnd) => { hookEpochs.push(epochBeforeEnd); },
+  });
+  const result = await adapter.handleOp("dev_1", ["chat", "browser"], "send", {
+    threadId: "thread-max-main", clientMessageId: "m10", text: "hola",
+    share: { tabId: 3, expectedOrigin: "https://example.com" },
+  });
+  assert.equal(result.ok, false);
+  assert.deepEqual(hookEpochs, [1]);
   assert.equal(tasks.get("tsk_0123456789abcdef0123456789abcdef")?.state, "ended");
   assert.equal(tasks.get("tsk_0123456789abcdef0123456789abcdef")?.endReason, "dispatch_failed");
+});
+
+test("ARGUS-08: oversized share text never creates a task", async (t) => {
+  const root = makeBotsRoot(t);
+  let created = 0;
+  const adapter = new T3ChatAdapter({
+    botsRoot: root,
+    baseUrl: "http://127.0.0.1:1",
+    getToken: () => "x",
+    tasks: new TaskManager(),
+    createClient: async () => ({ call: async () => ({}), stream: () => ({ done: new Promise(() => {}), cancel() {} }), dispatch: async () => ({}) }),
+    createSharedTask: async () => { created++; return { ok: true, data: { taskId: "tsk_0123456789abcdef0123456789abcdef", origin: "https://example.com", tabId: 3 } }; },
+    findDeviceForBot: () => "dev_1",
+  });
+  const result = await adapter.handleOp("dev_1", ["chat", "browser"], "send", {
+    threadId: "thread-max-main", clientMessageId: "m11", text: "x".repeat(70 * 1024),
+    share: { tabId: 3, expectedOrigin: "https://example.com" },
+  });
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.equal(result.error.code, "payload_too_large");
+  assert.equal(created, 0);
 });

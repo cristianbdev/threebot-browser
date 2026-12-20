@@ -129,7 +129,7 @@ export class SwClient {
     return chrome.runtime.sendMessage(message) as Promise<T>;
   }
 
-  chatRequest(op: string, args: Record<string, unknown>): Promise<ChatResponse> {
+  chatRequest(op: string, args: Record<string, unknown>, timeoutMs = 30_000): Promise<ChatResponse> {
     if (!this.port) {
       return Promise.resolve({ ok: false, error: { code: "device_offline", message: "Sin conexión con el service worker.", retryable: true } });
     }
@@ -140,7 +140,7 @@ export class SwClient {
         if (this.pendingChat.delete(id)) {
           resolve({ ok: false, error: { code: "timeout", message: "El chat no respondió a tiempo.", retryable: true } });
         }
-      }, 30_000);
+      }, timeoutMs);
       if (typeof timer === "object" && timer !== null && "unref" in timer) {
         (timer as { unref: () => void }).unref();
       }
