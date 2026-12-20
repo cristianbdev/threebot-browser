@@ -84,6 +84,10 @@ const pendingWsRequests = new Map(); // bridge ack id -> {resolve}
 // D5 panel surface: "sidePanel" (tabIds [TAB_ID_NONE]) or "tab" (panel tab registered).
 let panelTabId = null;
 let panelSurface = null;
+// Tab-surface panels: the last tab activated that is not the panel itself. When the
+// user clicks inside the panel iframe, the panel tab becomes active — "active tab"
+// for sharing must remain the tab they were on before focusing the panel.
+let lastNonPanelActiveTabId = null;
 let pendingPairNonce = null;
 let mcpSeenAt = {}; // bridge signal: bot slug -> last authenticated MCP call (epoch ms)
 const recentEvents = [];
@@ -1492,7 +1496,9 @@ function sendDeviceBots() {
 
 // ---------------------------------------------------------------- panel messages
 
-/** The active tab of the panel's window (last focused normal window). */
+/** The active tab of the panel's window (last focused normal window). When the
+ * panel itself is that active tab (tab surface), fall back to the last tab the
+ * user had active before focusing the panel. */
 async function getPanelActiveTab() {
   let tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
   if (!tabs?.length) {
@@ -1501,7 +1507,11 @@ async function getPanelActiveTab() {
       tabs = await chrome.tabs.query({ active: true, windowId: win.id });
     } catch { /* ignore */ }
   }
-  const tab = tabs?.[0];
+  let tab = tabs?.[0];
+  if (tab && panelTabId != null && tab.id === panelTabId && lastNonPanelActiveTabId != null && lastNonPanelActiveTabId !== panelTabId) {
+    const alt = await chrome.tabs.get(lastNonPanelActiveTabId).catch(() => null);
+    if (alt) tab = alt;
+  }
   if (!tab || typeof tab.id !== "number") return null;
   const check = checkUrl(tab.url || "", config.blockedDomains);
   return {
@@ -1675,6 +1685,10 @@ chrome.debugger.onEvent.addListener(async (source, method, params) => {
     const waiters = loadWaiters.get(tabId);
     if (waiters) for (const resolve of waiters) resolve();
   }
+});
+
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  if (tabId !== panelTabId) lastNonPanelActiveTabId = tabId;
 });
 
 chrome.tabs.onCreated.addListener((tab) => {
