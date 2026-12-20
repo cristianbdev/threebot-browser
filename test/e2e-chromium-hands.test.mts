@@ -169,6 +169,52 @@ const FIXTURES: Record<string, string> = {
   "/secret.html": `<!doctype html><html><head><meta charset="utf-8"><title>Other Tab Secret</title></head><body>
     <h1>OTHER_TAB_SECRET</h1><p>This personal tab must stay invisible to the task relay.</p>
   </body></html>`,
+
+  "/devtools.html": `<!doctype html><html><head><meta charset="utf-8"><title>DevTools Page</title>
+    <style>#clamped-box{display:grid;width:24px;height:24px;overflow:hidden;white-space:nowrap}</style></head><body>
+    <h1>DevTools Fixture</h1>
+    <button id="clamped-box">cristianb.dev share prompt</button>
+    <label>Secret Pass <input type="password" id="dev-pw" name="password" value="mySuperPass99"></label>
+    <script>
+      window.__mainWorldFlag = "MAIN_WORLD_ONLY";
+      console.log("devtools-hello Bearer supersecrettoken987654321");
+      console.warn("devtools-warn-msg");
+      console.error("devtools-err-msg");
+      setTimeout(() => { throw new Error("uncaught-devtools-boom"); }, 20);
+      fetch("/api-data.json?page=1&token=QUERY_SECRET_XYZ", { headers: { "x-api-key": "HDR_SECRET_123" } }).catch(() => {});
+      fetch("/missing-404").catch(() => {});
+    </script>
+  </body></html>`,
+
+  "/api-data.json": `{"ok":true,"items":[1,2,3]}`,
+
+  "/upload.html": `<!doctype html><html><head><meta charset="utf-8"><title>Upload Fixture</title></head><body>
+    <h1>Upload Page</h1>
+    <label>Direct File Input <input type="file" id="direct-file" aria-label="Direct File Input"></label>
+    <span id="direct-out">direct-idle</span>
+
+    <button id="choose-btn" type="button">Choose Document</button>
+    <input type="file" id="hidden-file" style="display:none">
+    <span id="chooser-out">chooser-idle</span>
+
+    <div id="drop-zone" role="region" aria-label="Drop Files Here" tabindex="0" style="width:240px;height:80px;border:2px dashed #666">Drop Files Here</div>
+    <span id="drop-out">drop-idle</span>
+
+    <script>
+      async function reportFiles(files, outId) {
+        if (!files || !files.length) return;
+        const f = files[0];
+        const txt = (await f.text()).trim();
+        document.getElementById(outId).textContent = f.name + "|" + f.size + "|" + txt;
+      }
+      document.getElementById("direct-file").addEventListener("change", (e) => reportFiles(e.target.files, "direct-out"));
+      document.getElementById("choose-btn").addEventListener("click", () => document.getElementById("hidden-file").click());
+      document.getElementById("hidden-file").addEventListener("change", (e) => reportFiles(e.target.files, "chooser-out"));
+      const dz = document.getElementById("drop-zone");
+      dz.addEventListener("dragover", (e) => e.preventDefault());
+      dz.addEventListener("drop", (e) => { e.preventDefault(); reportFiles(e.dataTransfer?.files, "drop-out"); });
+    </script>
+  </body></html>`,
 };
 
 function startFixtureServer(): Promise<{ server: http.Server; origin: string; port: number }> {
@@ -291,10 +337,12 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
   const mcpSeenAt = new Map<string, number>();
   const wsServer = new ExtensionWsServer({ port: 0, threebotUrl: "https://example.ts.net:10005/", devices, tasks, store, mcpSeenAt });
   const { port: wsPort } = await wsServer.listen();
+  const allowedUploadDir = path.join(tmpDir, "allowed-uploads");
+  fs.mkdirSync(allowedUploadDir, { recursive: true });
   const relay = new CdpRelay({ wsServer, tasks });
   await relay.listen();
   const recorder = new ScreenRecorder({ dataDir: tmpDir });
-  const hands = new PwExecutor({ tasks, wsServer, relay, recorder });
+  const hands = new PwExecutor({ tasks, wsServer, relay, recorder, dataDir: tmpDir, uploadAllowedRoots: [allowedUploadDir] });
   const tools = new ToolExecutor({ tasks, wsServer, devices, store, hands });
   const mcpServer = new LoopbackMcpServer({ port: 0, bots, tools, store, mcpSeenAt, onMcpSeen: () => wsServer.pushMcpSeen() });
   const { port: mcpPort } = await mcpServer.listen();
@@ -1219,6 +1267,128 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
       return s.tasks.length === 0;
     }, 5000);
     console.log("CASE 18 PASS panel UI states & WCAG 2.2 checks");
+  });
+
+  // ================================================================ 19. v0.6 DevTools (console, network, inspect, evaluate)
+  await t.test("19. v0.6 DevTools: console, network, inspect, evaluate (isolated vs main, redaction, 1-to-1 confirm, audit hash)", async () => {
+    const { task } = await openOwnTask("/page1.html?dt=0");
+    // Attach Playwright first so console & network listeners capture everything on /devtools.html navigation.
+    await snapshot(task);
+    okPayload(await act({ task, action: "navigate", url: `${fixture.origin}/devtools.html` }), "nav to devtools");
+    await sleep(450);
+
+    // 19a: mybrowser_console captures log/warn/error/pageerror and redacts Bearer tokens.
+    const cons = okPayload(await callTool("mybrowser_console", { task, level: "all" }), "console all");
+    const texts = (cons.entries as Array<{ level: string; text: string }>).map((e) => `${e.level}:${e.text}`).join("\n");
+    assert.match(texts, /devtools-hello \[redactado\]/);
+    assert.equal(texts.includes("supersecrettoken987654321"), false, "Bearer token must be redacted in console");
+    assert.match(texts, /devtools-err-msg/);
+    assert.match(texts, /uncaught-devtools-boom/);
+
+    // 19b: mybrowser_network captures requests with redacted query/headers and error filter, without bodies.
+    const net = okPayload(await callTool("mybrowser_network", { task, status: "all" }), "network all");
+    assert.equal(net.bodiesIncluded, false);
+    const apiEntry = (net.entries as any[]).find((e) => String(e.url).includes("/api-data.json"));
+    assert.ok(apiEntry, `expected /api-data.json in network entries: ${JSON.stringify(net.entries)}`);
+    assert.equal(apiEntry.status, 200);
+    assert.equal(String(apiEntry.url).includes("QUERY_SECRET_XYZ"), false, "secret query param must be redacted");
+    assert.equal(apiEntry.requestHeaders["x-api-key"], "[redactado]", "x-api-key header must be redacted");
+    const netErr = okPayload(await callTool("mybrowser_network", { task, status: "error" }), "network error filter");
+    assert.ok((netErr.entries as any[]).some((e) => String(e.url).includes("/missing-404") && e.status === 404));
+
+    // 19c: mybrowser_inspect reads layout/computed styles and redacts sensitive inputs.
+    const box = okPayload(await callTool("mybrowser_inspect", { task, selector: "#clamped-box" }), "inspect clamped-box");
+    assert.equal(box.element.rect.width, 24);
+    assert.equal(box.element.computedStyles.overflow, "hidden");
+    const pwInspect = okPayload(await callTool("mybrowser_inspect", { task, selector: "#dev-pw" }), "inspect password");
+    assert.equal(pwInspect.element.isSensitive, true);
+    assert.equal(pwInspect.element.textPreview, "[redactado]");
+    assert.equal(JSON.stringify(pwInspect).includes("mySuperPass99"), false, "password value must not leak via inspect");
+
+    // 19d: mybrowser_evaluate (isolated world default): real V8 isolation + password redaction + audit sha256.
+    const iso = okPayload(
+      await callTool("mybrowser_evaluate", {
+        task,
+        expression: `({ flag: typeof window.__mainWorldFlag, pw: document.getElementById('dev-pw').value, title: document.title })`,
+      }),
+      "eval isolated",
+    );
+    assert.equal(iso.world, "isolated");
+    assert.equal(iso.value.flag, "undefined", "isolated world must NOT see page main-world globals");
+    assert.equal(iso.value.pw, "[redactado]", "sensitive input value returned by evaluate must be redacted");
+    assert.equal(iso.value.title, "DevTools Page");
+    assert.match(String(iso.scriptSha256), /^[0-9a-f]{64}$/);
+    const auditLog = fs.readFileSync(path.join(tmpDir, "audit.jsonl"), "utf8");
+    assert.equal(auditLog.includes(String(iso.scriptSha256).slice(0, 16)), true, "script SHA-256 must be audited");
+
+    // 19e: mybrowser_evaluate (main world): requires mandatory 1-to-1 confirmation (deny then allow).
+    const mainDenyP = callTool("mybrowser_evaluate", { task, world: "main", expression: "window.__mainWorldFlag" });
+    const confDeny = await waitFor("pending confirm for main-world evaluate (deny)", async () => (await swState()).pendingConfirmations?.[0] ?? null, 5000);
+    await evalPanel(`chrome.runtime.sendMessage({type:"confirmResult", id:${JSON.stringify(confDeny.id)}, approved:false})`);
+    assert.equal(errPayload(await mainDenyP, "main eval denied").code, "confirmation_denied");
+
+    const mainAllowP = callTool("mybrowser_evaluate", { task, world: "main", expression: "window.__mainWorldFlag" });
+    const confAllow = await waitFor("pending confirm for main-world evaluate (allow)", async () => (await swState()).pendingConfirmations?.[0] ?? null, 5000);
+    await evalPanel(`chrome.runtime.sendMessage({type:"confirmResult", id:${JSON.stringify(confAllow.id)}, approved:true})`);
+    const mainOk = okPayload(await mainAllowP, "main eval allowed");
+    assert.equal(mainOk.world, "main");
+    assert.equal(mainOk.value, "MAIN_WORLD_ONLY");
+
+    await closeTask(task);
+    console.log("CASE 19 PASS DevTools console/network/inspect/evaluate + guards");
+  });
+
+  // ================================================================ 20. v0.6 File Upload (direct, chooser, drop + mandatory 1-to-1 confirm + root check)
+  await t.test("20. v0.6 upload: direct, chooser, drop modes + mandatory 1-to-1 confirmation + root escape denial", async () => {
+    const samplePath = path.join(allowedUploadDir, "report.txt");
+    const sampleContent = "Threebot upload proof 2026\n";
+    fs.writeFileSync(samplePath, sampleContent);
+    const outsidePath = path.join(tmpDir, "outside-secret.txt");
+    fs.writeFileSync(outsidePath, "should-not-upload");
+
+    const { task } = await openOwnTask("/upload.html");
+    const snap = await snapshot(task);
+    const directRef = refFor(snap.ariaTree, "Direct File Input");
+    const chooseRef = refFor(snap.ariaTree, "Choose Document");
+    const dropRef = refFor(snap.ariaTree, "Drop Files Here");
+
+    // 20a: Outside-root file is refused before confirmation.
+    const escapeErr = errPayload(await callTool("mybrowser_upload", { task, ref: directRef, paths: [outsidePath] }), "outside root upload");
+    assert.equal(escapeErr.code, "operation_not_allowed");
+
+    // 20b: Direct input — mandatory confirmation: deny blocks upload, allow uploads with SHA-256 receipt.
+    const denyP = callTool("mybrowser_upload", { task, ref: directRef, paths: [samplePath], mode: "direct" });
+    const confDeny = await waitFor("pending confirm for upload (deny)", async () => (await swState()).pendingConfirmations?.[0] ?? null, 5000);
+    assert.match(String(confDeny.actionLabel), /report\.txt/);
+    assert.match(String(confDeny.actionLabel), /sha256:/);
+    await evalPanel(`chrome.runtime.sendMessage({type:"confirmResult", id:${JSON.stringify(confDeny.id)}, approved:false})`);
+    assert.equal(errPayload(await denyP, "upload denied").code, "confirmation_denied");
+    assert.equal(await evalInPage("/upload.html", `document.getElementById('direct-out').textContent`), "direct-idle");
+
+    const approveNextUpload = async <T>(promise: Promise<T>): Promise<T> => {
+      const conf = await waitFor("pending confirm for upload (allow)", async () => (await swState()).pendingConfirmations?.[0] ?? null, 5000);
+      await evalPanel(`chrome.runtime.sendMessage({type:"confirmResult", id:${JSON.stringify(conf.id)}, approved:true})`);
+      return promise;
+    };
+
+    const directOk = okPayload(await approveNextUpload(callTool("mybrowser_upload", { task, ref: directRef, paths: [samplePath], mode: "direct" })), "direct upload");
+    assert.equal(directOk.delivery, "direct");
+    assert.equal(directOk.files[0].name, "report.txt");
+    assert.match(String(directOk.files[0].sha256), /^[0-9a-f]{64}$/);
+    await waitFor("direct DOM received file", async () => (await evalInPage("/upload.html", `document.getElementById('direct-out').textContent`)) === "report.txt|27|Threebot upload proof 2026", 3000);
+
+    // 20c: Hidden input behind custom button (chooser mode).
+    const chooserOk = okPayload(await approveNextUpload(callTool("mybrowser_upload", { task, ref: chooseRef, paths: [samplePath], mode: "chooser" })), "chooser upload");
+    assert.equal(chooserOk.delivery, "chooser");
+    await waitFor("chooser DOM received file", async () => (await evalInPage("/upload.html", `document.getElementById('chooser-out').textContent`)) === "report.txt|27|Threebot upload proof 2026", 3000);
+
+    // 20d: Pure drag-and-drop zone without <input type=file> (drop mode).
+    const dropOk = okPayload(await approveNextUpload(callTool("mybrowser_upload", { task, ref: dropRef, paths: [samplePath], mode: "drop" })), "drop upload");
+    assert.equal(dropOk.delivery, "drop");
+    await waitFor("drop DOM received file", async () => (await evalInPage("/upload.html", `document.getElementById('drop-out').textContent`)) === "report.txt|27|Threebot upload proof 2026", 3000);
+
+    await closeTask(task);
+    console.log("CASE 20 PASS upload direct + chooser + drop + 1-to-1 confirm + root check");
   });
 
   // ---------------------------------------------------------------- timing summary (p50)

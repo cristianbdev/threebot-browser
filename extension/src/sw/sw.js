@@ -1240,6 +1240,49 @@ async function handleCmd(msg) {
     } else if (op === "recordStop") {
       const stopped = await stopRecordingForTask(gated.taskId, typeof args.reason === "string" ? args.reason : "bot_stop", { notifyBridge: false });
       data = { ok: true, stopped };
+    } else if (op === "evalIsolated") {
+      const tabId = resolveTaskTab(gated, args);
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!tab) throw new CmdError("tab_not_in_task", "La pestaña ya no existe.");
+      if (gated.kind === "shared") await assertSharedLocked(gated, tabId);
+      if (isSensitiveDomain(tab.url || "", config.sensitiveDomains)) {
+        throw new CmdError("sensitive_domain", "Evaluación denegada en un dominio sensible.");
+      }
+      const expression = typeof args.expression === "string" ? args.expression : "";
+      if (!expression) throw new CmdError("invalid_arguments", "expression requerida.");
+      const timeout = Math.max(200, Math.min(10_000, Math.round(Number(args.timeoutMs) || 5000)));
+      await ensureAttached(gated, tabId);
+      const tree = await cdp.send({ tabId }, "Page.getFrameTree", {});
+      const frameId = tree?.frameTree?.frame?.id;
+      if (!frameId) throw new CmdError("cdp_error", "No se pudo obtener el frame principal.");
+      const world = await cdp.send({ tabId }, "Page.createIsolatedWorld", {
+        frameId,
+        worldName: "threebot-devtools-isolated",
+        grantUniveralAccess: false,
+      });
+      const contextId = world?.executionContextId;
+      if (typeof contextId !== "number") throw new CmdError("cdp_error", "No se pudo crear el mundo aislado.");
+      const evalRes = await cdp.send({ tabId }, "Runtime.evaluate", {
+        contextId,
+        expression,
+        awaitPromise: true,
+        returnByValue: true,
+        timeout,
+      });
+      if (evalRes?.exceptionDetails) {
+        const desc = evalRes.exceptionDetails.exception?.description
+          || evalRes.exceptionDetails.text
+          || "Error al evaluar la expresión.";
+        throw new CmdError("cdp_error", String(desc).slice(0, 600));
+      }
+      const resultObj = evalRes?.result ?? {};
+      data = {
+        ok: true,
+        type: resultObj.type ?? "undefined",
+        ...(Object.prototype.hasOwnProperty.call(resultObj, "value") ? { value: resultObj.value } : {}),
+        ...(typeof resultObj.unserializableValue === "string" ? { unserializableValue: resultObj.unserializableValue } : {}),
+        ...(typeof resultObj.description === "string" ? { description: resultObj.description } : {}),
+      };
     } else if (op === "close") {
       if (typeof args.tabId === "number") {
         const tabId = args.tabId;

@@ -38,7 +38,7 @@ const wsServer = new ExtensionWsServer({
 const relay = new CdpRelay({ wsServer, tasks });
 await relay.listen();
 const recorder = new ScreenRecorder({ dataDir: DATA_DIR });
-const hands = new PwExecutor({ tasks, wsServer, relay, recorder });
+const hands = new PwExecutor({ tasks, wsServer, relay, recorder, dataDir: DATA_DIR });
 const tools = new ToolExecutor({ tasks, wsServer, devices, store, hands });
 const mcpServer = new LoopbackMcpServer({
   port: MCP_PORT, bots, tools, store, mcpSeenAt,

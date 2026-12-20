@@ -154,9 +154,33 @@ relay (`cdp-relay.mts`) tunneled through the authenticated WSS link to the exten
 - Encoded on the HP into VP9 WebM (`0600`) under `~/.local/state/threebot-browser/recordings/<bot>/`
   with caps (1–8 fps, max 180 s, 900 frames, 25 MiB) and automatic retention (last 20 clips / 7 days).
 
-## Security invariants (unchanged by Embed v3 / B1 / v0.5)
+## Developer tools (`mybrowser_console`, `mybrowser_network`, `mybrowser_inspect`, `mybrowser_evaluate`)
 
-- Engine stays audited: `tasks.mts`/`tools.mts`, the seven `mybrowser_*` tools, Unix-socket
+- **`mybrowser_console`** and **`mybrowser_network`**: bounded per-tab ring buffers (200 entries)
+  for console/pageerror messages and network metadata (no response bodies; cookies, auth headers,
+  tokens, JWTs, API keys, and sensitive query parameters are always redacted). Refused on sensitive domains.
+- **`mybrowser_inspect`**: read-only DOM/layout/computed-CSS inspector by `ref` or CSS `selector`
+  (sensitive input values redacted; zero arbitrary JS execution).
+- **`mybrowser_evaluate`**: runs in a genuine V8 isolated world (`world: "isolated"`, default) via
+  `Page.createIsolatedWorld` or in `world: "main"` on request. Refused on sensitive domains and in
+  `human_control`; requires explicit 1-to-1 confirmation on all `shared` tabs and for `world: "main"`;
+  capped at 16 KiB input/output and 10 s; secret-redacted (including live sensitive page inputs);
+  every call audited by script SHA-256.
+- **Intentionally kept out:** bulk cookie/HttpOnly dumps (`Storage.*`, `Network.getAllCookies`) and
+  raw response body extraction remain outside the tool surface.
+
+## File upload (`mybrowser_upload`)
+
+- Stages 1–5 files (<= 4 MiB total) from the calling bot's allowed server roots only (realpath
+  verified against symlink escapes; blocks `.env`, SSH/TLS keys, Vault, and `.bot/` metadata).
+- Always requires explicit 1-to-1 user confirmation showing filename, size, SHA-256 prefix, and host.
+- Supports `direct` (`<input type=file>`), `associated_input`, `chooser` (`Page.setInterceptFileChooserDialog`),
+  and `drop` (`DataTransfer` drag-and-drop), transferring bytes over the authenticated WSS bridge
+  into Playwright's isolated world without needing local paths on the browser machine.
+
+## Security invariants (unchanged by Embed v3 / B1 / v0.5 / v0.6)
+
+- Engine stays audited: `tasks.mts`/`tools.mts`, the twelve `mybrowser_*` tools, Unix-socket
   admin (0600, Host/content-type checked), strict task-scoped CDP policy (`cdp-policy.js`),
   1-to-1 confirmations with deny-on-timeout, 120 s idle detach, Stop/Stop all.
 - Human control (`human_control`) survives server disconnects and reconnects without reverting

@@ -2,7 +2,7 @@
 // actions over a task-scoped CDP relay; no MCP tool ever accepts arbitrary JavaScript.
 // Playwright's own engine (ariaSnapshot mode:'ai', getByRef, actionability, isolated
 // world) runs through the extension's audited chrome.debugger relay.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chromium } from "playwright-core";
 import type { Browser, BrowserContext, Dialog, Locator, Page } from "playwright-core";
 import {
@@ -21,6 +21,25 @@ import type { TaskManager, TaskRecord } from "../core/tasks.mts";
 import type { ExtensionWsServer } from "./ws-server.mts";
 import type { CdpRelay } from "./cdp-relay.mts";
 import type { ScreenRecorder } from "./screen-recorder.mts";
+import {
+  DEFAULT_EVAL_TIMEOUT_MS,
+  MAX_CONSOLE_ENTRIES,
+  MAX_CONSOLE_ENTRY_CHARS,
+  MAX_EVAL_EXPRESSION_BYTES,
+  MAX_EVAL_OUTPUT_BYTES,
+  MAX_EVAL_TIMEOUT_MS,
+  MAX_NETWORK_ENTRIES,
+  redactHeaders,
+  redactSecretText,
+  redactUrlForDevtools,
+  truncateUtf8Text,
+} from "./devtools-redact.mts";
+import {
+  UploadStageError,
+  defaultUploadRootsForBot,
+  formatBytesHuman,
+  stageUploadFiles,
+} from "./file-staging.mts";
 import type { BrowserHands, GatedTask, ToolOutcome } from "../core/tools.mts";
 
 const CONNECT_TIMEOUT_MS = 15_000;
@@ -65,6 +84,28 @@ interface PendingDialogInfo {
   openedAt: number;
 }
 
+interface ConsoleEntry {
+  ts: number;
+  level: string;
+  text: string;
+  url?: string;
+}
+
+interface NetworkEntry {
+  id: number;
+  ts: number;
+  method: string;
+  url: string;
+  resourceType: string;
+  status: number | null;
+  statusText: string;
+  ok: boolean | null;
+  durationMs: number | null;
+  failedReason?: string;
+  requestHeaders: Record<string, string>;
+  responseHeaders: Record<string, string>;
+}
+
 interface TaskState {
   taskId: string;
   deviceId: string;
@@ -77,6 +118,9 @@ interface TaskState {
   snapshotCounter: number;
   pendingDialogs: Map<Page, PendingDialogInfo>;
   dialogWaiters: Map<Page, Array<(dialog: PendingDialogInfo) => void>>;
+  consoleLogs: Map<Page, ConsoleEntry[]>;
+  networkLogs: Map<Page, NetworkEntry[]>;
+  networkSeq: number;
   opCache: Map<string, { status: "inflight" } | { status: "done"; outcome: ToolOutcome }>;
   closing: boolean;
 }
@@ -86,6 +130,9 @@ export interface PwExecutorOptions {
   wsServer: ExtensionWsServer;
   relay: CdpRelay;
   recorder?: ScreenRecorder;
+  dataDir?: string;
+  /** Test seam / override: explicit allowed roots for mybrowser_upload. */
+  uploadAllowedRoots?: string[];
   /** Test seam: override the cmd timeout used for extension confirmations/policy checks. */
   cmdTimeoutMs?: number;
   actionTimeoutMs?: number;
@@ -307,6 +354,9 @@ export class PwExecutor implements BrowserHands {
       snapshotCounter: 0,
       pendingDialogs: new Map(),
       dialogWaiters: new Map(),
+      consoleLogs: new Map(),
+      networkLogs: new Map(),
+      networkSeq: 0,
       opCache: new Map(),
       closing: false,
     };
@@ -334,6 +384,73 @@ export class PwExecutor implements BrowserHands {
       const waiters = state.dialogWaiters.get(page)?.splice(0) ?? [];
       for (const resolve of waiters) resolve(info);
     });
+    // DevTools buffers: capture console messages, pageerrors, and network metadata per page (bounded).
+    const cBuf: ConsoleEntry[] = [];
+    const nBuf: NetworkEntry[] = [];
+    const reqIndex = new WeakMap<object, { entry: NetworkEntry; startedAt: number }>();
+    state.consoleLogs.set(page, cBuf);
+    state.networkLogs.set(page, nBuf);
+    const pushConsole = (entry: ConsoleEntry) => {
+      if (state.closing) return;
+      cBuf.push(entry);
+      if (cBuf.length > MAX_CONSOLE_ENTRIES) cBuf.splice(0, cBuf.length - MAX_CONSOLE_ENTRIES);
+    };
+    page.on("console", (msg) => {
+      const rawText = msg.text() || "";
+      const redacted = redactSecretText(rawText).slice(0, MAX_CONSOLE_ENTRY_CHARS);
+      const loc = msg.location();
+      pushConsole({
+        ts: Date.now(),
+        level: msg.type(),
+        text: redacted,
+        ...(loc?.url ? { url: redactUrlForDevtools(loc.url) } : {}),
+      });
+    });
+    page.on("pageerror", (err) => {
+      const rawText = err instanceof Error ? (err.stack || err.message) : String(err);
+      pushConsole({
+        ts: Date.now(),
+        level: "pageerror",
+        text: redactSecretText(rawText).slice(0, MAX_CONSOLE_ENTRY_CHARS),
+      });
+    });
+    page.on("request", (req) => {
+      if (state.closing) return;
+      const startedAt = Date.now();
+      const entry: NetworkEntry = {
+        id: ++state.networkSeq,
+        ts: startedAt,
+        method: req.method(),
+        url: redactUrlForDevtools(req.url()),
+        resourceType: req.resourceType(),
+        status: null,
+        statusText: "",
+        ok: null,
+        durationMs: null,
+        requestHeaders: redactHeaders(req.headers()),
+        responseHeaders: {},
+      };
+      reqIndex.set(req, { entry, startedAt });
+      nBuf.push(entry);
+      if (nBuf.length > MAX_NETWORK_ENTRIES) nBuf.splice(0, nBuf.length - MAX_NETWORK_ENTRIES);
+    });
+    page.on("response", (res) => {
+      const tracked = reqIndex.get(res.request());
+      if (!tracked) return;
+      tracked.entry.status = res.status();
+      tracked.entry.statusText = res.statusText();
+      tracked.entry.ok = res.ok();
+      tracked.entry.durationMs = Math.max(0, Date.now() - tracked.startedAt);
+      tracked.entry.responseHeaders = redactHeaders(res.headers());
+    });
+    page.on("requestfailed", (req) => {
+      const tracked = reqIndex.get(req);
+      if (!tracked) return;
+      tracked.entry.ok = false;
+      tracked.entry.durationMs = Math.max(0, Date.now() - tracked.startedAt);
+      tracked.entry.failedReason = req.failure()?.errorText || "failed";
+    });
+
     // ARGUS-02: main-frame navigation or page close always clears any open JS dialog on that page.
     page.on("framenavigated", (frame) => {
       if (frame === page.mainFrame()) state.pendingDialogs.delete(page);
@@ -341,6 +458,8 @@ export class PwExecutor implements BrowserHands {
     page.on("close", () => {
       state.pendingDialogs.delete(page);
       state.dialogWaiters.delete(page);
+      state.consoleLogs.delete(page);
+      state.networkLogs.delete(page);
       const tabId = state.tabIdByPage.get(page);
       if (typeof tabId === "number" && state.pageByTabId.get(tabId) === page) {
         state.pageByTabId.delete(tabId);
@@ -1170,6 +1289,441 @@ export class PwExecutor implements BrowserHands {
         format: "webm",
         audio: false,
         notice: "Grabación de vídeo sin audio activa. Se detendrá al instante si el usuario pulsa Detener grabación, Tomar control o Detener tarea.",
+      },
+    };
+  }
+
+  // ---------------------------------------------------------------- DevTools (console, network, inspect, evaluate)
+
+  private async collectSensitivePageValues(page: Page): Promise<string[]> {
+    try {
+      const values = await Promise.race([
+        page.evaluate(() => {
+          const out: string[] = [];
+          const sensRe = /(?:pass(?:word|wd)?|pin|otp|cvv|cvc|card|cc[-_]?num|iban|ssn|secret|token)/i;
+          for (const el of document.querySelectorAll("input, textarea")) {
+            const inp = el as HTMLInputElement | HTMLTextAreaElement;
+            const val = typeof inp.value === "string" ? inp.value : "";
+            if (val.length < 4) continue;
+            const type = (inp.getAttribute("type") || "").toLowerCase();
+            const ac = (inp.getAttribute("autocomplete") || "").toLowerCase();
+            const name = inp.getAttribute("name") || "";
+            const id = inp.getAttribute("id") || "";
+            if (
+              type === "password"
+              || ac.startsWith("cc-")
+              || ac === "one-time-code"
+              || ac === "current-password"
+              || ac === "new-password"
+              || sensRe.test(name)
+              || sensRe.test(id)
+            ) {
+              out.push(val);
+            }
+          }
+          return out.slice(0, 40);
+        }),
+        sleep(800).then(() => [] as string[]),
+      ]);
+      return Array.isArray(values) ? values : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async consoleLogs(gated: GatedTask, args: Record<string, any>): Promise<ToolOutcome> {
+    const state = await this.ensureState(gated);
+    const task = this.currentTask(gated.taskId);
+    const { page, tabId } = await this.pageForTab(state, task, typeof args.tab === "number" ? args.tab : undefined);
+    const sensitive = await this.sensitiveCheckViaExtension(gated, tabId, page.url());
+    if (sensitive) throw new HandsError("sensitive_domain", "Lectura de consola denegada en un dominio sensible.");
+    const level = typeof args.level === "string" ? args.level : "all";
+    const limit = Math.max(1, Math.min(MAX_CONSOLE_ENTRIES, Math.round(Number(args.limit) || 50)));
+    const all = state.consoleLogs.get(page) ?? [];
+    const filtered = all.filter((e) => {
+      if (level === "all") return true;
+      if (level === "error") return e.level === "error" || e.level === "pageerror";
+      if (level === "warning") return e.level === "warning" || e.level === "warn";
+      return e.level === "log" || e.level === "info" || e.level === "debug";
+    });
+    const entries = filtered.slice(-limit);
+    if (args.clear === true) all.length = 0;
+    return {
+      ok: true,
+      payload: {
+        taskId: gated.taskId,
+        tab: tabId,
+        url: stripUrlForSummary(page.url()),
+        host: hostOf(page.url()) || "",
+        totalBuffered: all.length,
+        entries,
+      },
+    };
+  }
+
+  async networkLogs(gated: GatedTask, args: Record<string, any>): Promise<ToolOutcome> {
+    const state = await this.ensureState(gated);
+    const task = this.currentTask(gated.taskId);
+    const { page, tabId } = await this.pageForTab(state, task, typeof args.tab === "number" ? args.tab : undefined);
+    const sensitive = await this.sensitiveCheckViaExtension(gated, tabId, page.url());
+    if (sensitive) throw new HandsError("sensitive_domain", "Lectura de red denegada en un dominio sensible.");
+    const statusFilter = typeof args.status === "string" ? args.status : "all";
+    const limit = Math.max(1, Math.min(MAX_NETWORK_ENTRIES, Math.round(Number(args.limit) || 50)));
+    const all = state.networkLogs.get(page) ?? [];
+    const filtered = all.filter((e) => {
+      if (statusFilter === "error") return e.ok === false || (typeof e.status === "number" && e.status >= 400);
+      return true;
+    });
+    const entries = filtered.slice(-limit);
+    if (args.clear === true) all.length = 0;
+    return {
+      ok: true,
+      payload: {
+        taskId: gated.taskId,
+        tab: tabId,
+        url: stripUrlForSummary(page.url()),
+        host: hostOf(page.url()) || "",
+        totalBuffered: all.length,
+        bodiesIncluded: false,
+        entries,
+      },
+    };
+  }
+
+  async inspect(gated: GatedTask, args: Record<string, any>): Promise<ToolOutcome> {
+    const state = await this.ensureState(gated);
+    const task = this.currentTask(gated.taskId);
+    const { page, tabId } = await this.pageForTab(state, task, typeof args.tab === "number" ? args.tab : undefined);
+    if (state.pendingDialogs.has(page)) {
+      throw new HandsError("blocked_by_dialog", "Hay un diálogo JS pendiente en esta pestaña; resuélvelo antes de inspeccionar.");
+    }
+    const sensitive = await this.sensitiveCheckViaExtension(gated, tabId, page.url());
+    if (sensitive) throw new HandsError("sensitive_domain", "Inspección DOM denegada en un dominio sensible.");
+
+    const loc = typeof args.ref === "string"
+      ? page.getByRef(args.ref)
+      : page.locator(String(args.selector)).first();
+    const timeoutMs = this.opts.actionTimeoutMs ?? DEFAULT_ACTION_TIMEOUT_MS;
+    try {
+      await loc.waitFor({ state: "attached", timeout: Math.min(timeoutMs, 4000) });
+      const info = await loc.evaluate((el: Element) => {
+        const htmlEl = el as HTMLElement;
+        const rect = htmlEl.getBoundingClientRect();
+        const cs = getComputedStyle(htmlEl);
+        const sensRe = /(?:pass(?:word|wd)?|pin|otp|cvv|cvc|card|cc[-_]?num|iban|ssn|secret|token)/i;
+        const type = (htmlEl.getAttribute("type") || "").toLowerCase();
+        const ac = (htmlEl.getAttribute("autocomplete") || "").toLowerCase();
+        const nameAttr = htmlEl.getAttribute("name") || "";
+        const idAttr = htmlEl.getAttribute("id") || "";
+        const isSens = type === "password" || ac.startsWith("cc-") || ac === "one-time-code" || ac.includes("password") || sensRe.test(nameAttr) || sensRe.test(idAttr);
+        const attributes: Record<string, string> = {};
+        for (const attr of Array.from(htmlEl.attributes).slice(0, 40)) {
+          if (attr.name.toLowerCase() === "value" && isSens) attributes[attr.name] = "[redactado]";
+          else attributes[attr.name] = attr.value.slice(0, 200);
+        }
+        const rawOuter = htmlEl.outerHTML
+          .replace(/\svalue=(?:"[^"]*"|'[^']*')/gi, ' value="[redactado]"')
+          .slice(0, 2048);
+        return {
+          tag: htmlEl.tagName.toLowerCase(),
+          id: htmlEl.id || null,
+          classes: Array.from(htmlEl.classList).slice(0, 30),
+          role: htmlEl.getAttribute("role") || null,
+          attributes,
+          isSensitive: isSens,
+          textPreview: isSens ? "[redactado]" : (htmlEl.textContent || "").replace(/\s+/g, " ").trim().slice(0, 512),
+          rect: {
+            x: Math.round(rect.x * 10) / 10,
+            y: Math.round(rect.y * 10) / 10,
+            width: Math.round(rect.width * 10) / 10,
+            height: Math.round(rect.height * 10) / 10,
+          },
+          computedStyles: {
+            display: cs.display,
+            position: cs.position,
+            width: cs.width,
+            height: cs.height,
+            minWidth: cs.minWidth,
+            maxWidth: cs.maxWidth,
+            flex: cs.flex,
+            overflow: cs.overflow,
+            whiteSpace: cs.whiteSpace,
+            textOverflow: cs.textOverflow,
+            fontSize: cs.fontSize,
+            lineHeight: cs.lineHeight,
+            color: cs.color,
+            backgroundColor: cs.backgroundColor,
+            zIndex: cs.zIndex,
+            opacity: cs.opacity,
+            visibility: cs.visibility,
+            pointerEvents: cs.pointerEvents,
+          },
+          childCount: htmlEl.children.length,
+          parentTag: htmlEl.parentElement ? htmlEl.parentElement.tagName.toLowerCase() : null,
+          outerHtmlPreview: rawOuter,
+        };
+      });
+      const sensitiveValues = await this.collectSensitivePageValues(page);
+      info.textPreview = redactSecretText(info.textPreview, sensitiveValues);
+      info.outerHtmlPreview = redactSecretText(info.outerHtmlPreview, sensitiveValues);
+      return {
+        ok: true,
+        payload: {
+          taskId: gated.taskId,
+          tab: tabId,
+          url: stripUrlForSummary(page.url()),
+          host: hostOf(page.url()) || "",
+          element: info,
+        },
+      };
+    } catch (err) {
+      throw this.mapPlaywrightError(err, gated.taskId);
+    }
+  }
+
+  async evaluate(gated: GatedTask, args: Record<string, any>): Promise<ToolOutcome> {
+    const state = await this.ensureState(gated);
+    const task = this.currentTask(gated.taskId);
+    if (task.snapshotRequiredEpoch !== undefined && gated.epoch >= task.snapshotRequiredEpoch) {
+      throw new HandsError(
+        "snapshot_required",
+        "La página pudo cambiar (tras devolver el control o tras un resultado incierto); haz primero un mybrowser_snapshot fresco antes de evaluar.",
+      );
+    }
+    const { page, tabId } = await this.pageForTab(state, task, typeof args.tab === "number" ? args.tab : undefined);
+    if (state.pendingDialogs.has(page)) {
+      throw new HandsError("blocked_by_dialog", "Hay un diálogo JS pendiente en esta pestaña; resuélvelo antes de evaluar.");
+    }
+    const expression = String(args.expression ?? "");
+    const exprBytes = Buffer.byteLength(expression, "utf8");
+    if (exprBytes === 0 || exprBytes > MAX_EVAL_EXPRESSION_BYTES) {
+      throw new HandsError("invalid_arguments", `expression debe ocupar entre 1 y ${MAX_EVAL_EXPRESSION_BYTES} bytes.`);
+    }
+    const world: "isolated" | "main" = args.world === "main" ? "main" : "isolated";
+    const timeoutMs = Math.max(200, Math.min(MAX_EVAL_TIMEOUT_MS, Math.round(Number(args.timeoutMs) || DEFAULT_EVAL_TIMEOUT_MS)));
+    const urlBefore = page.url();
+    const host = hostOf(urlBefore) || (task.tabs.find((tb) => tb.tabId === tabId)?.host ?? "");
+    const sensitive = await this.sensitiveCheckViaExtension(gated, tabId, urlBefore);
+    if (sensitive) {
+      throw new HandsError("sensitive_domain", "Evaluación de JavaScript denegada en un dominio sensible.");
+    }
+    const scriptSha256 = createHash("sha256").update(expression, "utf8").digest("hex");
+    const preview = expression.replace(/\s+/g, " ").trim().slice(0, 72);
+    // Mandatory 1-to-1 confirmation on shared tabs AND whenever executing in the page's main world.
+    const mustConfirm = task.kind === "shared" || world === "main";
+    await this.confirmViaExtension(gated, tabId, {
+      actionLabel: `ejecutar script (${world === "main" ? "mundo principal" : "mundo aislado"}, sha256:${scriptSha256.slice(0, 10)}): «${preview}»`,
+      accessibleName: preview,
+      consequential: mustConfirm,
+    });
+
+    let rawResult: unknown;
+    try {
+      if (world === "isolated") {
+        const extRes = await this.wsServer.request(
+          gated.deviceId,
+          "cmd",
+          {
+            cmd: {
+              taskId: gated.taskId,
+              epoch: gated.epoch,
+              op: "evalIsolated",
+              args: { tabId, expression, timeoutMs },
+            },
+          },
+          timeoutMs + 3000,
+        );
+        if (!extRes.ok) throw new HandsError(mapConfirmErrorCode(extRes.error.code), extRes.error.message);
+        rawResult = extRes.data?.value !== undefined
+          ? extRes.data.value
+          : (extRes.data?.unserializableValue ?? extRes.data?.description ?? null);
+      } else {
+        const evalPromise = page.evaluate(expression);
+        evalPromise.catch(() => {});
+        rawResult = await Promise.race([
+          evalPromise,
+          sleep(timeoutMs).then(() => { throw new HandsError("timeout", `Tiempo de espera agotado (${timeoutMs} ms) al evaluar en mundo principal.`); }),
+        ]);
+      }
+    } catch (err) {
+      throw this.mapDispatchedError(err, gated);
+    }
+
+    const sensitiveValues = await this.collectSensitivePageValues(page);
+    let serialized: string;
+    try {
+      serialized = rawResult === undefined ? "undefined" : JSON.stringify(rawResult);
+    } catch {
+      serialized = String(rawResult);
+    }
+    const redactedText = redactSecretText(serialized ?? "null", sensitiveValues);
+    const { text: bounded, truncated, bytes } = truncateUtf8Text(redactedText, MAX_EVAL_OUTPUT_BYTES);
+    let parsedValue: unknown = bounded;
+    if (!truncated) {
+      try { parsedValue = JSON.parse(bounded); } catch { parsedValue = bounded; }
+    }
+    return {
+      ok: true,
+      payload: {
+        ok: true,
+        taskId: gated.taskId,
+        tab: tabId,
+        world,
+        scriptSha256,
+        url: stripUrlForSummary(page.url()),
+        host: hostOf(page.url()) || host,
+        bytes,
+        truncated,
+        ...(truncated ? { valueText: bounded } : { value: parsedValue }),
+      },
+    };
+  }
+
+  // ---------------------------------------------------------------- file upload (direct / chooser / drop)
+
+  async upload(gated: GatedTask, args: Record<string, any>): Promise<ToolOutcome> {
+    const state = await this.ensureState(gated);
+    const task = this.currentTask(gated.taskId);
+    if (task.snapshotRequiredEpoch !== undefined && gated.epoch >= task.snapshotRequiredEpoch) {
+      throw new HandsError(
+        "snapshot_required",
+        "La página pudo cambiar (tras devolver el control o tras un resultado incierto); haz primero un mybrowser_snapshot fresco antes de subir archivos.",
+      );
+    }
+    const { page, tabId } = await this.pageForTab(state, task, typeof args.tab === "number" ? args.tab : undefined);
+    if (state.pendingDialogs.has(page)) {
+      throw new HandsError("blocked_by_dialog", "Hay un diálogo JS pendiente en esta pestaña; resuélvelo antes de subir archivos.");
+    }
+    const ref = String(args.ref ?? "");
+    const { loc } = await this.resolveRef(state, page, tabId, ref, args.snapshotId);
+    const mode: "auto" | "direct" | "chooser" | "drop" =
+      args.mode === "direct" || args.mode === "chooser" || args.mode === "drop" ? args.mode : "auto";
+    const timeoutMs = clampTimeout(args.timeoutMs, this.opts.actionTimeoutMs ?? DEFAULT_ACTION_TIMEOUT_MS);
+
+    // 1. Stage and verify files on the HP before asking the user (verifies path containment, size, SHA-256).
+    const allowedRoots = this.opts.uploadAllowedRoots ?? defaultUploadRootsForBot(gated.botSlug, this.opts.dataDir);
+    let staged;
+    try {
+      staged = stageUploadFiles(args.paths as string[], allowedRoots);
+    } catch (err) {
+      if (err instanceof UploadStageError) throw new HandsError(err.code, err.message);
+      throw new HandsError("invalid_arguments", errMessage(err));
+    }
+
+    const host = hostOf(page.url()) || (task.tabs.find((tb) => tb.tabId === tabId)?.host ?? "");
+    const summaryFiles = staged.map((f) => `${f.name} (${formatBytesHuman(f.bytes)}, sha256:${f.sha256.slice(0, 10)})`).join(", ");
+
+    // 2. Mandatory 1-to-1 user confirmation (NEVER bypassed, always shows filename, size, hash & host).
+    await this.confirmViaExtension(gated, tabId, {
+      actionLabel: `subir ${staged.length === 1 ? "el archivo" : `${staged.length} archivos`}: ${summaryFiles}`,
+      accessibleName: staged[0]!.name,
+      isFileInput: true,
+      consequential: true,
+    });
+
+    const pwPayloads = staged.map((f) => ({ name: f.name, mimeType: f.mimeType, buffer: f.buffer }));
+    const dropPayloads = staged.map((f) => ({ name: f.name, mimeType: f.mimeType, base64: f.buffer.toString("base64") }));
+
+    let delivery: "direct" | "associated_input" | "chooser" | "drop";
+    let verifiedCount = staged.length;
+
+    const dispatchDrop = async (targetLoc: Locator) => {
+      const res = await targetLoc.evaluate((el: Element, items: Array<{ name: string; mimeType: string; base64: string }>) => {
+        const dt = new DataTransfer();
+        for (const item of items) {
+          const bin = atob(item.base64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          dt.items.add(new File([bytes], item.name, { type: item.mimeType }));
+        }
+        const mk = (type: string) => {
+          const ev = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt });
+          return ev;
+        };
+        el.dispatchEvent(mk("dragenter"));
+        el.dispatchEvent(mk("dragover"));
+        el.dispatchEvent(mk("drop"));
+        return dt.files.length;
+      }, dropPayloads);
+      return Number(res) || staged.length;
+    };
+
+    try {
+      await loc.waitFor({ state: "attached", timeout: timeoutMs });
+      const probe = await loc.evaluate((el: Element) => {
+        const tag = el.tagName.toLowerCase();
+        const isFileInput = tag === "input" && (el.getAttribute("type") || "").toLowerCase() === "file";
+        let associatedId: string | null = null;
+        if (!isFileInput) {
+          if (tag === "label") {
+            const forId = el.getAttribute("for");
+            if (forId) {
+              const target = document.getElementById(forId);
+              if (target && target.tagName.toLowerCase() === "input" && (target.getAttribute("type") || "").toLowerCase() === "file") {
+                associatedId = forId;
+              }
+            }
+          }
+          const nested = el.querySelector('input[type="file"]');
+          if (!associatedId && nested) {
+            if (!nested.id) nested.setAttribute("data-tb-upload-target", "1");
+            associatedId = nested.id ? `#${CSS.escape(nested.id)}` : 'input[type="file"][data-tb-upload-target="1"]';
+          }
+        }
+        return { isFileInput, associatedSelector: associatedId ? (associatedId.startsWith("#") || associatedId.startsWith("input") ? associatedId : `#${CSS.escape(associatedId)}`) : null };
+      });
+
+      if (mode === "drop") {
+        verifiedCount = await dispatchDrop(loc);
+        delivery = "drop";
+      } else if (mode === "direct" || (mode === "auto" && probe.isFileInput)) {
+        if (!probe.isFileInput) {
+          throw new HandsError("not_actionable", "El elemento destino no es un <input type=\"file\">; usa mode='auto', 'chooser' o 'drop'.");
+        }
+        await loc.setInputFiles(pwPayloads, { timeout: timeoutMs });
+        verifiedCount = await loc.evaluate((el: Element) => ((el as HTMLInputElement).files?.length ?? 0));
+        delivery = "direct";
+      } else if (mode === "auto" && probe.associatedSelector) {
+        const assoc = page.locator(probe.associatedSelector).first();
+        await assoc.setInputFiles(pwPayloads, { timeout: timeoutMs });
+        verifiedCount = await assoc.evaluate((el: Element) => {
+          el.removeAttribute("data-tb-upload-target");
+          return (el as HTMLInputElement).files?.length ?? 0;
+        });
+        delivery = "associated_input";
+      } else if (mode === "chooser" || mode === "auto") {
+        const chooserTimeout = Math.min(timeoutMs, 3500);
+        const chooserPromise = page.waitForEvent("filechooser", { timeout: chooserTimeout }).catch(() => null);
+        await loc.click({ timeout: timeoutMs });
+        const chooser = await chooserPromise;
+        if (chooser) {
+          await chooser.setFiles(pwPayloads, { timeout: timeoutMs });
+          verifiedCount = staged.length;
+          delivery = "chooser";
+        } else if (mode === "auto") {
+          verifiedCount = await dispatchDrop(loc);
+          delivery = "drop";
+        } else {
+          throw new HandsError("not_actionable", "No se abrió ningún selector de archivos antes del tiempo límite; apunta al control de subida o usa mode='drop'.");
+        }
+      } else {
+        throw new HandsError("invalid_arguments", `Modo de subida no soportado: ${String(mode)}`);
+      }
+    } catch (err) {
+      throw this.mapDispatchedError(err, gated);
+    }
+
+    return {
+      ok: true,
+      payload: {
+        ok: true,
+        taskId: gated.taskId,
+        tab: tabId,
+        delivery,
+        verifiedCount,
+        url: stripUrlForSummary(page.url()),
+        host: hostOf(page.url()) || host,
+        files: staged.map((f) => ({ name: f.name, mimeType: f.mimeType, bytes: f.bytes, sha256: f.sha256 })),
       },
     };
   }

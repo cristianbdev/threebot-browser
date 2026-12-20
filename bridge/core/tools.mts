@@ -131,6 +131,104 @@ export const MYBROWSER_TOOLS: ToolDefinition[] = [
     },
   },
   {
+    name: "mybrowser_console",
+    description:
+      "Read recent console messages and uncaught page exceptions from a task tab (up to 200 entries, secret-redacted). " +
+      "Read-only, refused on sensitive domains.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        task: taskProp,
+        tab: { type: "number", description: "Tab id inside the task (default: main tab)" },
+        level: { type: "string", enum: ["all", "error", "warning", "log"], description: "Filter by severity (default: all)" },
+        limit: { type: "number", description: "Max entries to return (1-200, default 50)" },
+        clear: { type: "boolean", description: "Clear buffered console entries after reading" },
+      },
+      required: ["task"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "mybrowser_network",
+    description:
+      "List recent network requests and responses for a task tab (method, redacted URL, status, resourceType, durationMs, redacted headers). " +
+      "No response bodies; cookies and auth headers are always redacted. Refused on sensitive domains.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        task: taskProp,
+        tab: { type: "number", description: "Tab id inside the task (default: main tab)" },
+        status: { type: "string", enum: ["all", "error"], description: "Filter all or failed/4xx/5xx requests (default: all)" },
+        limit: { type: "number", description: "Max entries to return (1-200, default 50)" },
+        clear: { type: "boolean", description: "Clear buffered network entries after reading" },
+      },
+      required: ["task"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "mybrowser_inspect",
+    description:
+      "Inspect a DOM element's tag, attributes (sensitive input values redacted), bounding box, computed CSS styles, and outerHTML preview " +
+      "by snapshot ref (e12 / f1e3) or CSS selector. Read-only, no arbitrary JS execution, refused on sensitive domains.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        task: taskProp,
+        tab: { type: "number", description: "Tab id inside the task (default: main tab)" },
+        ref: { type: "string", description: "Snapshot ref like e12 or f1e3" },
+        selector: { type: "string", description: "CSS selector (max 256 chars; used when ref is omitted)" },
+      },
+      required: ["task"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "mybrowser_evaluate",
+    description:
+      "Evaluate a JavaScript expression inside a task tab for debugging/inspection. " +
+      "Runs in an isolated V8 world by default (world='isolated'); pass world='main' to inspect page JS globals. " +
+      "Requires explicit 1-to-1 user confirmation on shared tabs and for world='main'; refused on sensitive domains and in human_control. " +
+      "Output is JSON-serialized, capped at 16 KiB, and secret-redacted; every call is audited by script SHA-256.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        task: taskProp,
+        tab: { type: "number", description: "Tab id inside the task (default: main tab)" },
+        expression: { type: "string", description: "JS expression or IIFE to evaluate (max 16 KiB)" },
+        world: { type: "string", enum: ["isolated", "main"], description: "Execution world (default: isolated)" },
+        timeoutMs: { type: "number", description: "Timeout in ms (200-10000, default 5000)" },
+      },
+      required: ["task", "expression"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "mybrowser_upload",
+    description:
+      "Upload one or more files (max 5 files, 4 MiB total) from this bot's allowed server workspace into a task tab. " +
+      "Supports visible <input type=file> (direct), associated/hidden inputs behind a trigger button (chooser), and drag-and-drop zones (drop). " +
+      "Always requires explicit 1-to-1 user confirmation showing filename, size, SHA-256 prefix, and target host.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        task: taskProp,
+        tab: { type: "number", description: "Tab id inside the task (default: main tab)" },
+        ref: { type: "string", description: "Snapshot ref (e12 / f1e3) of the file input, upload button, or drop zone" },
+        snapshotId: { type: "string", description: "Optional snapshot id the ref came from" },
+        paths: {
+          type: "array",
+          items: { type: "string" },
+          description: "Absolute file paths on the server inside this bot's allowed workspace (1-5 files, <= 4 MiB total)",
+        },
+        mode: { type: "string", enum: ["auto", "direct", "chooser", "drop"], description: "Upload delivery strategy (default: auto)" },
+        timeoutMs: { type: "number", description: "Timeout in ms (max 15000)" },
+      },
+      required: ["task", "ref", "paths"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "mybrowser_close",
     description: "Close one tab of an own-group task, or end the whole task (with tab omitted). Ending never closes a shared personal tab; it only releases it.",
     inputSchema: {
@@ -165,6 +263,11 @@ export interface BrowserHands {
   act(gated: GatedTask, args: Record<string, any>): Promise<ToolOutcome>;
   screenshot(gated: GatedTask, args: Record<string, any>): Promise<ToolOutcome>;
   record?(gated: GatedTask, args: Record<string, any>): Promise<ToolOutcome>;
+  consoleLogs?(gated: GatedTask, args: Record<string, any>): Promise<ToolOutcome>;
+  networkLogs?(gated: GatedTask, args: Record<string, any>): Promise<ToolOutcome>;
+  inspect?(gated: GatedTask, args: Record<string, any>): Promise<ToolOutcome>;
+  evaluate?(gated: GatedTask, args: Record<string, any>): Promise<ToolOutcome>;
+  upload?(gated: GatedTask, args: Record<string, any>): Promise<ToolOutcome>;
   closeTask(taskId: string, reason?: string): Promise<void> | void;
   closeTab?(taskId: string, tabId: number): Promise<void> | void;
   debugTaskPages?(taskId: string): Array<{ url: string; closed: boolean }> | Promise<Array<{ url: string; closed: boolean }>>;
@@ -218,6 +321,11 @@ export class ToolExecutor {
         case "mybrowser_act": outcome = await this.act(botSlug, args); break;
         case "mybrowser_screenshot": outcome = await this.screenshot(botSlug, args); break;
         case "mybrowser_record": outcome = await this.record(botSlug, args); break;
+        case "mybrowser_console": outcome = await this.consoleLogs(botSlug, args); break;
+        case "mybrowser_network": outcome = await this.networkLogs(botSlug, args); break;
+        case "mybrowser_inspect": outcome = await this.inspect(botSlug, args); break;
+        case "mybrowser_evaluate": outcome = await this.evaluate(botSlug, args); break;
+        case "mybrowser_upload": outcome = await this.upload(botSlug, args); break;
         case "mybrowser_close": outcome = await this.close(botSlug, args); break;
         default: outcome = fail("unknown_tool", `Unknown tool: ${name}`);
       }
@@ -233,6 +341,11 @@ export class ToolExecutor {
       outcome = fail(code, message);
     }
     const host = outcome.ok && typeof outcome.payload.host === "string" ? outcome.payload.host : undefined;
+    const auditExtra = outcome.ok && typeof outcome.payload.scriptSha256 === "string"
+      ? `sha256:${outcome.payload.scriptSha256.slice(0, 16)}:${String(outcome.payload.world ?? "")}`
+      : outcome.ok && Array.isArray(outcome.payload.files)
+        ? `upload:${(outcome.payload.files as Array<{ sha256?: string }>).map((f) => String(f.sha256 ?? "").slice(0, 12)).join(",")}`
+        : null;
     this.deps.store?.appendAudit({
       event: `mcp.${name}`,
       botSlug,
@@ -240,7 +353,7 @@ export class ToolExecutor {
       tool: name,
       action: typeof args.action === "string" ? args.action : undefined,
       outcome: outcome.ok ? "ok" : "denied",
-      detail: outcome.ok ? `${Date.now() - started}ms` : outcome.error.code,
+      detail: outcome.ok ? `${Date.now() - started}ms${auditExtra ? ` ${auditExtra}` : ""}` : outcome.error.code,
     });
     return outcome;
   }
@@ -495,6 +608,92 @@ export class ToolExecutor {
     }
     const outcome = await hands.record(gated, args);
     if (outcome.ok && action !== "status") this.deps.tasks.noteCommand(gated.taskId);
+    return outcome;
+  }
+
+  private async consoleLogs(botSlug: string, args: Record<string, any>): Promise<ToolOutcome> {
+    const gatedResult = this.requireEnabledTask(botSlug, args);
+    if (!gatedResult.ok) return gatedResult.error;
+    const hands = this.requireHands();
+    if (!hands.consoleLogs) return fail("operation_not_allowed", "mybrowser_console is not enabled in this bridge.");
+    const outcome = await hands.consoleLogs(gatedResult.gated, args);
+    if (outcome.ok) {
+      this.deps.tasks.noteCommand(gatedResult.gated.taskId);
+      outcome.payload.notice = UNTRUSTED_PAGE_NOTICE;
+    }
+    return outcome;
+  }
+
+  private async networkLogs(botSlug: string, args: Record<string, any>): Promise<ToolOutcome> {
+    const gatedResult = this.requireEnabledTask(botSlug, args);
+    if (!gatedResult.ok) return gatedResult.error;
+    const hands = this.requireHands();
+    if (!hands.networkLogs) return fail("operation_not_allowed", "mybrowser_network is not enabled in this bridge.");
+    const outcome = await hands.networkLogs(gatedResult.gated, args);
+    if (outcome.ok) {
+      this.deps.tasks.noteCommand(gatedResult.gated.taskId);
+      outcome.payload.notice = UNTRUSTED_PAGE_NOTICE;
+    }
+    return outcome;
+  }
+
+  private async inspect(botSlug: string, args: Record<string, any>): Promise<ToolOutcome> {
+    if (args.ref !== undefined && (typeof args.ref !== "string" || !REF_RE.test(args.ref))) {
+      return fail("invalid_arguments", "ref must look like \"e12\" or \"f1e3\".");
+    }
+    if (args.selector !== undefined && (typeof args.selector !== "string" || !args.selector.trim() || args.selector.length > 256)) {
+      return fail("invalid_arguments", "selector must be a non-empty string up to 256 characters.");
+    }
+    if (!args.ref && !args.selector) {
+      return fail("invalid_arguments", "mybrowser_inspect requires ref or selector.");
+    }
+    const gatedResult = this.requireEnabledTask(botSlug, args);
+    if (!gatedResult.ok) return gatedResult.error;
+    const hands = this.requireHands();
+    if (!hands.inspect) return fail("operation_not_allowed", "mybrowser_inspect is not enabled in this bridge.");
+    const outcome = await hands.inspect(gatedResult.gated, args);
+    if (outcome.ok) {
+      this.deps.tasks.noteCommand(gatedResult.gated.taskId);
+      outcome.payload.notice = UNTRUSTED_PAGE_NOTICE;
+    }
+    return outcome;
+  }
+
+  private async evaluate(botSlug: string, args: Record<string, any>): Promise<ToolOutcome> {
+    if (typeof args.expression !== "string" || !args.expression.trim()) {
+      return fail("invalid_arguments", "mybrowser_evaluate requires a non-empty expression string.");
+    }
+    if (args.world !== undefined && args.world !== "isolated" && args.world !== "main") {
+      return fail("invalid_arguments", "world must be 'isolated' or 'main'.");
+    }
+    const gatedResult = this.requireEnabledTask(botSlug, args);
+    if (!gatedResult.ok) return gatedResult.error;
+    const hands = this.requireHands();
+    if (!hands.evaluate) return fail("operation_not_allowed", "mybrowser_evaluate is not enabled in this bridge.");
+    const outcome = await hands.evaluate(gatedResult.gated, args);
+    if (outcome.ok) {
+      this.deps.tasks.noteCommand(gatedResult.gated.taskId);
+      outcome.payload.notice = UNTRUSTED_PAGE_NOTICE;
+    }
+    return outcome;
+  }
+
+  private async upload(botSlug: string, args: Record<string, any>): Promise<ToolOutcome> {
+    if (typeof args.ref !== "string" || !REF_RE.test(args.ref)) {
+      return fail("invalid_arguments", "mybrowser_upload requires ref (like \"e12\" or \"f1e3\").");
+    }
+    if (!Array.isArray(args.paths) || args.paths.length === 0 || !args.paths.every((p) => typeof p === "string" && p.trim().length > 0)) {
+      return fail("invalid_arguments", "mybrowser_upload requires a non-empty paths array of absolute file paths.");
+    }
+    if (args.mode !== undefined && !["auto", "direct", "chooser", "drop"].includes(args.mode)) {
+      return fail("invalid_arguments", "mode must be 'auto', 'direct', 'chooser', or 'drop'.");
+    }
+    const gatedResult = this.requireEnabledTask(botSlug, args);
+    if (!gatedResult.ok) return gatedResult.error;
+    const hands = this.requireHands();
+    if (!hands.upload) return fail("operation_not_allowed", "mybrowser_upload is not enabled in this bridge.");
+    const outcome = await hands.upload(gatedResult.gated, args);
+    if (outcome.ok) this.deps.tasks.noteCommand(gatedResult.gated.taskId);
     return outcome;
   }
 
