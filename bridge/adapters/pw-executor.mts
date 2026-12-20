@@ -709,8 +709,8 @@ export class PwExecutor implements BrowserHands {
     const task = this.currentTask(gated.taskId);
 
     // Post-handback / post-ambiguous-outcome invariant: the bot must re-observe the page
-    // via a fresh mybrowser_snapshot before executing any action (except dismissing a dialog).
-    if (task.snapshotRequiredEpoch !== undefined && gated.epoch >= task.snapshotRequiredEpoch) {
+    // via a fresh mybrowser_snapshot before executing any action (except resolving a pending dialog, ARGUS-17).
+    if (action !== "dialog" && task.snapshotRequiredEpoch !== undefined && gated.epoch >= task.snapshotRequiredEpoch) {
       throw new HandsError(
         "snapshot_required",
         "La página pudo cambiar (tras devolver el control o tras un resultado incierto); haz primero un mybrowser_snapshot fresco antes de actuar.",

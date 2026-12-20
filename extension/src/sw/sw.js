@@ -194,7 +194,17 @@ async function loadState() {
     chrome.storage.session.get("tbTasks").catch(() => ({})),
   ]);
   if (loc.tbConfig) config = { ...config, ...loc.tbConfig };
-  if (sess && sess.tbTasks) tasks = sess.tbTasks;
+  if (sess && sess.tbTasks) {
+    tasks = sess.tbTasks;
+    // ARGUS-23: a task persisted mid-stopping before SW restart must never resurrect.
+    for (const t of Object.values(tasks)) {
+      if (t && t.stopping && t.state !== "ended") {
+        t.state = "ended";
+        t.endReason = t.endReason || "stop";
+        delete t.stopping;
+      }
+    }
+  }
   // Tasks only exist inside this browser session; any record rehydrated here is live.
   await cleanupOrphanDebuggers();
   await updateBadge();
@@ -388,9 +398,11 @@ async function endTaskLocal(taskId, reason = "stop", notifyBridge = true) {
   // Explicit stopping phase: keep the task visible in "Deteniendo..." until debugger detach
   // and (for user-initiated Stop) bridge acknowledgment confirm shutdown.
   stoppingTasks.add(taskId);
+  task.stopping = true;
   // ARGUS-03: a pending confirmation for a dying task is denied, never executed later.
   cancelConfirmationsForTask(taskId, "denied");
   task.epoch += 1;
+  await saveTasks();
   broadcastState();
   const waitBridgeAck = notifyBridge && (reason === "stop" || reason === "stop_all") && ws && ws.readyState === WebSocket.OPEN;
   try {
@@ -407,6 +419,7 @@ async function endTaskLocal(taskId, reason = "stop", notifyBridge = true) {
     }
     task.state = "ended";
     task.endReason = reason;
+    delete task.stopping;
     await updateGroupTitle(task);
     await saveTasks();
     if (notifyBridge && !waitBridgeAck) sendTaskUpdate(task);
@@ -717,6 +730,8 @@ function noteActivity(tabId) {
     const current = attachedTabs.get(tabId);
     const task = taskByTab(tabId) || (current?.taskId ? tasks[current.taskId] : null);
     if (task && task.state !== "ended") {
+      // ARGUS-19: stop any active recording cleanly before idle detach.
+      await stopRecordingForTask(task.taskId, "idle", { notifyBridge: true });
       const wasActive = task.state === "active";
       if (wasActive) task.state = "standby";
       await closeTaskCdpSession(task.taskId, "idle", { notifyBridge: true });
@@ -1969,10 +1984,15 @@ chrome.debugger.onEvent.addListener(async (source, method, params) => {
   } else if (method === "Page.javascriptDialogClosed") {
     openDialogTabs.delete(tabId);
   } else if (method === "Page.frameNavigated" && !sourceSessionId && !params?.frame?.parentId) {
-    // ARGUS-10: proactively cut shared tasks on main-frame cross-origin navigation before forwarding.
+    // ARGUS-10/20: proactively cut shared tasks on cross-origin nav and stop recordings on sensitive domains before forwarding frames.
     openDialogTabs.delete(tabId);
-    if (task.kind === "shared" && task.lockedOrigin && typeof params?.frame?.url === "string") {
-      const navOrigin = originOf(params.frame.url);
+    const frameUrl = typeof params?.frame?.url === "string" ? params.frame.url : "";
+    if (activeRecordings.has(task.taskId) && frameUrl && isSensitiveDomain(frameUrl, config.sensitiveDomains)) {
+      await stopRecordingForTask(task.taskId, "sensitive_domain", { notifyBridge: true });
+      logEvent("record", "Grabación detenida al navegar a un dominio sensible.");
+    }
+    if (task.kind === "shared" && task.lockedOrigin && frameUrl) {
+      const navOrigin = originOf(frameUrl);
       if (navOrigin !== task.lockedOrigin) {
         await endTaskLocal(task.taskId, "origin_changed", true);
         logEvent("task", `La pestaña compartida cambió de origen: acceso de ${task.botSlug} terminado.`);

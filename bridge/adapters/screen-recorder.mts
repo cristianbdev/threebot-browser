@@ -189,8 +189,13 @@ export class ScreenRecorder {
     this.pruneOldRecordings(botDir);
 
     const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-    const taskShort = opts.taskId.replace(/^tsk_/, "").slice(0, 8);
-    const outPath = path.join(botDir, `${stamp}-${taskShort}.webm`);
+    // ARGUS-21/22: strict alphanumeric task fragment + unique recordingId prevents path traversal and same-second overwrites.
+    const taskShort = opts.taskId.replace(/^tsk_/, "").replace(/[^a-zA-Z0-9]/g, "").slice(0, 8) || "task";
+    const outPath = path.resolve(botDir, `${stamp}-${taskShort}-${recordingId}.webm`);
+    const resolvedBotDir = path.resolve(botDir);
+    if (!outPath.startsWith(`${resolvedBotDir}${path.sep}`)) {
+      throw new Error("invalid_recording_path");
+    }
 
     // VP9 WebM from piped MJPEG frames; scale ensures even dimensions required by yuv420p.
     const args = [

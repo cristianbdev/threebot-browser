@@ -1047,6 +1047,13 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     const needSnap = errPayload(await act({ task, action: "click", ref: btnRef }), "act right after handBack without snapshot");
     assert.equal(needSnap.code, "snapshot_required");
 
+    // ARGUS-17: if a JS dialog opens while snapshot_required is set, action:"dialog" must NOT deadlock.
+    await evalInPage("/snapshot.html?ctrl=1", `setTimeout(()=>alert('post-handback-alert'),10);true`);
+    await sleep(300);
+    const dlgSnap = await snapshot(task);
+    assert.equal(dlgSnap.pendingDialog?.type, "alert");
+    okPayload(await act({ task, action: "dialog", accept: false }), "dialog resolves despite snapshot_required");
+
     // Taking a fresh snapshot satisfies the invariant and unlocks actions.
     const snap2 = await snapshot(task);
     okPayload(await act({ task, action: "click", ref: refFor(snap2.ariaTree, "Normal Button"), snapshotId: snap2.snapshotId }), "click after fresh snapshot");
