@@ -217,6 +217,17 @@
 
 .tb-error { color: #b42318; font-size: 12.5px; margin: 0; }
 
+.tb-code {
+  margin: 0;
+  font-size: 13px;
+  background: #fff4d6;
+  border: 1px solid #ecd28a;
+  border-radius: 10px;
+  padding: 6px 10px;
+}
+
+.tb-code strong { font-family: ui-monospace, monospace; letter-spacing: 0.12em; }
+
 .tb-warn {
   color: #8a5a00;
   background: #fff4d6;

@@ -65,6 +65,9 @@ export function App() {
   const [pairCode, setPairCode] = useState("");
   const [pairError, setPairError] = useState<string | null>(null);
   const [botInput, setBotInput] = useState("");
+  // ARGUS-06: the 4-char verification code shown here so the user can cross-check it
+  // against the Threebot approval tab before clicking Allow there.
+  const [approvingCode, setApprovingCode] = useState<string | null>(null);
   const [blockedText, setBlockedText] = useState("");
   const [sensitiveText, setSensitiveText] = useState("");
   const [compatText, setCompatText] = useState(false);
@@ -79,6 +82,11 @@ export function App() {
   const iframeAllowed = Boolean(embedStatus && (embedStatus.dnrReady || !embedStatus.threebotPaired));
 
   useEffect(() => { contextRef.current = context; }, [context]);
+
+  // Clear the verification code as soon as approval lands (or pairing is forgotten).
+  useEffect(() => {
+    if (sw.threebotPaired) setApprovingCode(null);
+  }, [sw.threebotPaired]);
 
   // When approval lands (credential + DNR ready), reload the iframe once so it boots
   // authenticated instead of sitting on the login screen it loaded with.
@@ -236,6 +244,7 @@ export function App() {
     if (!threebotOrigin) return;
     const nonce = crypto.randomUUID();
     const code = randomVerificationCode();
+    setApprovingCode(code);
     await client.request({ type: "beginThreebotPairing", nonce }).catch(() => {});
     const extId = chrome.runtime.id;
     const url = `${threebotOrigin}/?pair-browser=1#ext=${extId}&n=${encodeURIComponent(nonce)}&c=${code}`;
@@ -317,6 +326,11 @@ export function App() {
             <div className="tb-card">
               <p><strong>Paso 1 · Threebot</strong></p>
               <p className="tb-hint">Aprueba este navegador en Threebot (una sola vez). La pestaña de aprobación muestra un código de 4 caracteres para comprobar que es este panel.</p>
+              {approvingCode && (
+                <p className="tb-code" role="status">
+                  Código de verificación: <strong>{approvingCode}</strong> — confirma que coincide con la pestaña de Threebot antes de pulsar Permitir allí.
+                </p>
+              )}
               <button type="button" className="tb-btn tb-btn-primary" onClick={() => void approveInThreebot()}>
                 Aprobar en Threebot
               </button>
@@ -366,7 +380,9 @@ export function App() {
             <li>
               <span>{sw.threebotPaired ? "✓" : "○"} 0 · Threebot aprobó este navegador</span>
               {!sw.threebotPaired && <button type="button" className="tb-btn" onClick={() => void approveInThreebot()}>Aprobar en Threebot</button>}
-              {sw.threebotPaired && <button type="button" className="tb-btn" onClick={() => void client.request({ type: "forgetThreebotDevice" }).catch(() => {})}>Olvidar</button>}
+              {sw.threebotPaired && <button type="button" className="tb-btn" onClick={() => { setApprovingCode(null); void client.request({ type: "forgetThreebotDevice" }).catch(() => {}); }}>Olvidar</button>}
+              {approvingCode && <span className="tb-hint">Código de verificación: <strong>{approvingCode}</strong></span>}
+              {sw.threebotPaired && <span className="tb-hint">«Olvidar» solo borra la copia local de este navegador. Para revocarla también en el servidor de Threebot: Ajustes → Acceso remoto → Navegadores emparejados.</span>}
             </li>
             <li>
               <span>{sw.wsState === "connected" ? "✓" : "○"} 1 · Extensión conectada al bridge — {bridgeText}{sw.wsError ? ` (${sw.wsError})` : ""}</span>

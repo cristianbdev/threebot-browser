@@ -128,6 +128,31 @@ test("shared task locks origin and is idempotent per clientMessageId", () => {
   assert.equal(mgr.checkSharedNavigation(first.task.taskId, "https://example.com").ok, true);
 });
 
+test("ARGUS-15: a reused clientMessageId/taskId never aliases a different tab, bot or device", () => {
+  const { mgr } = makeManager();
+  const first = mgr.createShared({
+    deviceId: "dev_1", botSlug: "max", tabId: 42, origin: "https://example.com", clientMessageId: "msg-1",
+  });
+  assert.equal(first.ok, true);
+  if (!first.ok) return;
+  // Same clientMessageId but a different tab: a new task, not tab 42's task.
+  const otherTab = mgr.createShared({
+    deviceId: "dev_1", botSlug: "max", tabId: 43, origin: "https://other.example", clientMessageId: "msg-1",
+  });
+  assert.equal(otherTab.ok, true);
+  if (otherTab.ok) assert.notEqual(otherTab.task.taskId, first.task.taskId);
+  // Same taskId from another device: refused outright.
+  const alias = mgr.createShared({
+    deviceId: "dev_2", botSlug: "max", tabId: 42, origin: "https://example.com", taskId: first.task.taskId,
+  });
+  assert.equal(alias.ok, false);
+  // Same taskId, same device, different bot: refused too.
+  const aliasBot = mgr.createShared({
+    deviceId: "dev_1", botSlug: "ada", tabId: 44, origin: "https://example.com", taskId: first.task.taskId,
+  });
+  assert.equal(aliasBot.ok, false);
+});
+
 test("one tab belongs to at most one live task; ended tasks free the tab", () => {
   const { mgr } = makeManager();
   const a = mgr.createShared({ deviceId: "dev_1", botSlug: "max", tabId: 7, origin: "https://a.example", clientMessageId: "m1" });

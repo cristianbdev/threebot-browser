@@ -381,6 +381,24 @@ async function installThreebotDnrRule() {
   }
 }
 
+/** ARGUS-02: on wake, restore the persisted panel tab only if it still exists and
+ * still shows this extension's page; otherwise drop it (rule falls back to [-1]). */
+async function restorePanelTab() {
+  try {
+    const stored = await chrome.storage.session.get("tbPanelTabId").catch(() => ({}));
+    const id = stored.tbPanelTabId;
+    if (typeof id !== "number") return;
+    const tab = await chrome.tabs.get(id).catch(() => null);
+    const ownPrefix = `chrome-extension://${chrome.runtime.id}/`;
+    if (tab && typeof tab.url === "string" && tab.url.startsWith(ownPrefix)) {
+      panelTabId = id;
+      panelSurface = "tab";
+    } else {
+      await chrome.storage.session.remove("tbPanelTabId").catch(() => {});
+    }
+  } catch { /* storage unavailable: [-1] fallback applies */ }
+}
+
 function wsRequestBridge(type, payload, timeoutMs = 8000) {
   return new Promise((resolve) => {
     const id = `extreq_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
@@ -1146,10 +1164,20 @@ async function handleTaskCreateShared(msg) {
   if (expectedOrigin && currentOrigin !== expectedOrigin) {
     throw new CmdError("origin_changed", "La pestaña cambió de origen.", { currentOrigin });
   }
-  // Idempotent retry: same clientMessageId reuses the live task.
+  // Idempotent retry: same clientMessageId reuses the live task ONLY for the same
+  // tab and origin (ARGUS-04). A reused identity from another tab must never hand
+  // back that tab's task — the web side mints a fresh id per chip now, so a mismatch
+  // here is a clean tab_changed error, not a silent wrong-tab share.
   if (clientMessageId) {
     const existing = activeTasks().find((t) => t.clientMessageId === clientMessageId && t.deviceId === undefined);
-    if (existing) return { taskId: existing.taskId, origin: existing.lockedOrigin, tabId, reused: true };
+    if (existing) {
+      const sameTab = existing.tabs[0]?.tabId === tabId;
+      const sameOrigin = existing.lockedOrigin === currentOrigin && (!expectedOrigin || existing.lockedOrigin === expectedOrigin);
+      if (!sameTab || !sameOrigin) {
+        throw new CmdError("tab_changed", "Esa identidad de compartición pertenece a otra pestaña.", { currentOrigin: currentOrigin || undefined });
+      }
+      return { taskId: existing.taskId, origin: existing.lockedOrigin, tabId, reused: true };
+    }
   }
   const clash = taskByTab(tabId);
   if (clash) throw new CmdError("tab_not_in_task", "Esa pestaña ya pertenece a otra tarea viva.");
@@ -1583,6 +1611,11 @@ async function handlePanelMessage(msg) {
         const ownPrefix = `chrome-extension://${chrome.runtime.id}/`;
         if (tab && typeof tab.url === "string" && tab.url.startsWith(ownPrefix)) panelTabId = msg.tabId;
       }
+      // ARGUS-02: persist across SW restarts (validated again on wake).
+      try {
+        if (panelTabId != null) await chrome.storage.session.set({ tbPanelTabId: panelTabId });
+        else await chrome.storage.session.remove("tbPanelTabId");
+      } catch { /* session storage unavailable: memory copy still applies */ }
       const dnr = await installThreebotDnrRule();
       broadcastState();
       return { ok: true, panelSurface, panelTabId, dnrReady: dnr.ready };
@@ -1652,6 +1685,19 @@ chrome.tabs.onCreated.addListener((tab) => {
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   await ready;
+  // ARGUS-02: if the panel's own tab navigates away from the extension page, its
+  // exact-tab DNR allowance must die with the navigation — otherwise that normal
+  // tab (initiatorDomains matches) would authenticate by device without a cookie.
+  if (tabId === panelTabId && changeInfo.url) {
+    const ownPrefix = `chrome-extension://${chrome.runtime.id}/`;
+    if (!changeInfo.url.startsWith(ownPrefix)) {
+      panelTabId = null;
+      try { await chrome.storage.session.remove("tbPanelTabId"); } catch { /* ignore */ }
+      await installThreebotDnrRule();
+      broadcastState();
+      logEvent("embed", "La pestaña del panel navegó fuera de la extensión: permiso D5 retirado.");
+    }
+  }
   const task = taskByTab(tabId);
   if (!task) return;
 
@@ -1702,6 +1748,7 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   if (tabId === panelTabId) {
     // D5: the panel tab is gone; retract its exact-tab DNR allowance.
     panelTabId = null;
+    try { await chrome.storage.session.remove("tbPanelTabId"); } catch { /* ignore */ }
     await installThreebotDnrRule();
     broadcastState();
   }
@@ -1853,6 +1900,7 @@ chrome.runtime.onInstalled.addListener(async () => {
 chrome.runtime.onStartup.addListener(async () => {
   await ready;
   ensureWatchdogAlarm();
+  await restorePanelTab();
   await installThreebotDnrRule();
   if (shouldKeepWsConnected()) ensureWsConnection(true);
 });
@@ -1861,6 +1909,7 @@ try { chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }); } 
 ensureWatchdogAlarm();
 void ready.then(async () => {
   // Session DNR rules do not survive SW restarts either: reinstall on every wake.
+  await restorePanelTab();
   await installThreebotDnrRule();
   if (shouldKeepWsConnected()) ensureWsConnection(true);
 });

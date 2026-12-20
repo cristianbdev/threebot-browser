@@ -109,14 +109,26 @@ export class TaskManager {
     taskId?: string;
     clientMessageId?: string;
   }): CreateSharedResult {
+    // ARGUS-15: reuse only when device, bot, tab and origin all match. A reused
+    // identity from another tab/bot must create its own record, never alias.
+    const sameShare = (rec: TaskRecord) =>
+      rec.deviceId === args.deviceId && rec.botSlug === args.botSlug
+      && rec.tabs[0]?.tabId === args.tabId && rec.lockedOrigin === args.origin;
     if (args.clientMessageId) {
       const existingId = this.byClientMessage.get(`${args.deviceId}:${args.clientMessageId}`);
       const existing = existingId ? this.tasks.get(existingId) : undefined;
-      if (existing && existing.state !== "ended") return { ok: true, task: existing, reused: true };
+      if (existing && existing.state !== "ended" && sameShare(existing)) return { ok: true, task: existing, reused: true };
     }
     if (args.taskId) {
       const existing = this.tasks.get(args.taskId);
-      if (existing && existing.state !== "ended") return { ok: true, task: existing, reused: true };
+      if (existing && existing.state !== "ended") {
+        if (sameShare(existing)) return { ok: true, task: existing, reused: true };
+        return {
+          ok: false,
+          code: "tab_not_in_task",
+          message: "That taskId already belongs to a different share; refusing to alias it.",
+        };
+      }
     }
     const owner = this.liveTabOwner(args.deviceId, args.tabId);
     if (owner) {

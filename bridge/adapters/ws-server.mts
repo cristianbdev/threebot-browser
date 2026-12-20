@@ -9,6 +9,7 @@ import {
   SERVER_PING_INTERVAL_MS,
   SERVER_PONG_TIMEOUT_MS,
   bridgeError,
+  isBlockedUrl,
   isExtensionOrigin,
   isPlainObject,
   isValidEnvelope,
@@ -149,6 +150,7 @@ export class ExtensionWsServer {
   }
 
   async close(): Promise<void> {
+    if (this.mcpPushTimer) clearTimeout(this.mcpPushTimer);
     if (this.pingTimer) clearInterval(this.pingTimer);
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     for (const pending of this.pending.values()) clearTimeout(pending.timer);
@@ -195,17 +197,42 @@ export class ExtensionWsServer {
     return null;
   }
 
-  mcpSeenSnapshot(): Record<string, number> {
-    return Object.fromEntries(this.opts.mcpSeenAt ?? []);
+  private lastMcpPushAt = 0;
+  private mcpPushTimer: NodeJS.Timeout | null = null;
+
+  /** ARGUS-15: each device only learns the mcpSeenAt of bots enabled on it. */
+  mcpSeenSnapshot(forDeviceId?: string): Record<string, number> {
+    const all = this.opts.mcpSeenAt ?? new Map<string, number>();
+    if (!forDeviceId) return Object.fromEntries(all);
+    const enabled = this.deviceBots.get(forDeviceId) ?? new Set<string>();
+    return Object.fromEntries([...all].filter(([slug]) => enabled.has(slug)));
   }
 
-  /** Push the current mcpSeenAt signal to every connected extension (diagnosis row 3). */
+  /** Push the mcpSeenAt signal (diagnosis row 3), throttled: at most one broadcast
+   * per 3 s with trailing-edge coalescing, not one per MCP call (ARGUS-15). */
   pushMcpSeen(): void {
+    const now = Date.now();
+    const wait = 3_000 - (now - this.lastMcpPushAt);
+    if (wait <= 0) {
+      this.flushMcpSeen();
+      return;
+    }
+    if (!this.mcpPushTimer) {
+      this.mcpPushTimer = setTimeout(() => {
+        this.mcpPushTimer = null;
+        this.flushMcpSeen();
+      }, wait);
+      this.mcpPushTimer.unref?.();
+    }
+  }
+
+  private flushMcpSeen(): void {
+    this.lastMcpPushAt = Date.now();
     for (const deviceId of this.connected.keys()) {
       this.sendToDevice(deviceId, {
         type: "device.bots",
         enabled: this.enabledBotsForDevice(deviceId),
-        mcpSeenAt: this.mcpSeenSnapshot(),
+        mcpSeenAt: this.mcpSeenSnapshot(deviceId),
       });
     }
   }
@@ -387,7 +414,7 @@ export class ExtensionWsServer {
             threebotUrl: this.opts.threebotUrl,
             scopes: deviceScopesOf(check.device),
             botsEnabled: enabled,
-            mcpSeenAt: this.mcpSeenSnapshot(),
+            mcpSeenAt: this.mcpSeenSnapshot(authedDeviceId),
             tasks: reconciled,
           });
           return;
@@ -417,7 +444,7 @@ export class ExtensionWsServer {
         this.sendJson(ws, {
           v: PROTOCOL_VERSION, type: "device.bots",
           enabled: this.enabledBotsForDevice(deviceId),
-          mcpSeenAt: this.mcpSeenSnapshot(),
+          mcpSeenAt: this.mcpSeenSnapshot(deviceId),
         });
         return;
       }
@@ -487,6 +514,13 @@ export class ExtensionWsServer {
         const extTaskId = typeof msg.taskId === "string" && /^tsk_[0-9a-f]{32}$/.test(msg.taskId) ? msg.taskId : undefined;
         if (!bot || tabId === null || !origin) {
           reply({ id: msg.id, ok: false, error: bridgeError("invalid_arguments", "task.sharedCreated needs bot, tabId and origin.") });
+          return;
+        }
+        // ARGUS-15: origin must be a bare http(s) origin and not policy-blocked.
+        let parsedOrigin: URL | null = null;
+        try { parsedOrigin = new URL(origin); } catch { parsedOrigin = null; }
+        if (!parsedOrigin || parsedOrigin.origin !== origin || (parsedOrigin.protocol !== "http:" && parsedOrigin.protocol !== "https:") || isBlockedUrl(origin)) {
+          reply({ id: msg.id, ok: false, error: bridgeError("invalid_arguments", "task.sharedCreated origin must be a bare http(s) origin.") });
           return;
         }
         if (!this.deviceBots.get(deviceId)?.has(bot)) {
