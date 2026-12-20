@@ -369,7 +369,7 @@ async function installThreebotDnrRule() {
     });
     await chrome.declarativeNetRequest.updateSessionRules({
       removeRuleIds: DNR_RULE_IDS,
-      rules: [
+      addRules: [
         { id: 1, priority: 1, action: mkAction(), condition: { ...conditionBase, urlFilter: httpFilter } },
         { id: 2, priority: 1, action: mkAction(), condition: { ...conditionBase, urlFilter: wsFilter } },
       ],
@@ -1830,7 +1830,7 @@ chrome.runtime.onMessageExternal.addListener((msg, sender, sendResponse) => {
     await saveConfig();
     const dnr = await installThreebotDnrRule();
     broadcastState();
-    logEvent("embed", "Credencial de Threebot instalada (regla DNR lista).");
+    logEvent("embed", dnr.ready ? "Credencial de Threebot instalada (regla DNR lista)." : `Credencial guardada, pero la regla DNR no se instaló (${dnr.reason}).`);
     sendResponse({ ok: true, dnrReady: dnr.ready });
   })();
   return true;

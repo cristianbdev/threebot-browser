@@ -15,7 +15,13 @@ const dist = path.join(extRoot, "dist");
 const manifest = JSON.parse(fs.readFileSync(path.join(extRoot, "manifest.json"), "utf8"));
 const spikeThreebot = process.env.TB_SPIKE_THREEBOT_ORIGIN;
 const spikeBridge = process.env.TB_SPIKE_BRIDGE_WS_ORIGIN;
-if (spikeThreebot) manifest.host_permissions = [...new Set([...(manifest.host_permissions ?? []), `${spikeThreebot.replace(/\/$/, "")}/*`])];
+if (spikeThreebot) {
+  // http(s) match patterns do not cover ws(s): the DNR WebSocket injection needs the
+  // ws twin of the Threebot origin as its own host permission (pre-spike P3).
+  const clean = spikeThreebot.replace(/\/$/, "");
+  const wsTwin = clean.replace(/^https:/, "wss:").replace(/^http:/, "ws:");
+  manifest.host_permissions = [...new Set([...(manifest.host_permissions ?? []), `${clean}/*`, `${wsTwin}/*`])];
+}
 if (spikeBridge) manifest.host_permissions = [...new Set([...(manifest.host_permissions ?? []), `${spikeBridge.replace(/\/$/, "")}/*`])];
 if (spikeThreebot) {
   manifest.externally_connectable = {

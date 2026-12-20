@@ -56,6 +56,7 @@ export function App() {
   const contextRef = useRef<ThreebotContext | null>(null);
 
   const [sw, setSw] = useState<SwState>(INITIAL_STATE);
+  const [frameKey, setFrameKey] = useState(0);
   const [context, setContext] = useState<ThreebotContext | null>(null);
   const [embedStatus, setEmbedStatus] = useState<EmbedStatus | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -78,6 +79,15 @@ export function App() {
   const iframeAllowed = Boolean(embedStatus && (embedStatus.dnrReady || !embedStatus.threebotPaired));
 
   useEffect(() => { contextRef.current = context; }, [context]);
+
+  // When approval lands (credential + DNR ready), reload the iframe once so it boots
+  // authenticated instead of sitting on the login screen it loaded with.
+  const prevPairedRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    const prev = prevPairedRef.current;
+    prevPairedRef.current = sw.threebotPaired;
+    if (prev === false && sw.threebotPaired && embedStatus?.dnrReady) setFrameKey((k) => k + 1);
+  }, [sw.threebotPaired, embedStatus?.dnrReady]);
 
   useEffect(() => {
     client.connect();
@@ -334,6 +344,7 @@ export function App() {
       <main className="tb-frame-wrap">
         {iframeAllowed && iframeSrc ? (
           <iframe
+            key={frameKey}
             ref={iframeRef}
             className="tb-frame"
             src={iframeSrc}
