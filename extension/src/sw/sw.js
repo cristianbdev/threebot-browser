@@ -67,6 +67,7 @@ let lastActAt = new Map(); // taskId -> timestamp
 let ws = null;
 let wsState = "idle_disconnected";
 let wsError = null;
+let lastHelloAt = 0;
 let wsScopes = [];
 let wsReconnectAttempt = 0;
 let wsReconnectTimer = null;
@@ -111,7 +112,18 @@ async function saveConfig() {
   await chrome.storage.local.set({ tbConfig: config });
 }
 
+/** ARGUS-20: forget the oldest ended tasks so storage.session stays bounded. */
+function pruneEndedTasks(maxEnded = 50) {
+  const ended = Object.values(tasks)
+    .filter((t) => t.state === "ended")
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  for (const task of ended.slice(0, Math.max(0, ended.length - maxEnded))) {
+    delete tasks[task.taskId];
+  }
+}
+
 async function saveTasks() {
+  pruneEndedTasks();
   try {
     await chrome.storage.session.set({ tbTasks: tasks });
   } catch {
@@ -131,6 +143,10 @@ async function loadState() {
   await cleanupOrphanDebuggers();
   await updateBadge();
 }
+
+// ARGUS-04: every handler awaits this before touching tasks/config, so a cold
+// SW never acts on empty state (Stop all, origin_changed, notifications...).
+const ready = loadState().catch(() => {});
 
 async function cleanupOrphanDebuggers() {
   try {
@@ -225,6 +241,8 @@ async function updateGroupTitle(task) {
 async function endTaskLocal(taskId, reason = "stop", notifyBridge = true) {
   const task = tasks[taskId];
   if (!task || task.state === "ended") return null;
+  // ARGUS-03: a pending confirmation for a dying task is denied, never executed later.
+  cancelConfirmationsForTask(taskId, "denied");
   task.state = "ended";
   task.endReason = reason;
   task.epoch += 1;
@@ -417,6 +435,17 @@ function resolveConfirmation(id, decision) {
   return true;
 }
 
+/** ARGUS-03: resolving with "denied" makes the waiting cmd fail closed, exactly once. */
+function cancelConfirmationsForTask(taskId, decision = "denied") {
+  for (const entry of [...confirms.values()]) {
+    if (entry.taskId === taskId) entry.resolve(decision);
+  }
+}
+
+function cancelAllConfirmations(decision = "denied") {
+  for (const entry of [...confirms.values()]) entry.resolve(decision);
+}
+
 // ---------------------------------------------------------------- CDP operations
 
 async function axTree(tabId) {
@@ -457,7 +486,27 @@ async function describeAttributes(tabId, backendDOMNodeId) {
   }
 }
 
+/**
+ * ARGUS-05: a shared tab is pinned to (tabId, lockedOrigin). If the page has moved
+ * (by the user or anyone else), end the task and refuse — before every operation
+ * and again between sub-steps, not only in navigate/screenshot.
+ */
+async function assertSharedLocked(task, tabId) {
+  if (task.kind !== "shared" || !task.lockedOrigin) return;
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  const origin = tab ? originOf(tab.url || "") : null;
+  if (!tab || origin !== task.lockedOrigin) {
+    await endTaskLocal(task.taskId, "origin_changed", true);
+    throw new CmdError(
+      "origin_changed",
+      "La pestaña compartida salió de su origen fijado; la tarea terminó.",
+      origin ? { currentOrigin: origin } : {},
+    );
+  }
+}
+
 async function buildSnapshot(task, tabId) {
+  await assertSharedLocked(task, tabId);
   await ensureAttached(task, tabId);
   const nodes = await axTree(tabId);
   const flat = flattenAx(nodes);
@@ -472,19 +521,25 @@ async function buildSnapshot(task, tabId) {
     counter += 1;
     const ref = `e${counter}`;
     const isTextField = role === "textbox" || role === "searchbox" || role === "combobox";
+    const rawValueForAttrs = node.value?.value;
+    const hasValue = rawValueForAttrs !== undefined && rawValueForAttrs !== null && rawValueForAttrs !== "";
+    // ARGUS-16: evaluate sensitivity on EVERY valued node (incl. spinbutton OTP/CVC
+    // fields); over the describe budget, redact by default (fail closed on read).
+    const needsAttrs = isTextField || (hasValue && typeof node.backendDOMNodeId === "number");
     let sensitive = false;
-    if (isTextField && typeof node.backendDOMNodeId === "number" && described < 250) {
-      described += 1;
-      const attrs = await describeAttributes(tabId, node.backendDOMNodeId);
-      if (attrs) {
-        sensitive = isSensitiveField({ type: attrs.type, autocomplete: attrs.autocomplete, name: attrs.name, id: attrs.id });
-        refs.set(ref, { backendDOMNodeId: node.backendDOMNodeId, frameId: node.frameId, role, name, sensitive, attrs });
+    let refAttrs = null;
+    if (needsAttrs && typeof node.backendDOMNodeId === "number") {
+      if (described < 250) {
+        described += 1;
+        refAttrs = await describeAttributes(tabId, node.backendDOMNodeId);
+        sensitive = refAttrs
+          ? isSensitiveField({ type: refAttrs.type, autocomplete: refAttrs.autocomplete, name: refAttrs.name, id: refAttrs.id })
+          : true;
       } else {
-        refs.set(ref, { backendDOMNodeId: node.backendDOMNodeId, frameId: node.frameId, role, name, sensitive: false, attrs: null });
+        sensitive = true;
       }
-    } else {
-      refs.set(ref, { backendDOMNodeId: node.backendDOMNodeId, frameId: node.frameId, role, name, sensitive: false, attrs: null });
     }
+    refs.set(ref, { backendDOMNodeId: node.backendDOMNodeId, frameId: node.frameId, role, name, sensitive, attrs: refAttrs });
     const rawValue = node.value?.value;
     const entry = { ref, role, name, depth };
     if (rawValue !== undefined && rawValue !== null && rawValue !== "") {
@@ -662,12 +717,20 @@ async function runAct(task, tabId, cmdArgs, epoch) {
     if (task.kind === "shared" && task.lockedOrigin && targetCheck.origin !== task.lockedOrigin) {
       throw new CmdError("shared_tab_origin_locked", `La pestaña compartida está fijada a ${task.lockedOrigin}.`);
     }
+    // ARGUS-02: navigating into a sensitive domain is a mutating action too.
+    await doConfirmIfNeeded(task, { url: target }, {
+      actionLabel: `navegar a ${targetCheck.host || "otra página"}`,
+      accessibleName: "",
+      consequential: cmdArgs.consequential === true,
+      epoch,
+    });
     assertEpoch(task, epoch);
     expectedNavigations.set(tabId, { origin: targetCheck.origin, until: Date.now() + 15_000 });
     await ensureAttached(task, tabId);
     assertEpoch(task, epoch);
     await cdp.call(tabId, "Page.navigate", { url: target });
     await waitForLoad(tabId, Math.min(WAIT_MAX_MS, typeof cmdArgs.timeoutMs === "number" ? cmdArgs.timeoutMs : WAIT_MAX_MS)).catch(() => {});
+    await assertSharedLocked(task, tabId);
     const after = await chrome.tabs.get(tabId).catch(() => null);
     const popups = await collectNewTabs(task, tabId, since);
     return { ok: true, url: stripUrlForSummary(after?.url || target), navigated: true, ...popups };
@@ -684,6 +747,14 @@ async function runAct(task, tabId, cmdArgs, epoch) {
 
   if (action === "type") {
     if (sensitive) throw new CmdError("sensitive_field", "Ese campo es sensible; el bot no puede escribir en él.");
+    // ARGUS-02: every mutating action on a sensitive domain confirms first.
+    await doConfirmIfNeeded(task, tab, {
+      actionLabel: `escribir en «${refInfo.name || "un campo"}»`,
+      accessibleName: refInfo.name,
+      consequential: cmdArgs.consequential === true,
+      epoch,
+    });
+    await assertSharedLocked(task, tabId);
     await ensureAttached(task, tabId);
     assertEpoch(task, epoch);
     await cdp.call(tabId, "DOM.focus", { backendNodeId: refInfo.backendDOMNodeId });
@@ -701,6 +772,7 @@ async function runAct(task, tabId, cmdArgs, epoch) {
       isFileInput: isFile,
       epoch,
     });
+    await assertSharedLocked(task, tabId);
     await ensureAttached(task, tabId);
     assertEpoch(task, epoch);
     await cdp.call(tabId, "DOM.scrollIntoViewIfNeeded", { backendNodeId: refInfo.backendDOMNodeId });
@@ -732,25 +804,24 @@ async function runAct(task, tabId, cmdArgs, epoch) {
       const latest = list[list.length - 1];
       if (latest) for (const info of latest.refs.values()) if (info.sensitive) { formHasSensitive = true; break; }
     }
-    if (formHasSensitive) {
-      await doConfirmIfNeeded(task, tab, {
-        actionLabel: "enviar un formulario con campos sensibles (Enter)",
-        accessibleName: "Enter",
-        consequential: true,
-        epoch,
-      });
-    } else if (cmdArgs.consequential === true) {
-      await doConfirmIfNeeded(task, tab, {
-        actionLabel: `pulsar ${keyName} en «${refInfo.name || "un elemento"}»`,
-        accessibleName: refInfo.name,
-        consequential: true,
-        epoch,
-      });
-    }
-    if (sensitive && keyName === "Enter") {
-      // Pressing on a sensitive field itself is not typing, but Enter submits: confirm above already gated it.
-    }
+    // ARGUS-02: sensitive domains confirm EVERY mutating action, Enter included.
+    await doConfirmIfNeeded(task, tab, {
+      actionLabel: formHasSensitive
+        ? "enviar un formulario con campos sensibles (Enter)"
+        : `pulsar ${keyName} en «${refInfo.name || "un elemento"}»`,
+      accessibleName: refInfo.name,
+      consequential: cmdArgs.consequential === true || formHasSensitive,
+      epoch,
+    });
+    await assertSharedLocked(task, tabId);
     await ensureAttached(task, tabId);
+    assertEpoch(task, epoch);
+    // ARGUS-19: keys go to the ref we confirmed about, so focus it first.
+    try {
+      await cdp.call(tabId, "DOM.focus", { backendNodeId: refInfo.backendDOMNodeId });
+    } catch {
+      throw new CmdError("stale_ref", "El nodo ya no existe; pide un nuevo snapshot.");
+    }
     assertEpoch(task, epoch);
     const base = { key: def.key, code: def.code, windowsVirtualKeyCode: def.vk, nativeVirtualKeyCode: def.vk, modifiers: 0 };
     await cdp.call(tabId, "Input.dispatchKeyEvent", { ...base, type: "keyDown", ...(def.text ? { text: def.text, unmodifiedText: def.text } : {}) });
@@ -782,6 +853,12 @@ async function handleCmd(msg) {
   const args = cmd.args || {};
   return enqueue(task.taskId, async () => {
     assertEpoch(gated, epoch);
+    // ARGUS-05: shared-tab lock checked before EVERY tab operation (close exempt:
+    // releasing a moved tab must stay possible).
+    if (op === "snapshot" || op === "act" || op === "screenshot") {
+      await assertSharedLocked(gated, resolveTaskTab(gated, args));
+      assertEpoch(gated, epoch);
+    }
     let data;
     if (op === "snapshot") {
       const tabId = resolveTaskTab(gated, args);
@@ -796,9 +873,7 @@ async function handleCmd(msg) {
       if (isSensitiveDomain(tab.url || "", config.sensitiveDomains)) {
         throw new CmdError("sensitive_domain", "Captura denegada en un dominio sensible.");
       }
-      if (gated.kind === "shared" && gated.lockedOrigin && originOf(tab.url || "") !== gated.lockedOrigin) {
-        throw new CmdError("shared_tab_origin_locked", "La pestaña compartida salió de su origen fijado.");
-      }
+      await assertSharedLocked(gated, tabId);
       await ensureAttached(gated, tabId);
       assertEpoch(gated, epoch);
       const shot = await cdp.call(tabId, "Page.captureScreenshot", {
@@ -976,6 +1051,7 @@ function shouldKeepWsConnected() {
 }
 
 function disconnectWsPolicy() {
+  cancelAllConfirmations("denied");
   clearWsTimers();
   if (ws) {
     const old = ws;
@@ -1029,6 +1105,7 @@ function ensureWsConnection(force = false) {
   sock.addEventListener("open", () => {
     if (ws !== sock) return;
     wsReconnectAttempt = 0;
+    lastHelloAt = Date.now();
     wsSend({
       type: "hello",
       protocol: PROTOCOL_VERSION,
@@ -1036,7 +1113,11 @@ function ensureWsConnection(force = false) {
       token: config.token,
       extVersion: chrome.runtime.getManifest().version,
       botsEnabled: [...config.enabledBots],
-      tasks: activeTasks().map((t) => ({ taskId: t.taskId, state: t.state, epoch: t.epoch })),
+      // ARGUS-06: local states are re-sent on reconnect, incl. pre-offline human control.
+      tasks: activeTasks().map((t) => ({
+        taskId: t.taskId, state: t.state, epoch: t.epoch,
+        ...(t.stateBeforeOffline ? { stateBeforeOffline: t.stateBeforeOffline } : {}),
+      })),
     });
     wsKeepaliveTimer = setInterval(() => wsSend({ type: "ping", t: Date.now() }), CLIENT_KEEPALIVE_MS);
   });
@@ -1045,6 +1126,7 @@ function ensureWsConnection(force = false) {
     if (ws !== sock) return;
     let msg;
     try { msg = JSON.parse(String(ev.data)); } catch { return; }
+    await ready;
     if (msg.type === "welcome") {
       wsState = "connected";
       wsError = null;
@@ -1053,13 +1135,32 @@ function ensureWsConnection(force = false) {
         config.threebotUrl = msg.threebotUrl;
         await saveConfig();
       }
+      const bridgeTasks = Array.isArray(msg.tasks) ? msg.tasks : [];
+      const bridgeById = new Map(bridgeTasks.filter((t) => t && typeof t.taskId === "string").map((t) => [t.taskId, t]));
       for (const task of activeTasks()) {
         if (task.state === "paused_offline") {
-          task.state = task.stateBeforeOffline || "standby";
+          // ARGUS-06: local human control survives reconnect, whatever the bridge says.
+          if (task.stateBeforeOffline === "human_control") {
+            task.state = "human_control";
+          } else {
+            const remote = bridgeById.get(task.taskId);
+            task.state = remote?.state && remote.state !== "paused_offline"
+              ? remote.state
+              : (task.stateBeforeOffline || "standby");
+          }
           task.stateBeforeOffline = undefined;
         }
       }
       await saveTasks();
+      // ARGUS-12: live tasks the bridge does not know after (re)connect are
+      // zombies of a bridge restart: end them locally instead of lying in the UI.
+      // Tasks created after our hello are exempt (they cannot be in this welcome).
+      for (const task of [...activeTasks()]) {
+        if ((task.createdAt || 0) > lastHelloAt) continue;
+        if (!bridgeById.has(task.taskId)) {
+          await endTaskLocal(task.taskId, "browser_restart", false);
+        }
+      }
       logEvent("ws", "Conectado al bridge");
       broadcastState();
     } else if (msg.type === "ping") {
@@ -1071,14 +1172,23 @@ function ensureWsConnection(force = false) {
     } else if (msg.type === "task.createShared") {
       await replyResult(msg.id, () => handleTaskCreateShared(msg));
     } else if (msg.type === "task.update" && msg.task) {
-      // Bridge mirror (e.g. idle sweep): adopt newer epoch/state locally.
+      // Bridge mirror (e.g. idle sweep): adopt newer epoch/state locally —
+      // but NEVER a transition out of human_control (ARGUS-06), nor a resurrection.
       const local = tasks[msg.task.taskId];
       if (local && local.state !== "ended" && typeof msg.task.epoch === "number" && msg.task.epoch >= local.epoch) {
-        local.epoch = msg.task.epoch;
-        if (msg.task.state && msg.task.state !== "ended") local.state = msg.task.state;
-        await saveTasks();
-        broadcastState();
+        const humanHeld = local.state === "human_control" || local.stateBeforeOffline === "human_control";
+        if (!(humanHeld && msg.task.state && msg.task.state !== "human_control")) {
+          local.epoch = msg.task.epoch;
+          if (msg.task.state && msg.task.state !== "ended") local.state = msg.task.state;
+          await saveTasks();
+          broadcastState();
+        }
       }
+    } else if (msg.type === "task.end" && typeof msg.taskId === "string") {
+      // ARGUS-07: bridge-instructed cleanup (e.g. dispatch_failed), ungated by epoch.
+      const known = ["bot_closed", "dispatch_failed", "stop", "stop_all", "bot_disabled", "device_revoked"];
+      const reason = known.includes(msg.reason) ? msg.reason : "bot_closed";
+      await endTaskLocal(msg.taskId, reason, false);
     } else if (msg.type === "chat.res") {
       const entry = chatReqs.get(msg.id);
       if (entry) {
@@ -1099,6 +1209,8 @@ function ensureWsConnection(force = false) {
 
   sock.addEventListener("close", async (ev) => {
     if (ws !== sock) return;
+    // ARGUS-03: no confirmation may execute after the bridge loses the command.
+    cancelAllConfirmations("denied");
     clearWsTimers();
     ws = null;
     if (ev.code === 4403) {
@@ -1321,6 +1433,7 @@ function forwardChatReq(port, msg) {
 // ---------------------------------------------------------------- listeners
 
 chrome.debugger.onDetach.addListener(async (source, reason) => {
+  await ready;
   if (typeof source.tabId !== "number") return;
   attachedTabs.delete(source.tabId);
   if (reason === "canceled_by_user") {
@@ -1332,7 +1445,8 @@ chrome.debugger.onDetach.addListener(async (source, reason) => {
   }
 });
 
-chrome.debugger.onEvent.addListener((source, method, params) => {
+chrome.debugger.onEvent.addListener(async (source, method, params) => {
+  await ready;
   if (typeof source.tabId !== "number") return;
   const tabId = source.tabId;
   if (method === "Page.javascriptDialogOpening") {
@@ -1353,6 +1467,7 @@ chrome.tabs.onCreated.addListener((tab) => {
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  await ready;
   const task = taskByTab(tabId);
   if (!task) return;
 
@@ -1399,6 +1514,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 });
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
+  await ready;
   attachedTabs.delete(tabId);
   snapshotsByTab.delete(tabId);
   recentTabs.delete(tabId);
@@ -1420,6 +1536,7 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
 });
 
 chrome.tabGroups.onRemoved.addListener(async (group) => {
+  await ready;
   for (const task of activeTasks().filter((t) => t.kind === "own" && t.groupId === group.id)) {
     await endTaskLocal(task.taskId, "group_closed", true);
     logEvent("task", `Grupo de ${task.botSlug} cerrado por el usuario.`);
@@ -1427,18 +1544,22 @@ chrome.tabGroups.onRemoved.addListener(async (group) => {
 });
 
 chrome.commands.onCommand.addListener(async (command) => {
+  await ready;
   if (command === "stop-all") await stopAllLocal("stop_all");
 });
 
-chrome.alarms.onAlarm.addListener((alarm) => {
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  await ready;
   if (alarm.name === WATCHDOG_ALARM && shouldKeepWsConnected()) ensureWsConnection();
 });
 
-chrome.idle.onStateChanged.addListener((newState) => {
+chrome.idle.onStateChanged.addListener(async (newState) => {
+  await ready;
   if (newState === "active" && shouldKeepWsConnected()) ensureWsConnection();
 });
 
 chrome.notifications.onButtonClicked.addListener(async (notificationId, buttonIndex) => {
+  await ready;
   if (notificationId.startsWith("tb-confirm-")) {
     resolveConfirmation(notificationId.slice("tb-confirm-".length), buttonIndex === 0 ? "allowed" : "denied");
   } else if (notificationId.startsWith("tb-task-") && buttonIndex === 0) {
@@ -1448,7 +1569,8 @@ chrome.notifications.onButtonClicked.addListener(async (notificationId, buttonIn
   }
 });
 
-chrome.notifications.onClosed.addListener((notificationId, byUser) => {
+chrome.notifications.onClosed.addListener(async (notificationId, byUser) => {
+  await ready;
   if (byUser && notificationId.startsWith("tb-confirm-")) {
     resolveConfirmation(notificationId.slice("tb-confirm-".length), "denied");
   }
@@ -1457,30 +1579,43 @@ chrome.notifications.onClosed.addListener((notificationId, byUser) => {
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== "panel") return;
   panelPorts.add(port);
-  ensureWsConnection();
-  try { port.postMessage({ type: "state", state: getPublicState() }); } catch { /* ignore */ }
+  void ready.then(() => {
+    ensureWsConnection();
+    try { port.postMessage({ type: "state", state: getPublicState() }); } catch { /* ignore */ }
+  });
   port.onMessage.addListener((msg) => {
-    if (msg?.type === "chat.req") {
-      forwardChatReq(port, msg);
-      return;
-    }
-    void handlePanelMessage(msg).then((res) => {
-      try { port.postMessage({ type: "panel.res", ...(res || {}) }); } catch { /* ignore */ }
-    }).catch((err) => {
-      try { port.postMessage({ type: "panel.res", ok: false, error: String(err?.message || err) }); } catch { /* ignore */ }
+    void ready.then(async () => {
+      if (msg?.type === "chat.req") {
+        forwardChatReq(port, msg);
+        return;
+      }
+      try {
+        const res = await handlePanelMessage(msg);
+        try { port.postMessage({ type: "panel.res", ...(res || {}) }); } catch { /* ignore */ }
+      } catch (err) {
+        try { port.postMessage({ type: "panel.res", ok: false, error: String(err?.message || err) }); } catch { /* ignore */ }
+      }
     });
   });
   port.onDisconnect.addListener(() => {
     panelPorts.delete(port);
+    // ARGUS-09b: tell the bridge to drop every subscription this port owned.
     for (const [subId, subPort] of chatSubs) {
-      if (subPort === port) chatSubs.delete(subId);
+      if (subPort === port) {
+        chatSubs.delete(subId);
+        wsSend({ type: "chat.req", id: `unsub_${subId}`, op: "unsubscribe", args: { subId } });
+      }
+    }
+    for (const [reqId, entry] of chatReqs) {
+      if (entry.port === port) chatReqs.delete(reqId);
     }
     if (!shouldKeepWsConnected()) disconnectWsPolicy();
   });
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  handlePanelMessage(msg)
+  ready
+    .then(() => handlePanelMessage(msg))
     .then(sendResponse)
     .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
   return true;
@@ -1493,22 +1628,20 @@ function ensureWatchdogAlarm() {
   } catch { /* alarms unavailable */ }
 }
 
-function bootState() {
-  loadState()
-    .then(() => { if (shouldKeepWsConnected()) ensureWsConnection(true); })
-    .catch(() => { /* storage raced a shutdown; next start retries */ });
-}
-
-chrome.runtime.onInstalled.addListener(() => {
+chrome.runtime.onInstalled.addListener(async () => {
+  await ready;
   try { chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }); } catch { /* ignore */ }
   ensureWatchdogAlarm();
 });
 
-chrome.runtime.onStartup.addListener(() => {
+chrome.runtime.onStartup.addListener(async () => {
+  await ready;
   ensureWatchdogAlarm();
-  bootState();
+  if (shouldKeepWsConnected()) ensureWsConnection(true);
 });
 
 try { chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }); } catch { /* ignore */ }
 ensureWatchdogAlarm();
-bootState();
+void ready.then(() => {
+  if (shouldKeepWsConnected()) ensureWsConnection(true);
+});
