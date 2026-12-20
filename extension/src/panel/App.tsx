@@ -1131,7 +1131,9 @@ export function App() {
             {conf.host ? ` en ${conf.host}` : ""}
           </p>
           {conf.detail && (
-            <pre className="tb-confirm-detail">{conf.detail}</pre>
+            <pre className="tb-confirm-detail">
+              {conf.detail.replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`)}
+            </pre>
           )}
           <div className="tb-action-row">
             <button type="button" className="tb-btn tb-btn-primary" onClick={() => void client.request({ type: "confirmResult", id: conf.id, approved: true }).catch(() => {})}>

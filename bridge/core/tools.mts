@@ -1,6 +1,6 @@
 // mybrowser_* tool contract: strict validation + task gating + dispatch over the WS task
-// channel and the B1 playwright-core executor (hands). The bridge never forwards raw CDP
-// or arbitrary JavaScript from the LLM; only structured ref-based actions.
+// channel and the B1 playwright-core executor (hands). Raw CDP is never exposed;
+// mybrowser_evaluate requires explicit 1-to-1 user confirmation showing the full script.
 import { createHash } from "node:crypto";
 import {
   CONFIRM_TIMEOUT_MS,

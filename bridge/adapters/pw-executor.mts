@@ -1,5 +1,6 @@
-// playwright-core hands for Option B1. Exposes ONLY structured, ref-based browser
-// actions over a task-scoped CDP relay; no MCP tool ever accepts arbitrary JavaScript.
+// playwright-core hands for Option B1 + guarded DevTools/Upload (v0.6).
+// High-level actions use structured snapshot refs; mybrowser_evaluate always requires
+// explicit 1-to-1 user confirmation displaying the full script and is audited by SHA-256.
 // Playwright's own engine (ariaSnapshot mode:'ai', getByRef, actionability, isolated
 // world) runs through the extension's audited chrome.debugger relay.
 import { createHash, randomUUID } from "node:crypto";

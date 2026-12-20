@@ -1278,10 +1278,15 @@ async function handleCmd(msg) {
         timeout,
       });
       if (evalRes?.exceptionDetails) {
-        const desc = evalRes.exceptionDetails.exception?.description
+        const desc = String(
+          evalRes.exceptionDetails.exception?.description
           || evalRes.exceptionDetails.text
-          || "Error al evaluar la expresión.";
-        throw new CmdError("cdp_error", String(desc).slice(0, 600));
+          || "Error al evaluar la expresión.",
+        );
+        if (/execution was terminated/i.test(desc)) {
+          throw new CmdError("timeout", `Tiempo de espera agotado (${timeout} ms) al evaluar el script.`);
+        }
+        throw new CmdError("cdp_error", desc.slice(0, 600));
       }
       const resultObj = evalRes?.result ?? {};
       data = {
