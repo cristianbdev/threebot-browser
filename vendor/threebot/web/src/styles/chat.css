@@ -1,0 +1,233 @@
+/* Chat transcript, markdown bubbles, composer hints, bot exchanges, and rooms. */
+
+/* ---------- markdown in bubbles ---------- */
+.md { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.md > * { margin-block: 0; }
+.md p {
+  margin: 0;
+  white-space: pre-wrap;
+}
+.md ul,
+.md ol {
+  margin: 0;
+  padding-inline-start: 20px;
+}
+.md ul {
+  list-style: disc;
+}
+.md ol {
+  list-style: decimal;
+}
+.md li {
+  margin: 0;
+}
+.md li + li { margin-top: 4px; }
+.md li :is(ul, ol) { margin-top: 4px; padding-inline-start: 16px; }
+.md ul ul { list-style-type: circle; }
+.md ul ul ul { list-style-type: square; }
+.md ol ol { list-style-type: lower-alpha; }
+.md ol ol ol { list-style-type: lower-roman; }
+.md li::marker { color: var(--fg-muted); }
+.md li p { white-space: normal; }
+.md .md-link {
+  color: var(--accent);
+  text-decoration: none;
+  text-underline-offset: 2px;
+}
+.md .md-link:hover { text-decoration: underline; }
+.md .md-link-pending { opacity: 0.72; cursor: default; }
+.md .md-link-pending:hover { text-decoration: none; }
+.md .md-image-pending { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 6px; background: var(--bg-active); color: var(--fg-muted); font-size: 12px; }
+.md strong {
+  font-weight: 600;
+}
+.md h1,
+.md h2,
+.md h3,
+.md h4,
+.md h5,
+.md h6 {
+  font-weight: 600;
+  margin: 8px 0 0;
+}
+.md h1 { font-size: 22px; line-height: 28px; letter-spacing: -.012em; margin: 0; }
+.md h2 { font-size: 17px; line-height: 24px; letter-spacing: -.008em; }
+.md > :first-child { margin-top: 0; }
+.md code {
+  font-family: var(--font-mono);
+  font-size: 0.93em;
+  background: var(--bg-active);
+  border-radius: 4px;
+  padding: 0 4px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.md pre {
+  background: var(--bg-card-inner);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 13px;
+  line-height: 20px;
+  overflow-x: auto;
+  margin: 0;
+}
+.md pre code {
+  background: none;
+  padding: 0;
+  font-size: inherit;
+  line-height: inherit;
+}
+.md-code-block { position: relative; min-width: 0; max-width: 100%; }
+.md-code-block[data-code-language]:not([data-code-language=""]) pre { border-radius: 12px; padding: 6px 10px; font-size: 12px; line-height: 18px; }
+.code-copy-button { position: absolute; top: 6px; right: 6px; display: grid; place-items: center; width: 28px; height: 28px; border: 1px solid var(--border); border-radius: 6px; color: var(--fg-muted); background: var(--bg-elevated); opacity: 0; }
+.md-code-block[data-code-language]:not([data-code-language=""]) .code-copy-button { top: 4px; right: 4px; }
+.md-code-block:is(:hover, :focus-within) .code-copy-button,
+.md-code-block[data-copy-state]:not([data-copy-state="idle"]) .code-copy-button { opacity: 1; }
+.code-copy-button:hover { color: var(--fg); background: var(--bg-active); }
+.code-copy-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.code-copy-error { display: block; margin-top: 4px; font-size: 12px; line-height: 18px; color: var(--fg-muted); }
+@media (hover: none) {
+  .md-code-block pre { min-height: 48px; }
+  .code-copy-button { width: 40px; height: 40px; top: 4px; right: 4px; opacity: 1; }
+}
+.md-table {
+  max-width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  overflow: hidden;
+}
+.md-table-scroll {
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+/* On a desktop a hidden overlay bar leaves no way to drag: draw a thin one. */
+@media (hover: hover) {
+  .md-table-scroll::-webkit-scrollbar { height: 8px; }
+  .md-table-scroll::-webkit-scrollbar-track { background: transparent; }
+  .md-table-scroll::-webkit-scrollbar-thumb { border-radius: 999px; background: var(--border-strong); }
+}
+/* While columns sit out of view the right edge fades; the hint below the table says so in words. */
+.md-table[data-scrollable="true"]:not([data-at-end="true"]) .md-table-scroll {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent);
+}
+/* Once a table scrolls anyway, its last column (usually the prose one) keeps room for a phrase
+   instead of shrinking to its longest word and stacking every row several lines tall. */
+.md-table[data-scrollable="true"] td:last-child { min-width: min(16em, 80vw); }
+.md-table-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.md-table-hint { margin: 0; padding: 6px 12px 8px; font-size: 12px; line-height: 16px; color: var(--fg-muted); }
+.md table {
+  border-collapse: collapse;
+  margin: 0;
+  padding-top: 2px;
+  width: 100%;
+  font-size: 13px;
+  line-height: 18px;
+}
+.md th,
+.md td {
+  border-bottom: 1px solid var(--border-strong);
+  padding: 8px;
+  text-align: start;
+  vertical-align: top;
+  /* Keep columns at whole words: `anywhere` from the bubble would shrink the
+     min-content width to one character and break "Precio" into "Prec/io". */
+  overflow-wrap: break-word;
+}
+.md th { font-weight: 500; }
+.md tbody tr:last-child td { border-bottom: 0; }
+.md blockquote {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 2px 2px 2px 12px;
+  margin: 0;
+}
+.md blockquote::before { content: ""; position: absolute; inset-block: 2px; inset-inline-start: 2px; width: 2px; border-radius: 2px; background: var(--border-strong); }
+
+/* Rich transcript comparison: native code leading and bordered table overflow. */
+.md-code-block[data-code-language]:not([data-code-language=""]) pre { line-height: 21px; }
+.md-table table { font-size: 14px; line-height: 21px; }
+
+.dark .md-code-block pre { background: var(--bg-elevated); border-color: transparent; }
+.chat-view .md.bubble:has(> .md-table:only-child) { padding: 0; background: transparent; box-shadow: none; }
+/* A table reads better across the chat column than inside the 560px bubble; its prose stays narrow. */
+/* A flex item cannot shrink below its table's min-content width; without this the table
+   pushes the bubble, and the page, past a phone's width instead of scrolling inside. */
+.md.bubble:has(> .md-table) { min-width: 0; }
+@media (width > 760px) and (not (pointer: coarse)), (width > 1024px) {
+  .md.bubble:has(> .md-table) { max-width: min(90%, 740px); }
+  .md.bubble:has(> .md-table) > p, .md.bubble:has(> .md-table) > :is(h1, h2, h3, h4, h5, h6) { max-width: 62ch; }
+}
+
+/* The first Esc arms Stop; this quiet hint sits above the Stop button without taking focus. */
+.composer-stop-hint {
+  position: absolute; right: 0; bottom: calc(100% + 6px); z-index: 20;
+  max-width: calc(100vw - 32px); padding: 5px 10px; border: 1px solid var(--border);
+  border-radius: 999px; background: var(--bg-elevated); color: var(--fg-muted);
+  box-shadow: var(--shadow-pop); font-size: 12px; line-height: 16px; white-space: nowrap;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .composer-stop-hint { animation: fade-up 120ms ease-out; }
+}
+
+/* Stacked bubbles join with tighter corners, like iMessage. */
+.stack-left > .bubble:not(:first-child) { border-top-left-radius: 6px; }
+.stack-left > .bubble:not(:last-child) { border-bottom-left-radius: 6px; }
+/* Long URLs and tokens wrap inside the bubble instead of running past it. */
+.bubble { max-width: min(80%, 560px); overflow-wrap: anywhere; }
+
+.bot-mention { font-size: inherit; line-height: inherit; vertical-align: baseline; }
+.md .bot-mention { display: inline-flex; }
+.bot-event .bot-mention { font-weight: 400; }
+.bot-exchange .bubble { max-width: 100%; }
+/* Continue is a real control, not a ghost: the theme hairline is below 3:1, the muted text colour is not. */
+.bot-exchange [data-action="continue"] { border-color: var(--fg-muted); }
+
+/* ---------- rooms ---------- */
+.room-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 48px 16px;
+  text-align: center;
+}
+
+.room-event {
+  margin: 10px auto 0;
+  max-width: 640px;
+  padding: 2px 12px;
+  text-align: center;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--fg-faint);
+}
+
+.room-event-danger { color: var(--danger); }
+
+.room-needs-you {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: calc(100% - 40px);
+  max-width: 820px;
+  margin: 0 auto 6px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-card);
+  color: var(--fg);
+  font-size: 12.5px;
+  text-align: left;
+}
+
+.room-needs-you:hover { background: var(--bg-hover); }
