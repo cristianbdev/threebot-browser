@@ -2,6 +2,7 @@
 // inside allowed bot roots, blocks secret/system filenames, enforces strict byte caps,
 // detects MIME types, and computes verifiable SHA-256 hashes before transfer.
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 
@@ -61,12 +62,15 @@ export function formatBytesHuman(bytes: number): string {
 }
 
 export function defaultUploadRootsForBot(botSlug: string, dataDir?: string): string[] {
-  const safeSlug = botSlug.replace(/[^a-zA-Z0-9._-]/g, "");
-  if (!safeSlug) return [];
+  // ARGUS-28: reject traversal/dot slugs strictly and scope default uploads to the bot's
+  // library + recordings folders (never the entire bot home with memory/ or .bot/).
+  if (typeof botSlug !== "string" || !/^[a-zA-Z0-9._-]+$/.test(botSlug) || botSlug === "." || botSlug === ".." || botSlug.includes("..")) {
+    return [];
+  }
   const roots: string[] = [];
-  const botsBase = process.env.THREEBOT_BOTS_DIR || "/home/cristianbdev/threebot/home/bots";
-  roots.push(path.join(botsBase, safeSlug));
-  if (dataDir) roots.push(path.join(dataDir, "recordings", safeSlug));
+  const botsBase = process.env.THREEBOT_BOTS_DIR || path.join(os.homedir(), "threebot", "home", "bots");
+  roots.push(path.join(botsBase, botSlug, "library"));
+  if (dataDir) roots.push(path.join(dataDir, "recordings", botSlug));
   if (process.env.TB_UPLOAD_ALLOWED_ROOTS) {
     for (const part of process.env.TB_UPLOAD_ALLOWED_ROOTS.split(path.delimiter)) {
       const trimmed = part.trim();
@@ -132,26 +136,43 @@ export function stageUploadFiles(
     if (DENIED_BASENAME_RE.test(baseName) || DENIED_EXT_RE.test(baseName) || segments.some((s) => DENIED_SEGMENT_RE.test(s))) {
       throw new UploadStageError("operation_not_allowed", `Archivo bloqueado por política de seguridad (${baseName}).`);
     }
-    let stat: fs.Stats;
+    // ARGUS-29: open once with O_NOFOLLOW and fstat/read from the same fd to eliminate TOCTOU.
+    let fd: number;
     try {
-      stat = fs.statSync(realPath);
+      const flags = fs.constants.O_RDONLY | (typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0);
+      fd = fs.openSync(realPath, flags);
     } catch {
-      throw new UploadStageError("invalid_arguments", `No se pudo leer el archivo: ${baseName}`);
+      throw new UploadStageError("invalid_arguments", `No se pudo abrir el archivo: ${baseName}`);
     }
-    if (!stat.isFile()) {
-      throw new UploadStageError("invalid_arguments", `La ruta no es un archivo regular: ${baseName}`);
+    let buffer: Buffer;
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile()) {
+        throw new UploadStageError("invalid_arguments", `La ruta no es un archivo regular: ${baseName}`);
+      }
+      if (stat.size <= 0) {
+        throw new UploadStageError("invalid_arguments", `El archivo está vacío (0 bytes): ${baseName}`);
+      }
+      if (totalBytes + stat.size > maxTotalBytes) {
+        throw new UploadStageError(
+          "payload_too_large",
+          `El tamaño total (${formatBytesHuman(totalBytes + stat.size)}) supera el tope permitido de ${formatBytesHuman(maxTotalBytes)}.`,
+        );
+      }
+      buffer = fs.readFileSync(fd);
+    } finally {
+      fs.closeSync(fd);
     }
-    if (stat.size <= 0) {
+    if (buffer.byteLength <= 0) {
       throw new UploadStageError("invalid_arguments", `El archivo está vacío (0 bytes): ${baseName}`);
     }
-    totalBytes += stat.size;
+    totalBytes += buffer.byteLength;
     if (totalBytes > maxTotalBytes) {
       throw new UploadStageError(
         "payload_too_large",
         `El tamaño total (${formatBytesHuman(totalBytes)}) supera el tope permitido de ${formatBytesHuman(maxTotalBytes)}.`,
       );
     }
-    const buffer = fs.readFileSync(realPath);
     const sha256 = createHash("sha256").update(buffer).digest("hex");
     staged.push({
       realPath,

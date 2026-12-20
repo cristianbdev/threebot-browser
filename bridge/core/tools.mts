@@ -1,6 +1,7 @@
 // mybrowser_* tool contract: strict validation + task gating + dispatch over the WS task
 // channel and the B1 playwright-core executor (hands). The bridge never forwards raw CDP
 // or arbitrary JavaScript from the LLM; only structured ref-based actions.
+import { createHash } from "node:crypto";
 import {
   CONFIRM_TIMEOUT_MS,
   UNTRUSTED_PAGE_NOTICE,
@@ -188,8 +189,8 @@ export const MYBROWSER_TOOLS: ToolDefinition[] = [
     description:
       "Evaluate a JavaScript expression inside a task tab for debugging/inspection. " +
       "Runs in an isolated V8 world by default (world='isolated'); pass world='main' to inspect page JS globals. " +
-      "Requires explicit 1-to-1 user confirmation on shared tabs and for world='main'; refused on sensitive domains and in human_control. " +
-      "Output is JSON-serialized, capped at 16 KiB, and secret-redacted; every call is audited by script SHA-256.",
+      "Always requires explicit 1-to-1 user confirmation showing the full script; refused on sensitive domains and in human_control. " +
+      "Output is JSON-serialized, capped at 16 KiB, and secret-redacted; every call (including denied/failed) is audited by script SHA-256.",
     inputSchema: {
       type: "object",
       properties: {
@@ -341,11 +342,14 @@ export class ToolExecutor {
       outcome = fail(code, message);
     }
     const host = outcome.ok && typeof outcome.payload.host === "string" ? outcome.payload.host : undefined;
-    const auditExtra = outcome.ok && typeof outcome.payload.scriptSha256 === "string"
-      ? `sha256:${outcome.payload.scriptSha256.slice(0, 16)}:${String(outcome.payload.world ?? "")}`
-      : outcome.ok && Array.isArray(outcome.payload.files)
+    // ARGUS-30: audit script SHA-256 for EVERY mybrowser_evaluate call, including denied or failed ones.
+    const evalHash = name === "mybrowser_evaluate" && typeof args.expression === "string" && args.expression
+      ? `sha256:${createHash("sha256").update(args.expression, "utf8").digest("hex").slice(0, 16)}:${args.world === "main" ? "main" : "isolated"}`
+      : null;
+    const auditExtra = evalHash
+      ?? (outcome.ok && Array.isArray(outcome.payload.files)
         ? `upload:${(outcome.payload.files as Array<{ sha256?: string }>).map((f) => String(f.sha256 ?? "").slice(0, 12)).join(",")}`
-        : null;
+        : null);
     this.deps.store?.appendAudit({
       event: `mcp.${name}`,
       botSlug,
@@ -353,7 +357,9 @@ export class ToolExecutor {
       tool: name,
       action: typeof args.action === "string" ? args.action : undefined,
       outcome: outcome.ok ? "ok" : "denied",
-      detail: outcome.ok ? `${Date.now() - started}ms${auditExtra ? ` ${auditExtra}` : ""}` : outcome.error.code,
+      detail: outcome.ok
+        ? `${Date.now() - started}ms${auditExtra ? ` ${auditExtra}` : ""}`
+        : `${outcome.error.code}${auditExtra ? ` ${auditExtra}` : ""}`,
     });
     return outcome;
   }

@@ -286,6 +286,7 @@ function getPublicState() {
     attachedTabIds: [...attachedTabs.keys()],
     pendingConfirmations: [...confirms.values()].map((c) => ({
       id: c.id, botSlug: c.botSlug, actionLabel: c.actionLabel, host: c.host, expiresAt: c.expiresAt,
+      ...(c.detail ? { detail: c.detail } : {}),
     })),
     recentEvents: recentEvents.slice(0, 12),
   };
@@ -790,7 +791,7 @@ async function throttle(taskId) {
 
 // ---------------------------------------------------------------- confirmations (fail closed)
 
-async function requestConfirmation({ task, actionLabel, host }) {
+async function requestConfirmation({ task, actionLabel, host, detail = "" }) {
   const id = `conf_${crypto.randomUUID().replace(/-/g, "")}`;
   return new Promise((resolve) => {
     const entry = {
@@ -799,6 +800,7 @@ async function requestConfirmation({ task, actionLabel, host }) {
       botSlug: task.botSlug,
       actionLabel,
       host,
+      detail,
       expiresAt: Date.now() + CONFIRM_TIMEOUT_MS,
       resolved: false,
       resolve: (decision) => {
@@ -852,14 +854,14 @@ function cancelAllConfirmations(decision = "denied") {
 
 // ---------------------------------------------------------------- CDP operations (B1 relay)
 
-async function doConfirmIfNeeded(task, tab, { actionLabel, accessibleName = "", consequential = false, isFileInput = false, epoch }) {
+async function doConfirmIfNeeded(task, tab, { actionLabel, accessibleName = "", consequential = false, isFileInput = false, detail = "", epoch }) {
   const tabUrl = tab?.url || "";
   const sensitive = isSensitiveDomain(tabUrl, config.sensitiveDomains);
   const verdict = needsConfirmation({ accessibleName, consequential, sensitiveDomain: sensitive, isFileInput });
   if (!verdict.needed) return;
   const host = hostOf(tabUrl) || stripUrlForSummary(tabUrl) || "esta pestaña";
   assertEpoch(task, epoch);
-  const decision = await requestConfirmation({ task, actionLabel, host });
+  const decision = await requestConfirmation({ task, actionLabel, host, detail });
   assertEpoch(task, epoch);
   if (decision === "timeout") throw new CmdError("confirmation_timeout", "La confirmación caducó (120 s); la acción no se realizó.");
   if (decision !== "allowed") throw new CmdError("confirmation_denied", "El usuario denegó esta acción.");
@@ -1167,6 +1169,7 @@ async function handleConfirmCmd(task, tabId, args, epoch) {
     accessibleName: typeof args.accessibleName === "string" ? args.accessibleName.slice(0, 160) : "",
     consequential: args.consequential === true,
     isFileInput: args.isFileInput === true,
+    detail: typeof args.detail === "string" ? args.detail.slice(0, 16_384) : "",
     epoch,
   });
   await assertSharedLocked(task, tabId);
@@ -1240,7 +1243,7 @@ async function handleCmd(msg) {
     } else if (op === "recordStop") {
       const stopped = await stopRecordingForTask(gated.taskId, typeof args.reason === "string" ? args.reason : "bot_stop", { notifyBridge: false });
       data = { ok: true, stopped };
-    } else if (op === "evalIsolated") {
+    } else if (op === "evalIsolated" || op === "evalScript") {
       const tabId = resolveTaskTab(gated, args);
       const tab = await chrome.tabs.get(tabId).catch(() => null);
       if (!tab) throw new CmdError("tab_not_in_task", "La pestaña ya no existe.");
@@ -1250,20 +1253,25 @@ async function handleCmd(msg) {
       }
       const expression = typeof args.expression === "string" ? args.expression : "";
       if (!expression) throw new CmdError("invalid_arguments", "expression requerida.");
+      const worldMode = op === "evalIsolated" || args.world !== "main" ? "isolated" : "main";
       const timeout = Math.max(200, Math.min(10_000, Math.round(Number(args.timeoutMs) || 5000)));
       await ensureAttached(gated, tabId);
-      const tree = await cdp.send({ tabId }, "Page.getFrameTree", {});
-      const frameId = tree?.frameTree?.frame?.id;
-      if (!frameId) throw new CmdError("cdp_error", "No se pudo obtener el frame principal.");
-      const world = await cdp.send({ tabId }, "Page.createIsolatedWorld", {
-        frameId,
-        worldName: "threebot-devtools-isolated",
-        grantUniveralAccess: false,
-      });
-      const contextId = world?.executionContextId;
-      if (typeof contextId !== "number") throw new CmdError("cdp_error", "No se pudo crear el mundo aislado.");
+      let contextId;
+      if (worldMode === "isolated") {
+        const tree = await cdp.send({ tabId }, "Page.getFrameTree", {});
+        const frameId = tree?.frameTree?.frame?.id;
+        if (!frameId) throw new CmdError("cdp_error", "No se pudo obtener el frame principal.");
+        const world = await cdp.send({ tabId }, "Page.createIsolatedWorld", {
+          frameId,
+          worldName: "threebot-devtools-isolated",
+          grantUniveralAccess: false,
+        });
+        contextId = world?.executionContextId;
+        if (typeof contextId !== "number") throw new CmdError("cdp_error", "No se pudo crear el mundo aislado.");
+      }
+      // ARGUS-27: V8 enforces `timeout` natively in BOTH isolated and main worlds so infinite loops terminate cleanly.
       const evalRes = await cdp.send({ tabId }, "Runtime.evaluate", {
-        contextId,
+        ...(typeof contextId === "number" ? { contextId } : {}),
         expression,
         awaitPromise: true,
         returnByValue: true,

@@ -1305,14 +1305,13 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     assert.equal(pwInspect.element.textPreview, "[redactado]");
     assert.equal(JSON.stringify(pwInspect).includes("mySuperPass99"), false, "password value must not leak via inspect");
 
-    // 19d: mybrowser_evaluate (isolated world default): real V8 isolation + password redaction + audit sha256.
-    const iso = okPayload(
-      await callTool("mybrowser_evaluate", {
-        task,
-        expression: `({ flag: typeof window.__mainWorldFlag, pw: document.getElementById('dev-pw').value, title: document.title })`,
-      }),
-      "eval isolated",
-    );
+    // 19d: mybrowser_evaluate (isolated world default): ARGUS-24/26 mandatory 1-to-1 confirm with FULL script + real V8 isolation + password redaction + audit sha256.
+    const isoExpr = `/* ${"pad ".repeat(25)} */ ({ flag: typeof window.__mainWorldFlag, pw: document.getElementById('dev-pw').value, title: document.title })`;
+    const isoPromise = callTool("mybrowser_evaluate", { task, expression: isoExpr });
+    const confIso = await waitFor("pending confirm for isolated evaluate (ARGUS-24)", async () => (await swState()).pendingConfirmations?.[0] ?? null, 5000);
+    assert.equal(confIso.detail, isoExpr, "ARGUS-26: confirmation must show the FULL script, not a 72-char snippet");
+    await evalPanel(`chrome.runtime.sendMessage({type:"confirmResult", id:${JSON.stringify(confIso.id)}, approved:true})`);
+    const iso = okPayload(await isoPromise, "eval isolated");
     assert.equal(iso.world, "isolated");
     assert.equal(iso.value.flag, "undefined", "isolated world must NOT see page main-world globals");
     assert.equal(iso.value.pw, "[redactado]", "sensitive input value returned by evaluate must be redacted");
@@ -1321,11 +1320,14 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     const auditLog = fs.readFileSync(path.join(tmpDir, "audit.jsonl"), "utf8");
     assert.equal(auditLog.includes(String(iso.scriptSha256).slice(0, 16)), true, "script SHA-256 must be audited");
 
-    // 19e: mybrowser_evaluate (main world): requires mandatory 1-to-1 confirmation (deny then allow).
+    // 19e: mybrowser_evaluate (main world): requires mandatory 1-to-1 confirmation (deny audited with hash ARGUS-30, then allow).
     const mainDenyP = callTool("mybrowser_evaluate", { task, world: "main", expression: "window.__mainWorldFlag" });
     const confDeny = await waitFor("pending confirm for main-world evaluate (deny)", async () => (await swState()).pendingConfirmations?.[0] ?? null, 5000);
+    assert.equal(confDeny.detail, "window.__mainWorldFlag");
     await evalPanel(`chrome.runtime.sendMessage({type:"confirmResult", id:${JSON.stringify(confDeny.id)}, approved:false})`);
     assert.equal(errPayload(await mainDenyP, "main eval denied").code, "confirmation_denied");
+    const auditAfterDeny = fs.readFileSync(path.join(tmpDir, "audit.jsonl"), "utf8");
+    assert.match(auditAfterDeny, /confirmation_denied sha256:[0-9a-f]{16}:main/, "ARGUS-30: denied evaluate must still audit script SHA-256");
 
     const mainAllowP = callTool("mybrowser_evaluate", { task, world: "main", expression: "window.__mainWorldFlag" });
     const confAllow = await waitFor("pending confirm for main-world evaluate (allow)", async () => (await swState()).pendingConfirmations?.[0] ?? null, 5000);
@@ -1333,6 +1335,13 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     const mainOk = okPayload(await mainAllowP, "main eval allowed");
     assert.equal(mainOk.world, "main");
     assert.equal(mainOk.value, "MAIN_WORLD_ONLY");
+
+    // 19f: ARGUS-25: cross-origin navigation clears prior console & network buffers so prior-origin logs never leak.
+    okPayload(await act({ task, action: "navigate", url: `http://localhost:${fixture.port}/page1.html` }), "nav cross-origin");
+    const consAfterCross = okPayload(await callTool("mybrowser_console", { task }), "console after cross-origin");
+    assert.equal((consAfterCross.entries as any[]).some((e) => String(e.text).includes("devtools-hello")), false, "prior-origin console entries must be cleared on cross-origin nav");
+    const netAfterCross = okPayload(await callTool("mybrowser_network", { task }), "network after cross-origin");
+    assert.equal((netAfterCross.entries as any[]).some((e) => String(e.url).includes("/api-data.json")), false, "prior-origin network entries must be cleared on cross-origin nav");
 
     await closeTask(task);
     console.log("CASE 19 PASS DevTools console/network/inspect/evaluate + guards");

@@ -451,9 +451,18 @@ export class PwExecutor implements BrowserHands {
       tracked.entry.failedReason = req.failure()?.errorText || "failed";
     });
 
-    // ARGUS-02: main-frame navigation or page close always clears any open JS dialog on that page.
+    // ARGUS-02/25: main-frame navigation clears open dialogs AND resets DevTools buffers on origin change
+    // so logs/URLs from a sensitive domain never survive navigation to a non-sensitive origin.
+    let lastMainOrigin = originOf(page.url()) ?? "";
     page.on("framenavigated", (frame) => {
-      if (frame === page.mainFrame()) state.pendingDialogs.delete(page);
+      if (frame !== page.mainFrame()) return;
+      state.pendingDialogs.delete(page);
+      const nextOrigin = originOf(frame.url()) ?? "";
+      if (nextOrigin !== lastMainOrigin) {
+        cBuf.length = 0;
+        nBuf.length = 0;
+        lastMainOrigin = nextOrigin;
+      }
     });
     page.on("close", () => {
       state.pendingDialogs.delete(page);
@@ -1295,37 +1304,32 @@ export class PwExecutor implements BrowserHands {
 
   // ---------------------------------------------------------------- DevTools (console, network, inspect, evaluate)
 
-  private async collectSensitivePageValues(page: Page): Promise<string[]> {
+  /** ARGUS-31: collect live sensitive input values from an ISOLATED V8 world (never page main world). */
+  private async collectSensitivePageValues(gated: GatedTask, tabId: number): Promise<string[]> {
+    const expr = `(() => {
+      const out = [];
+      const sensRe = /(?:pass(?:word|wd)?|pwd|pin|otp|cvv|cvc|card|cc[-_]?num|iban|ssn|secret|token)/i;
+      for (const el of document.querySelectorAll("input, textarea")) {
+        const val = typeof el.value === "string" ? el.value : "";
+        if (val.length < 4) continue;
+        const type = (el.getAttribute("type") || "").toLowerCase();
+        const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
+        const name = el.getAttribute("name") || "";
+        const id = el.getAttribute("id") || "";
+        if (type === "password" || ac.startsWith("cc-") || ac === "one-time-code" || ac === "current-password" || ac === "new-password" || sensRe.test(name) || sensRe.test(id)) {
+          out.push(val);
+        }
+      }
+      return out.slice(0, 40);
+    })()`;
     try {
-      const values = await Promise.race([
-        page.evaluate(() => {
-          const out: string[] = [];
-          const sensRe = /(?:pass(?:word|wd)?|pin|otp|cvv|cvc|card|cc[-_]?num|iban|ssn|secret|token)/i;
-          for (const el of document.querySelectorAll("input, textarea")) {
-            const inp = el as HTMLInputElement | HTMLTextAreaElement;
-            const val = typeof inp.value === "string" ? inp.value : "";
-            if (val.length < 4) continue;
-            const type = (inp.getAttribute("type") || "").toLowerCase();
-            const ac = (inp.getAttribute("autocomplete") || "").toLowerCase();
-            const name = inp.getAttribute("name") || "";
-            const id = inp.getAttribute("id") || "";
-            if (
-              type === "password"
-              || ac.startsWith("cc-")
-              || ac === "one-time-code"
-              || ac === "current-password"
-              || ac === "new-password"
-              || sensRe.test(name)
-              || sensRe.test(id)
-            ) {
-              out.push(val);
-            }
-          }
-          return out.slice(0, 40);
-        }),
-        sleep(800).then(() => [] as string[]),
-      ]);
-      return Array.isArray(values) ? values : [];
+      const res = await this.wsServer.request(
+        gated.deviceId,
+        "cmd",
+        { cmd: { taskId: gated.taskId, epoch: gated.epoch, op: "evalScript", args: { tabId, world: "isolated", expression: expr, timeoutMs: 800 } } },
+        1500,
+      );
+      return res.ok && Array.isArray(res.data?.value) ? res.data.value : [];
     } catch {
       return [];
     }
@@ -1463,7 +1467,7 @@ export class PwExecutor implements BrowserHands {
           outerHtmlPreview: rawOuter,
         };
       });
-      const sensitiveValues = await this.collectSensitivePageValues(page);
+      const sensitiveValues = await this.collectSensitivePageValues(gated, tabId);
       info.textPreview = redactSecretText(info.textPreview, sensitiveValues);
       info.outerHtmlPreview = redactSecretText(info.outerHtmlPreview, sensitiveValues);
       return {
@@ -1508,48 +1512,40 @@ export class PwExecutor implements BrowserHands {
       throw new HandsError("sensitive_domain", "Evaluación de JavaScript denegada en un dominio sensible.");
     }
     const scriptSha256 = createHash("sha256").update(expression, "utf8").digest("hex");
-    const preview = expression.replace(/\s+/g, " ").trim().slice(0, 72);
-    // Mandatory 1-to-1 confirmation on shared tabs AND whenever executing in the page's main world.
-    const mustConfirm = task.kind === "shared" || world === "main";
+    // ARGUS-24/26: EVERY evaluate (both own and shared, isolated and main) requires explicit
+    // 1-to-1 confirmation displaying the full script (never a 72-char snippet that can hide code).
     await this.confirmViaExtension(gated, tabId, {
-      actionLabel: `ejecutar script (${world === "main" ? "mundo principal" : "mundo aislado"}, sha256:${scriptSha256.slice(0, 10)}): «${preview}»`,
-      accessibleName: preview,
-      consequential: mustConfirm,
+      actionLabel: `ejecutar script (${world === "main" ? "mundo principal" : "mundo aislado"}, ${exprBytes} B, sha256:${scriptSha256.slice(0, 10)})`,
+      accessibleName: `evaluate ${world}`,
+      detail: expression,
+      consequential: true,
     });
 
     let rawResult: unknown;
     try {
-      if (world === "isolated") {
-        const extRes = await this.wsServer.request(
-          gated.deviceId,
-          "cmd",
-          {
-            cmd: {
-              taskId: gated.taskId,
-              epoch: gated.epoch,
-              op: "evalIsolated",
-              args: { tabId, expression, timeoutMs },
-            },
+      // ARGUS-27: route BOTH isolated and main worlds through CDP Runtime.evaluate with native V8 `timeout`.
+      const extRes = await this.wsServer.request(
+        gated.deviceId,
+        "cmd",
+        {
+          cmd: {
+            taskId: gated.taskId,
+            epoch: gated.epoch,
+            op: "evalScript",
+            args: { tabId, world, expression, timeoutMs },
           },
-          timeoutMs + 3000,
-        );
-        if (!extRes.ok) throw new HandsError(mapConfirmErrorCode(extRes.error.code), extRes.error.message);
-        rawResult = extRes.data?.value !== undefined
-          ? extRes.data.value
-          : (extRes.data?.unserializableValue ?? extRes.data?.description ?? null);
-      } else {
-        const evalPromise = page.evaluate(expression);
-        evalPromise.catch(() => {});
-        rawResult = await Promise.race([
-          evalPromise,
-          sleep(timeoutMs).then(() => { throw new HandsError("timeout", `Tiempo de espera agotado (${timeoutMs} ms) al evaluar en mundo principal.`); }),
-        ]);
-      }
+        },
+        timeoutMs + 3000,
+      );
+      if (!extRes.ok) throw new HandsError(mapConfirmErrorCode(extRes.error.code), extRes.error.message);
+      rawResult = extRes.data?.value !== undefined
+        ? extRes.data.value
+        : (extRes.data?.unserializableValue ?? extRes.data?.description ?? null);
     } catch (err) {
       throw this.mapDispatchedError(err, gated);
     }
 
-    const sensitiveValues = await this.collectSensitivePageValues(page);
+    const sensitiveValues = await this.collectSensitivePageValues(gated, tabId);
     let serialized: string;
     try {
       serialized = rawResult === undefined ? "undefined" : JSON.stringify(rawResult);

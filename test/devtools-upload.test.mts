@@ -13,6 +13,7 @@ import {
 import {
   MAX_UPLOAD_FILE_BYTES,
   UploadStageError,
+  defaultUploadRootsForBot,
   stageUploadFiles,
 } from "../bridge/adapters/file-staging.mts";
 
@@ -81,6 +82,13 @@ test("file-staging: allows valid files inside root, blocks escapes/symlinks/secr
     assert.throws(() => stageUploadFiles([botMeta], [allowed]), (e: unknown) => e instanceof UploadStageError && e.code === "operation_not_allowed");
     assert.throws(() => stageUploadFiles([hugeFile], [allowed]), (e: unknown) => e instanceof UploadStageError && e.code === "payload_too_large");
     assert.throws(() => stageUploadFiles(["relative/doc.txt"], [allowed]), (e: unknown) => e instanceof UploadStageError && e.code === "invalid_arguments");
+    // ARGUS-28: dot/traversal slugs return no roots; valid bot slugs scope to library/, not the entire bot home.
+    assert.deepEqual(defaultUploadRootsForBot(".."), []);
+    assert.deepEqual(defaultUploadRootsForBot("."), []);
+    assert.deepEqual(defaultUploadRootsForBot("a..b"), []);
+    const maxRoots = defaultUploadRootsForBot("max", "/tmp/tb-data");
+    assert.ok(maxRoots.some((r) => r.endsWith(path.join("bots", "max", "library"))));
+    assert.equal(maxRoots.some((r) => r.endsWith(path.join("bots", "max"))), false);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

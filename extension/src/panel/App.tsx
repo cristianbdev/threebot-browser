@@ -1130,6 +1130,9 @@ export function App() {
             <strong>{conf.botSlug}</strong> quiere: {conf.actionLabel}
             {conf.host ? ` en ${conf.host}` : ""}
           </p>
+          {conf.detail && (
+            <pre className="tb-confirm-detail">{conf.detail}</pre>
+          )}
           <div className="tb-action-row">
             <button type="button" className="tb-btn tb-btn-primary" onClick={() => void client.request({ type: "confirmResult", id: conf.id, approved: true }).catch(() => {})}>
               Permitir una vez

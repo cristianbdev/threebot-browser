@@ -162,10 +162,11 @@ relay (`cdp-relay.mts`) tunneled through the authenticated WSS link to the exten
 - **`mybrowser_inspect`**: read-only DOM/layout/computed-CSS inspector by `ref` or CSS `selector`
   (sensitive input values redacted; zero arbitrary JS execution).
 - **`mybrowser_evaluate`**: runs in a genuine V8 isolated world (`world: "isolated"`, default) via
-  `Page.createIsolatedWorld` or in `world: "main"` on request. Refused on sensitive domains and in
-  `human_control`; requires explicit 1-to-1 confirmation on all `shared` tabs and for `world: "main"`;
-  capped at 16 KiB input/output and 10 s; secret-redacted (including live sensitive page inputs);
-  every call audited by script SHA-256.
+  `Page.createIsolatedWorld` or in `world: "main"` on request (both enforced by native V8 CDP `timeout`).
+  Refused on sensitive domains and in `human_control`; **always** requires explicit 1-to-1 user
+  confirmation displaying the full script; capped at 16 KiB input/output and 10 s; secret-redacted
+  (including live sensitive page inputs collected from an isolated world); every call (including
+  denied/failed) audited by script SHA-256.
 - **Intentionally kept out:** bulk cookie/HttpOnly dumps (`Storage.*`, `Network.getAllCookies`) and
   raw response body extraction remain outside the tool surface.
 

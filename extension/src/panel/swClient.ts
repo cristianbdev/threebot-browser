@@ -46,7 +46,7 @@ export interface SwState {
   wsError: string | null;
   tasks: SwTask[];
   attachedTabIds: number[];
-  pendingConfirmations: Array<{ id: string; botSlug: string; actionLabel: string; host: string; expiresAt: number }>;
+  pendingConfirmations: Array<{ id: string; botSlug: string; actionLabel: string; host: string; expiresAt: number; detail?: string }>;
   recentEvents: Array<{ ts: string; kind: string; message: string }>;
 }
 
