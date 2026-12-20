@@ -143,11 +143,26 @@ relay (`cdp-relay.mts`) tunneled through the authenticated WSS link to the exten
   isolated utility world for actionability and aria snapshots; this capability is never exposed
   over MCP.
 
-## Security invariants (unchanged by Embed v3 / B1)
+## Screen recording (`mybrowser_record` — video-only CDP screencast)
 
-- Engine stays audited: `tasks.mts`/`tools.mts`, the six `mybrowser_*` tools, Unix-socket
+- Uses `Page.startScreencast` / `Page.screencastFrameAck` / `Page.stopScreencast` over the task's
+  existing `chrome.debugger` session (no `tabCapture` or `desktopCapture` permissions).
+- Video only (`audio: false`), clearly indicated in the Side Panel («Grabando · sin audio · MM:SS»)
+  and in the extension badge (`REC`) with a dedicated «Detener grabación» button.
+- Refused on sensitive domains; stops immediately on «Detener grabación», «Tomar control»,
+  «Detener tarea» / `Alt+Shift+X`, tab close, debugger detach, or navigation into a sensitive domain.
+- Encoded on the HP into VP9 WebM (`0600`) under `~/.local/state/threebot-browser/recordings/<bot>/`
+  with caps (1–8 fps, max 180 s, 900 frames, 25 MiB) and automatic retention (last 20 clips / 7 days).
+
+## Security invariants (unchanged by Embed v3 / B1 / v0.5)
+
+- Engine stays audited: `tasks.mts`/`tools.mts`, the seven `mybrowser_*` tools, Unix-socket
   admin (0600, Host/content-type checked), strict task-scoped CDP policy (`cdp-policy.js`),
   1-to-1 confirmations with deny-on-timeout, 120 s idle detach, Stop/Stop all.
+- Human control (`human_control`) survives server disconnects and reconnects without reverting
+  to the bot; handing control back forces a fresh `mybrowser_snapshot` (`snapshot_required`).
+  Mutating actions support optional `opId` deduplication and return non-retryable
+  `ambiguous_outcome` (forcing a fresh snapshot) if the transport drops mid-action.
 - `sensitiveDomains: []` and `blockedDomains: []` by default — empty means no extra
   per-domain rules; the hard scheme denylist (`chrome:`, `brave:`, `edge:`, `file:`, …)
   always applies.

@@ -22,15 +22,29 @@ export const EXTENSION_MESSAGE_TYPES = [
 
 export type EmbedMcpState = "registered" | "disabled" | "missing" | "unknown";
 
+export interface EmbedTheme {
+  dark: boolean;
+  bg?: string;
+  elevated?: string;
+  card?: string;
+  fg?: string;
+  muted?: string;
+  border?: string;
+  borderStrong?: string;
+  danger?: string;
+  success?: string;
+}
+
 export interface ThreebotContext {
   bot: { slug: string; name: string; color: string | null } | null;
   threadId: string | null;
   mcp: EmbedMcpState;
+  theme?: EmbedTheme;
 }
 
 export type ThreebotMessage =
   | { v: 1; type: "threebot:ready"; appVersion?: string; protocol?: number }
-  | { v: 1; type: "threebot:context"; bot: ThreebotContext["bot"]; threadId: string | null; mcp: EmbedMcpState }
+  | { v: 1; type: "threebot:context"; bot: ThreebotContext["bot"]; threadId: string | null; mcp: EmbedMcpState; theme?: EmbedTheme }
   | { v: 1; type: "threebot:share-request"; id: string; bot: string; threadId: string | null; tabId: number; expectedOrigin: string; clientMessageId: string }
   | { v: 1; type: "threebot:share-cancel"; taskId: string };
 
@@ -48,6 +62,19 @@ export function isWithinEmbedSizeLimit(value: unknown): boolean {
 }
 
 const MCP_STATES = new Set(["registered", "disabled", "missing", "unknown"]);
+const SAFE_CSS_COLOR_RE = /^(?:#[0-9a-fA-F]{3,8}|rgba?\(\s*\d{1,3}(?:[\s,]+\d{1,3}){2}(?:\s*[,/]\s*(?:0?\.\d+|1(?:\.0+)?|\d{1,3}%))?\s*\))$/;
+
+function parseEmbedTheme(raw: unknown): EmbedTheme | undefined {
+  if (!isPlainRecord(raw) || typeof raw.dark !== "boolean") return undefined;
+  const out: EmbedTheme = { dark: raw.dark };
+  for (const key of ["bg", "elevated", "card", "fg", "muted", "border", "borderStrong", "danger", "success"] as const) {
+    const val = raw[key];
+    if (typeof val === "string" && val.length <= 48 && SAFE_CSS_COLOR_RE.test(val.trim())) {
+      out[key] = val.trim();
+    }
+  }
+  return out;
+}
 
 /** Validate an inbound message from the Threebot iframe. Returns null for anything off-contract. */
 export function parseThreebotMessage(data: unknown): ThreebotMessage | null {
@@ -70,7 +97,11 @@ export function parseThreebotMessage(data: unknown): ThreebotMessage | null {
       if (parsedBot === undefined) return null;
       if (!(data.threadId === null || typeof data.threadId === "string")) return null;
       if (typeof data.mcp !== "string" || !MCP_STATES.has(data.mcp)) return null;
-      return { v: 1, type: data.type, bot: parsedBot, threadId: data.threadId, mcp: data.mcp as EmbedMcpState };
+      const theme = parseEmbedTheme(data.theme);
+      return {
+        v: 1, type: data.type, bot: parsedBot, threadId: data.threadId, mcp: data.mcp as EmbedMcpState,
+        ...(theme ? { theme } : {}),
+      };
     }
     case "threebot:share-request": {
       if (typeof data.id !== "string" || !data.id) return null;

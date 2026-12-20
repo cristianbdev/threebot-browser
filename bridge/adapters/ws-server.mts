@@ -66,6 +66,13 @@ export interface CdpBridgeHandlers {
   onDeviceOffline?: (deviceId: string) => void;
 }
 
+export interface RecordBridgeHandlers {
+  onFrame?: (deviceId: string, msg: Record<string, any>) => void;
+  onStopped?: (deviceId: string, msg: Record<string, any>) => void;
+  onTaskState?: (deviceId: string, taskId: string, state: TaskState, reason?: string) => void;
+  onDeviceOffline?: (deviceId: string) => void;
+}
+
 export class ExtensionWsServer {
   private server: http.Server;
   private wss: WebSocketServer;
@@ -76,9 +83,14 @@ export class ExtensionWsServer {
   private pingTimer: NodeJS.Timeout | null = null;
   private sweepTimer: NodeJS.Timeout | null = null;
   private cdpHandlers: CdpBridgeHandlers = {};
+  private recordHandlers: RecordBridgeHandlers = {};
 
   setCdpHandlers(handlers: CdpBridgeHandlers): void {
     this.cdpHandlers = { ...this.cdpHandlers, ...handlers };
+  }
+
+  setRecordHandlers(handlers: RecordBridgeHandlers): void {
+    this.recordHandlers = { ...this.recordHandlers, ...handlers };
   }
 
   constructor(opts: WsServerOptions) {
@@ -344,6 +356,7 @@ export class ExtensionWsServer {
     this.deviceBots.delete(deviceId);
     this.opts.tasks.markDeviceOffline(deviceId);
     this.cdpHandlers.onDeviceOffline?.(deviceId);
+    this.recordHandlers.onDeviceOffline?.(deviceId);
   }
 
   private applyDeviceBots(deviceId: string, enabled: string[]): void {
@@ -491,6 +504,14 @@ export class ExtensionWsServer {
         this.cdpHandlers.onDetach?.(deviceId, msg as Record<string, any>);
         return;
       }
+      if (msg.type === "record.frame") {
+        this.recordHandlers.onFrame?.(deviceId, msg as Record<string, any>);
+        return;
+      }
+      if (msg.type === "record.stopped") {
+        this.recordHandlers.onStopped?.(deviceId, msg as Record<string, any>);
+        return;
+      }
 
       if (msg.type === "device.bots") {
         const enabled = Array.isArray(msg.enabled)
@@ -526,9 +547,20 @@ export class ExtensionWsServer {
             event: "task.update", deviceId, botSlug: updated.botSlug, outcome: "ok",
             detail: `${updated.state}:e${updated.epoch}`,
           });
+          this.recordHandlers.onTaskState?.(deviceId, updated.taskId, updated.state, updated.endReason ?? undefined);
           if (updated.state === "ended") {
             this.cdpHandlers.onTaskEnded?.(deviceId, updated.taskId, updated.endReason ?? "ended");
           }
+        }
+        if (typeof msg.id === "string" && msg.id) {
+          this.sendJson(ws, {
+            v: PROTOCOL_VERSION,
+            type: "task.updateAck",
+            id: msg.id,
+            ok: true,
+            taskId,
+            state: updated?.state ?? state,
+          });
         }
         return;
       }

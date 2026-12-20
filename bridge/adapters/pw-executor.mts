@@ -20,6 +20,7 @@ import { isSensitiveField } from "../../extension/src/sw/policy.js";
 import type { TaskManager, TaskRecord } from "../core/tasks.mts";
 import type { ExtensionWsServer } from "./ws-server.mts";
 import type { CdpRelay } from "./cdp-relay.mts";
+import type { ScreenRecorder } from "./screen-recorder.mts";
 import type { BrowserHands, GatedTask, ToolOutcome } from "../core/tools.mts";
 
 const CONNECT_TIMEOUT_MS = 15_000;
@@ -76,6 +77,7 @@ interface TaskState {
   snapshotCounter: number;
   pendingDialogs: Map<Page, PendingDialogInfo>;
   dialogWaiters: Map<Page, Array<(dialog: PendingDialogInfo) => void>>;
+  opCache: Map<string, { status: "inflight" } | { status: "done"; outcome: ToolOutcome }>;
   closing: boolean;
 }
 
@@ -83,6 +85,7 @@ export interface PwExecutorOptions {
   tasks: TaskManager;
   wsServer: ExtensionWsServer;
   relay: CdpRelay;
+  recorder?: ScreenRecorder;
   /** Test seam: override the cmd timeout used for extension confirmations/policy checks. */
   cmdTimeoutMs?: number;
   actionTimeoutMs?: number;
@@ -208,6 +211,7 @@ export class PwExecutor implements BrowserHands {
   private tasks: TaskManager;
   private wsServer: ExtensionWsServer;
   private relay: CdpRelay;
+  private recorder: ScreenRecorder | null;
   private opts: PwExecutorOptions;
   private states = new Map<string, TaskState>();
 
@@ -216,6 +220,7 @@ export class PwExecutor implements BrowserHands {
     this.tasks = opts.tasks;
     this.wsServer = opts.wsServer;
     this.relay = opts.relay;
+    this.recorder = opts.recorder ?? null;
     // ARGUS-02/03: clear per-page pendingDialog whenever Chrome closes a dialog externally.
     this.relay.setDialogClosedListener((taskId, tabId) => {
       const state = this.states.get(taskId);
@@ -223,9 +228,41 @@ export class PwExecutor implements BrowserHands {
       const page = state.pageByTabId.get(tabId);
       if (page) state.pendingDialogs.delete(page);
     });
+    if (this.recorder) {
+      const rec = this.recorder;
+      this.wsServer.setRecordHandlers({
+        onFrame: (deviceId, msg) => {
+          const taskId = typeof msg.taskId === "string" ? msg.taskId : "";
+          const data = typeof msg.data === "string" ? msg.data : "";
+          if (!taskId || !data) return;
+          rec.pushFrame(deviceId, taskId, data, (tid, reason) => {
+            const t = this.tasks.get(tid);
+            if (t) {
+              void this.wsServer.request(t.deviceId, "cmd", {
+                cmd: { taskId: tid, epoch: t.epoch, op: "recordStop", args: { reason } },
+              }, 3000).catch(() => {});
+            }
+          });
+        },
+        onStopped: (_deviceId, msg) => {
+          const taskId = typeof msg.taskId === "string" ? msg.taskId : "";
+          const reason = typeof msg.reason === "string" ? msg.reason : "extension_stopped";
+          if (taskId) void rec.stop(taskId, reason);
+        },
+        onTaskState: (_deviceId, taskId, state, reason) => {
+          if (state === "human_control" || state === "ended") {
+            void rec.stop(taskId, reason ?? state);
+          }
+        },
+        onDeviceOffline: (deviceId) => {
+          void rec.stopAllForDevice(deviceId, "device_offline");
+        },
+      });
+    }
   }
 
   async dispose(): Promise<void> {
+    await this.recorder?.dispose().catch(() => {});
     for (const taskId of [...this.states.keys()]) {
       await this.closeTask(taskId, "shutdown");
     }
@@ -270,6 +307,7 @@ export class PwExecutor implements BrowserHands {
       snapshotCounter: 0,
       pendingDialogs: new Map(),
       dialogWaiters: new Map(),
+      opCache: new Map(),
       closing: false,
     };
     this.states.set(gated.taskId, state);
@@ -626,6 +664,8 @@ export class PwExecutor implements BrowserHands {
       snapshotId, url, title, ariaTree: text, refs, sensitiveRefs, hasSensitive: sensitiveRefs.size > 0, at: Date.now(), truncated,
     };
     state.snapshots.set(tabId, record);
+    // Satisfies any post-handback or post-ambiguous-outcome fresh-snapshot requirement.
+    this.tasks.clearSnapshotRequired(gated.taskId, gated.epoch);
     const payload: Record<string, unknown> = {
       taskId: gated.taskId,
       snapshotId,
@@ -639,12 +679,71 @@ export class PwExecutor implements BrowserHands {
     return { ok: true, payload };
   }
 
+  private mapDispatchedError(err: unknown, gated: GatedTask): HandsError {
+    if (err instanceof HandsError) return err;
+    const message = errMessage(err);
+    const task = this.tasks.get(gated.taskId);
+    if (task?.state === "ended") return new HandsError("task_ended", "La tarea terminó mientras se ejecutaba la acción.");
+    if (task?.state === "human_control") return new HandsError("human_in_control", "El usuario tomó el control mientras se ejecutaba la acción.");
+    // If the connection/relay dropped or the command timed out AFTER dispatch to Chrome,
+    // we cannot tell whether Chrome already applied the click/input/navigation. Refuse blind
+    // retries by returning ambiguous_outcome (retryable=false) and forcing a fresh snapshot.
+    const isTransportLoss = /Target page, context or browser has been closed|Target closed|Browser has been closed|Session closed|CDP relay closed|Connection closed|Extension is offline/i.test(message);
+    const isPostDispatchTimeout = /Timeout \d+ms exceeded|TimeoutError/i.test(message) && !/waiting for locator|waiting for getByRef|waiting for element/i.test(message);
+    if (isTransportLoss || isPostDispatchTimeout) {
+      this.tasks.markSnapshotRequired(gated.taskId, gated.epoch);
+      return new HandsError(
+        "ambiguous_outcome",
+        `La conexión se cortó o caducó durante la acción; resultado desconocido (no repitas a ciegas, haz un mybrowser_snapshot fresco para comprobar el estado de la página). (${message})`,
+      );
+    }
+    return this.mapPlaywrightError(err, gated.taskId);
+  }
+
   // ---------------------------------------------------------------- act
 
   async act(gated: GatedTask, args: Record<string, any>): Promise<ToolOutcome> {
     const action = args.action as string;
+    const opId = typeof args.opId === "string" && args.opId ? args.opId : null;
     const state = await this.ensureState(gated);
     const task = this.currentTask(gated.taskId);
+
+    // Post-handback / post-ambiguous-outcome invariant: the bot must re-observe the page
+    // via a fresh mybrowser_snapshot before executing any action (except dismissing a dialog).
+    if (task.snapshotRequiredEpoch !== undefined && gated.epoch >= task.snapshotRequiredEpoch) {
+      throw new HandsError(
+        "snapshot_required",
+        "La página pudo cambiar (tras devolver el control o tras un resultado incierto); haz primero un mybrowser_snapshot fresco antes de actuar.",
+      );
+    }
+
+    if (opId) {
+      const cached = state.opCache.get(opId);
+      if (cached?.status === "inflight") {
+        throw new HandsError("duplicate_operation", `La operación ${opId} ya está en curso en esta época.`);
+      }
+      if (cached?.status === "done" && cached.outcome.ok) {
+        return { ok: true, payload: { ...cached.outcome.payload, deduplicated: true } };
+      }
+      if (state.opCache.size >= 64) {
+        const oldest = state.opCache.keys().next().value;
+        if (oldest !== undefined) state.opCache.delete(oldest);
+      }
+      state.opCache.set(opId, { status: "inflight" });
+    }
+
+    try {
+      const outcome = await this.runActInner(state, task, gated, args, action);
+      if (opId && outcome.ok) state.opCache.set(opId, { status: "done", outcome });
+      else if (opId) state.opCache.delete(opId);
+      return outcome;
+    } catch (err) {
+      if (opId) state.opCache.delete(opId);
+      throw err;
+    }
+  }
+
+  private async runActInner(state: TaskState, task: TaskRecord, gated: GatedTask, args: Record<string, any>, action: string): Promise<ToolOutcome> {
     const { page, tabId } = await this.pageForTab(state, task, typeof args.tab === "number" ? args.tab : undefined);
     const timeoutMs = clampTimeout(args.timeoutMs, this.opts.actionTimeoutMs ?? DEFAULT_ACTION_TIMEOUT_MS);
     const urlNow = () => stripUrlForSummary(page.url());
@@ -707,7 +806,7 @@ export class PwExecutor implements BrowserHands {
         try {
           response = await page.goto(url, { timeout: timeoutMs, waitUntil: "domcontentloaded" });
         } catch (err) {
-          throw this.mapPlaywrightError(err, gated.taskId);
+          throw this.mapDispatchedError(err, gated);
         }
         state.snapshots.delete(tabId);
         return {
@@ -771,7 +870,7 @@ export class PwExecutor implements BrowserHands {
           };
           raced = await this.runWithDialogRace(state, page, doType());
         } catch (err) {
-          throw this.mapPlaywrightError(err, gated.taskId);
+          throw this.mapDispatchedError(err, gated);
         }
         const dialogOpened = raced.dialog ? this.maybeDialogOpened(state, page) : null;
         return {
@@ -793,7 +892,7 @@ export class PwExecutor implements BrowserHands {
         try {
           raced = await this.runWithDialogRace(state, page, loc.selectOption(values, { timeout: timeoutMs }));
         } catch (err) {
-          throw this.mapPlaywrightError(err, gated.taskId);
+          throw this.mapDispatchedError(err, gated);
         }
         const dialogOpened = raced.dialog ? this.maybeDialogOpened(state, page) : null;
         return {
@@ -859,7 +958,7 @@ export class PwExecutor implements BrowserHands {
           try {
             raced = await this.runWithDialogRace(state, page, loc.click({ timeout: timeoutMs }));
           } catch (err) {
-            throw this.mapPlaywrightError(err, gated.taskId);
+            throw this.mapDispatchedError(err, gated);
           }
         } else {
           // ARGUS-06 / Ada §3.5c: Enter on a page/form with sensitive inputs is consequential.
@@ -872,7 +971,7 @@ export class PwExecutor implements BrowserHands {
           try {
             raced = await this.runWithDialogRace(state, page, loc.press(key, { timeout: timeoutMs }));
           } catch (err) {
-            throw this.mapPlaywrightError(err, gated.taskId);
+            throw this.mapDispatchedError(err, gated);
           }
         }
         const dialogOpened = raced.dialog ? this.maybeDialogOpened(state, page) : null;
@@ -975,5 +1074,103 @@ export class PwExecutor implements BrowserHands {
     } catch (err) {
       throw this.mapPlaywrightError(err, gated.taskId);
     }
+  }
+
+  // ---------------------------------------------------------------- screen recording (CDP screencast)
+
+  async record(gated: GatedTask, args: Record<string, any>): Promise<ToolOutcome> {
+    if (!this.recorder) {
+      throw new HandsError("recording_unavailable", "La grabación de pantalla no está configurada en este bridge.");
+    }
+    const action = String(args.action ?? "");
+    const task = this.currentTask(gated.taskId);
+
+    if (action === "status") {
+      return { ok: true, payload: { taskId: gated.taskId, ...this.recorder.status(gated.taskId) } };
+    }
+
+    if (action === "stop") {
+      if (this.wsServer.isConnected(gated.deviceId)) {
+        await this.wsServer.request(
+          gated.deviceId,
+          "cmd",
+          { cmd: { taskId: gated.taskId, epoch: gated.epoch, op: "recordStop", args: { reason: "bot_stop" } } },
+          this.opts.cmdTimeoutMs ?? 5_000,
+        ).catch(() => {});
+      }
+      const res = await this.recorder.stop(gated.taskId, "bot_stop");
+      if (!res) {
+        return { ok: true, payload: { ok: true, taskId: gated.taskId, recording: false, path: null, audio: false, message: "No había ninguna grabación activa." } };
+      }
+      return { ok: true, payload: { ok: true, ...res } };
+    }
+
+    // action === "start"
+    const tabId = typeof args.tab === "number" ? args.tab : task.tabs[0]?.tabId;
+    if (typeof tabId !== "number" || !task.tabs.some((tb) => tb.tabId === tabId)) {
+      throw new HandsError("tab_not_in_task", "Esa pestaña no pertenece a esta tarea.");
+    }
+    const tabInfo = task.tabs.find((tb) => tb.tabId === tabId);
+    const sensitive = await this.sensitiveCheckViaExtension(gated, tabId, tabInfo?.origin || "");
+    if (sensitive) {
+      throw new HandsError("sensitive_domain", "Grabación denegada en un dominio sensible.");
+    }
+    let started: { recordingId: string; fps: number; maxDurationSec: number; outPath: string };
+    try {
+      started = this.recorder.start({
+        taskId: gated.taskId,
+        deviceId: gated.deviceId,
+        botSlug: gated.botSlug,
+        tabId,
+        fps: typeof args.fps === "number" ? args.fps : undefined,
+        maxDurationSec: typeof args.maxDurationSec === "number" ? args.maxDurationSec : undefined,
+        onAutoLimit: (tid, reason) => {
+          const live = this.tasks.get(tid);
+          if (live) {
+            void this.wsServer.request(live.deviceId, "cmd", {
+              cmd: { taskId: tid, epoch: live.epoch, op: "recordStop", args: { reason } },
+            }, 3000).catch(() => {});
+          }
+        },
+      });
+    } catch (err) {
+      const msg = errMessage(err);
+      if (msg === "recording_active") throw new HandsError("recording_active", "Ya hay una grabación activa en esta tarea.");
+      if (msg === "recording_unavailable") throw new HandsError("recording_unavailable", "No se encontró ffmpeg en el servidor para ensamblar el vídeo.");
+      throw new HandsError("cdp_error", msg);
+    }
+
+    const extRes = await this.wsServer.request(
+      gated.deviceId,
+      "cmd",
+      {
+        cmd: {
+          taskId: gated.taskId,
+          epoch: gated.epoch,
+          op: "recordStart",
+          args: { tabId, fps: started.fps, maxDurationSec: started.maxDurationSec, recordingId: started.recordingId },
+        },
+      },
+      this.opts.cmdTimeoutMs ?? 10_000,
+    );
+    if (!extRes.ok) {
+      await this.recorder.stop(gated.taskId, "start_failed").catch(() => {});
+      throw new HandsError(mapConfirmErrorCode(extRes.error.code), extRes.error.message);
+    }
+    return {
+      ok: true,
+      payload: {
+        ok: true,
+        recording: true,
+        recordingId: started.recordingId,
+        taskId: gated.taskId,
+        tab: tabId,
+        fps: started.fps,
+        maxDurationSec: started.maxDurationSec,
+        format: "webm",
+        audio: false,
+        notice: "Grabación de vídeo sin audio activa. Se detendrá al instante si el usuario pulsa Detener grabación, Tomar control o Detener tarea.",
+      },
+    };
   }
 }

@@ -76,6 +76,10 @@ let cdpSessions = new Map(); // taskId -> { taskId, tabSessions: Map<tabId,{anno
 let cdpKeepaliveTimer = null;
 /** tabIds with an observed open JS dialog (ARGUS-03: dismissed before reconnect announce so connectOverCDP never hangs). */
 const openDialogTabs = new Set();
+/** taskIds currently confirming shutdown ("Deteniendo...") so the UI waits for real teardown. */
+const stoppingTasks = new Set();
+/** taskId -> active CDP screencast recording state (video-only, no audio). */
+const activeRecordings = new Map();
 const UTF8_ENCODER = new TextEncoder();
 const MAX_CDP_WIRE_BYTES = 6 * 1024 * 1024; // 6 MiB UTF-8, safely under the bridge's 8 MiB WS maxPayload (ARGUS-04)
 
@@ -217,14 +221,18 @@ async function updateBadge() {
   const live = activeTasks();
   let text = "";
   let color = "#475569";
-  if (live.some((t) => t.state === "active")) { text = String(Math.min(9, live.length)); color = "#b45309"; }
+  if (activeRecordings.size > 0) { text = "REC"; color = "#dc2626"; }
+  else if (live.some((t) => t.state === "human_control")) { text = "HUM"; color = "#d97706"; }
+  else if (live.some((t) => t.state === "active")) { text = String(Math.min(9, live.length)); color = "#b45309"; }
   else if (live.length > 0) { text = String(Math.min(9, live.length)); color = "#2563eb"; }
   if (wsState === "revoked" || wsState === "incompatible") { text = "!"; color = "#dc2626"; }
   try {
     await chrome.action.setBadgeText({ text });
     if (text) await chrome.action.setBadgeBackgroundColor({ color });
     await chrome.action.setTitle({
-      title: live.length ? `Threebot Browser · ${live.length} tarea(s)` : "Threebot Browser · Sin tareas",
+      title: activeRecordings.size > 0
+        ? "Threebot Browser · Grabando pantalla (sin audio)"
+        : live.length ? `Threebot Browser · ${live.length} tarea(s)` : "Threebot Browser · Sin tareas",
     });
   } catch { /* ignore */ }
 }
@@ -251,7 +259,20 @@ function getPublicState() {
     mcpSeenAt: { ...mcpSeenAt },
     wsState,
     wsError,
-    tasks: activeTasks(),
+    tasks: activeTasks().map((t) => {
+      const rec = activeRecordings.get(t.taskId);
+      return {
+        ...t,
+        stopping: stoppingTasks.has(t.taskId),
+        recording: rec ? {
+          recordingId: rec.recordingId,
+          tabId: rec.tabId,
+          startedAt: rec.startedAt,
+          maxDurationMs: rec.maxDurationMs,
+          stopping: Boolean(rec.stopping),
+        } : null,
+      };
+    }),
     attachedTabIds: [...attachedTabs.keys()],
     pendingConfirmations: [...confirms.values()].map((c) => ({
       id: c.id, botSlug: c.botSlug, actionLabel: c.actionLabel, host: c.host, expiresAt: c.expiresAt,
@@ -296,20 +317,105 @@ async function updateGroupTitle(task) {
   } catch { /* group closed */ }
 }
 
+async function startRecordingForTask(task, tabId, { fps = 4, maxDurationSec = 60, recordingId = "" } = {}) {
+  if (activeRecordings.has(task.taskId)) {
+    throw new CmdError("recording_active", "Ya hay una grabación activa en esta tarea.");
+  }
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) throw new CmdError("tab_not_in_task", "La pestaña ya no existe.");
+  if (task.kind === "shared") await assertSharedLocked(task, tabId);
+  if (isSensitiveDomain(tab.url || "", config.sensitiveDomains)) {
+    throw new CmdError("sensitive_domain", "Grabación denegada en un dominio sensible.");
+  }
+  await ensureAttached(task, tabId);
+  const clampedFps = Math.max(1, Math.min(8, Math.round(Number(fps) || 4)));
+  const maxDurationMs = Math.max(5, Math.min(180, Math.round(Number(maxDurationSec) || 60))) * 1000;
+  const rec = {
+    recordingId: String(recordingId || `rec_${Date.now().toString(36)}`),
+    taskId: task.taskId,
+    tabId,
+    fps: clampedFps,
+    startedAt: Date.now(),
+    maxDurationMs,
+    lastFrameAt: 0,
+    stopping: false,
+  };
+  activeRecordings.set(task.taskId, rec);
+  try {
+    await cdp.send({ tabId }, "Page.startScreencast", {
+      format: "jpeg",
+      quality: 70,
+      maxWidth: 1280,
+      maxHeight: 800,
+      everyNthFrame: 1,
+    });
+  } catch (err) {
+    activeRecordings.delete(task.taskId);
+    throw err;
+  }
+  noteActivity(tabId);
+  await updateBadge();
+  broadcastState();
+  logEvent("record", `Grabación sin audio iniciada en la pestaña de ${task.botSlug}.`);
+  return { ok: true, recordingId: rec.recordingId, tabId, fps: clampedFps, audio: false };
+}
+
+async function stopRecordingForTask(taskId, reason = "user_stop", { notifyBridge = true } = {}) {
+  const rec = activeRecordings.get(taskId);
+  if (!rec) return false;
+  rec.stopping = true;
+  broadcastState();
+  try {
+    if (attachedTabs.has(rec.tabId)) {
+      await cdp.send({ tabId: rec.tabId }, "Page.stopScreencast", {}).catch(() => {});
+    }
+  } finally {
+    activeRecordings.delete(taskId);
+  }
+  if (notifyBridge) {
+    wsSend({ type: "record.stopped", taskId, recordingId: rec.recordingId, reason });
+  }
+  await updateBadge();
+  broadcastState();
+  logEvent("record", `Grabación detenida (${reason}).`);
+  return true;
+}
+
 async function endTaskLocal(taskId, reason = "stop", notifyBridge = true) {
   const task = tasks[taskId];
   if (!task || task.state === "ended") return null;
+  if (stoppingTasks.has(taskId)) return task;
+  // Explicit stopping phase: keep the task visible in "Deteniendo..." until debugger detach
+  // and (for user-initiated Stop) bridge acknowledgment confirm shutdown.
+  stoppingTasks.add(taskId);
   // ARGUS-03: a pending confirmation for a dying task is denied, never executed later.
   cancelConfirmationsForTask(taskId, "denied");
-  task.state = "ended";
-  task.endReason = reason;
   task.epoch += 1;
-  await closeTaskCdpSession(taskId, reason, { notifyBridge });
-  await updateGroupTitle(task);
-  await saveTasks();
-  if (notifyBridge) sendTaskUpdate(task);
   broadcastState();
-  return task;
+  const waitBridgeAck = notifyBridge && (reason === "stop" || reason === "stop_all") && ws && ws.readyState === WebSocket.OPEN;
+  try {
+    await stopRecordingForTask(taskId, reason, { notifyBridge });
+    await closeTaskCdpSession(taskId, reason, { notifyBridge });
+    if (waitBridgeAck) {
+      await wsRequestBridge("task.update", {
+        task: {
+          taskId: task.taskId, botSlug: task.botSlug, kind: task.kind, state: "ended",
+          epoch: task.epoch, groupId: task.groupId, lockedOrigin: task.lockedOrigin,
+          endReason: reason, reason, tabs: task.tabs,
+        },
+      }, 1500);
+    }
+    task.state = "ended";
+    task.endReason = reason;
+    await updateGroupTitle(task);
+    await saveTasks();
+    if (notifyBridge && !waitBridgeAck) sendTaskUpdate(task);
+    return task;
+  } finally {
+    stoppingTasks.delete(taskId);
+    await updateBadge();
+    broadcastState();
+  }
 }
 
 async function stopAllLocal(reason = "stop_all") {
@@ -325,15 +431,24 @@ async function setTaskControl(taskId, target) {
   if (!task || task.state === "ended") throw new CmdError("no_task", "Sin tarea activa.");
   task.epoch += 1;
   if (target === "human_control") {
+    cancelConfirmationsForTask(taskId, "denied");
+    await stopRecordingForTask(taskId, "human_control", { notifyBridge: true });
     task.state = "human_control";
     task.stateBeforeOffline = undefined;
     await closeTaskCdpSession(taskId, "human_control", { notifyBridge: true });
   } else {
-    task.state = "standby";
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      task.state = "standby";
+      task.stateBeforeOffline = undefined;
+    } else {
+      task.state = "paused_offline";
+      task.stateBeforeOffline = "standby";
+    }
     task.lastCommandAt = Date.now();
   }
   await saveTasks();
   sendTaskUpdate(task);
+  await updateBadge();
   broadcastState();
   logEvent("control", target === "human_control" ? `Tomaste el control de la tarea de ${task.botSlug}` : `Control devuelto a ${task.botSlug}`);
   return { ok: true, epoch: task.epoch, state: task.state };
@@ -636,7 +751,7 @@ function gateTask(taskId, epoch, botSlug) {
   const task = tasks[taskId];
   if (!task) throw new CmdError("no_task", "Tarea desconocida.");
   if (botSlug && task.botSlug !== botSlug) throw new CmdError("no_task", "Tarea desconocida para este bot.");
-  if (task.state === "ended") throw new CmdError("task_ended", "La tarea terminó.");
+  if (task.state === "ended" || stoppingTasks.has(taskId)) throw new CmdError("task_ended", "La tarea terminó.");
   assertEpoch(task, epoch);
   if (task.state === "human_control") throw new CmdError("human_in_control", "Tienes el control de esta tarea.");
   if (task.state === "paused_offline") throw new CmdError("device_offline", "Sin conexión; tarea en pausa.");
@@ -1104,6 +1219,12 @@ async function handleCmd(msg) {
       sendTaskUpdate(gated);
       await announceTabToCdpSession(gated, tab.id);
       data = { ok: true, tabId: tab.id, url: target };
+    } else if (op === "recordStart") {
+      const tabId = resolveTaskTab(gated, args);
+      data = await startRecordingForTask(gated, tabId, args);
+    } else if (op === "recordStop") {
+      const stopped = await stopRecordingForTask(gated.taskId, typeof args.reason === "string" ? args.reason : "bot_stop", { notifyBridge: false });
+      data = { ok: true, stopped };
     } else if (op === "close") {
       if (typeof args.tabId === "number") {
         const tabId = args.tabId;
@@ -1350,7 +1471,7 @@ function ensureWsConnection(force = false) {
     let msg;
     try { msg = JSON.parse(String(ev.data)); } catch { return; }
     await ready;
-    if (msg.type === "task.sharedCreated" && msg.id && pendingWsRequests.has(msg.id)) {
+    if ((msg.type === "task.sharedCreated" || msg.type === "task.updateAck") && msg.id && pendingWsRequests.has(msg.id)) {
       const pending = pendingWsRequests.get(msg.id);
       pendingWsRequests.delete(msg.id);
       pending.resolve(msg);
@@ -1478,11 +1599,16 @@ function ensureWsConnection(force = false) {
     }
     let pausedAny = false;
     for (const task of activeTasks()) {
-      if (task.state === "standby" || task.state === "active" || task.state === "human_control") {
+      // Connection lifecycle and human-control lifecycle are separate: losing WS never
+      // removes or hides `human_control`.
+      if (task.state === "standby" || task.state === "active") {
         task.stateBeforeOffline = task.state;
         task.state = "paused_offline";
         pausedAny = true;
       }
+    }
+    for (const taskId of [...activeRecordings.keys()]) {
+      await stopRecordingForTask(taskId, "bridge_offline", { notifyBridge: false });
     }
     for (const taskId of [...cdpSessions.keys()]) {
       await closeTaskCdpSession(taskId, "bridge_offline", { notifyBridge: false });
@@ -1675,6 +1801,16 @@ async function handlePanelMessage(msg) {
       return setTaskControl(String(msg.taskId || ""), "human_control");
     case "handBack":
       return setTaskControl(String(msg.taskId || ""), "standby");
+    case "stopRecording": {
+      const stopped = await stopRecordingForTask(String(msg.taskId || ""), "user_stop", { notifyBridge: true });
+      return { ok: true, stopped };
+    }
+    case "retryConnection": {
+      if (!config.deviceId || !config.token) return { ok: false, error: "not_paired" };
+      wsReconnectAttempt = 0;
+      ensureWsConnection(true);
+      return { ok: true };
+    }
     case "getActiveTab": {
       const active = await getPanelActiveTab();
       if (!active) return { ok: false, error: "Sin pestaña activa" };
@@ -1745,6 +1881,9 @@ chrome.debugger.onDetach.addListener(async (source, reason) => {
   updateCdpKeepalive();
   const task = taskByTab(tabId) || (entry.taskId ? tasks[entry.taskId] : null);
   if (!task || task.state === "ended") return;
+  if (activeRecordings.has(task.taskId)) {
+    await stopRecordingForTask(task.taskId, String(reason || "detached"), { notifyBridge: true });
+  }
   const sess = cdpSessions.get(task.taskId);
   if (sess) {
     dropTabFromCdpSession(task.taskId, tabId);
@@ -1774,6 +1913,31 @@ chrome.debugger.onEvent.addListener(async (source, method, params) => {
   const tabId = source.tabId;
   const task = taskByTab(tabId);
   if (!task || task.state === "ended") return;
+  if (method === "Page.screencastFrame") {
+    const rec = activeRecordings.get(task.taskId);
+    const frameSessionId = params?.sessionId;
+    if (typeof frameSessionId === "number") {
+      cdp.send({ tabId }, "Page.screencastFrameAck", { sessionId: frameSessionId }).catch(() => {});
+    }
+    if (!rec || rec.stopping || rec.tabId !== tabId || typeof params?.data !== "string") return;
+    const now = Date.now();
+    const minGap = Math.max(80, Math.floor(1000 / rec.fps) - 20);
+    if (now - rec.lastFrameAt < minGap) return;
+    rec.lastFrameAt = now;
+    const frameMsg = {
+      type: "record.frame",
+      taskId: task.taskId,
+      recordingId: rec.recordingId,
+      tabId,
+      data: params.data,
+      ts: now,
+    };
+    if (utf8Bytes(JSON.stringify({ v: PROTOCOL_VERSION, ...frameMsg })) <= MAX_CDP_WIRE_BYTES) {
+      wsSend(frameMsg);
+      noteActivity(tabId);
+    }
+    return;
+  }
   const sess = cdpSessions.get(task.taskId);
   if (!sess) return;
   const sourceSessionId = typeof source.sessionId === "string" && source.sessionId ? source.sessionId : undefined;
@@ -1870,6 +2034,10 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       await endTaskLocal(task.taskId, "origin_changed", true);
       logEvent("task", `La pestaña compartida cambió de origen: acceso de ${task.botSlug} terminado.`);
       return;
+    }
+    if (activeRecordings.has(task.taskId) && isSensitiveDomain(changeInfo.url, config.sensitiveDomains)) {
+      await stopRecordingForTask(task.taskId, "sensitive_domain", { notifyBridge: true });
+      logEvent("record", "Grabación detenida al entrar en un dominio sensible.");
     }
     const entry = task.tabs.find((tb) => tb.tabId === tabId);
     if (entry) {

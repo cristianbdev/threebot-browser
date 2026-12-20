@@ -19,6 +19,18 @@ test("parseThreebotMessage accepts the closed threebot -> ext list with valid fi
     parseThreebotMessage({ v: 1, type: "threebot:context", bot: { slug: "max", name: "Max", color: null }, threadId: "t1", mcp: "registered" }),
     { v: 1, type: "threebot:context", bot: { slug: "max", name: "Max", color: null }, threadId: "t1", mcp: "registered" },
   );
+  assert.deepEqual(
+    parseThreebotMessage({
+      v: 1, type: "threebot:context",
+      bot: { slug: "max", name: "Max", color: null }, threadId: "t1", mcp: "registered",
+      theme: { dark: true, bg: "#000000", fg: "#f5f5f7", danger: "javascript:alert(1)" },
+    }),
+    {
+      v: 1, type: "threebot:context",
+      bot: { slug: "max", name: "Max", color: null }, threadId: "t1", mcp: "registered",
+      theme: { dark: true, bg: "#000000", fg: "#f5f5f7" },
+    },
+  );
   const share = parseThreebotMessage({
     v: 1, type: "threebot:share-request", id: "r1", bot: "max", threadId: null,
     tabId: 7, expectedOrigin: "https://example.com", clientMessageId: "cm-1",

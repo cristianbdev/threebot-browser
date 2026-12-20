@@ -190,3 +190,22 @@ test("endAllForBot and revokeAllForDevice terminate with epoch bumps", () => {
   assert.equal(mgr.get(c.taskId)?.endReason, "device_revoked");
   assert.equal(mgr.get(c.taskId)?.epoch, 2);
 });
+
+test("v0.5: human_control survives offline+reconnect and handBack requires a fresh snapshot", () => {
+  const { mgr } = makeManager();
+  const task = mgr.createOwn({ deviceId: "dev_1", botSlug: "max", groupId: 1, tabs: [{ tabId: 1, origin: "https://a.example" }] });
+  mgr.updateFromExtension({ deviceId: "dev_1", taskId: task.taskId, state: "human_control", epoch: 2 });
+  assert.equal(mgr.get(task.taskId)?.state, "human_control");
+  // Losing connection must never overwrite human_control with paused_offline.
+  mgr.markDeviceOffline("dev_1");
+  assert.equal(mgr.get(task.taskId)?.state, "human_control");
+  // Reconnect preserves human_control and higher epoch.
+  mgr.reconcileOnReconnect("dev_1", [{ taskId: task.taskId, state: "human_control", epoch: 2 }]);
+  assert.equal(mgr.get(task.taskId)?.state, "human_control");
+  // Handing back bumps epoch and sets snapshotRequiredEpoch so the bot must re-observe.
+  mgr.updateFromExtension({ deviceId: "dev_1", taskId: task.taskId, state: "standby", epoch: 3 });
+  assert.equal(mgr.get(task.taskId)?.state, "standby");
+  assert.equal(mgr.get(task.taskId)?.snapshotRequiredEpoch, 3);
+  mgr.clearSnapshotRequired(task.taskId, 3);
+  assert.equal(mgr.get(task.taskId)?.snapshotRequiredEpoch, undefined);
+});

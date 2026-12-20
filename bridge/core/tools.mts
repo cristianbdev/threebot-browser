@@ -73,13 +73,16 @@ export const MYBROWSER_TOOLS: ToolDefinition[] = [
       "press requires key (e.g. \"Enter\" or \"Control+A\"); select requires value (option value or array of values); " +
       "scroll accepts an optional ref or deltaY/deltaX; navigate requires url (http/https only, shared tabs stay on their locked origin); " +
       "dialog requires accept (boolean) and optional promptText to resolve a pending confirm/prompt/alert. " +
-      "Sensitive fields cannot be typed into. Consequential actions may pause for the user's confirmation.",
+      "Sensitive fields cannot be typed into. Consequential actions may pause for the user's confirmation. " +
+      "After the user returns control (or after an ambiguous_outcome), call mybrowser_snapshot first to re-read the page before acting again. " +
+      "Pass an optional opId to deduplicate retries safely within the same epoch.",
     inputSchema: {
       type: "object",
       properties: {
         task: taskProp,
         tab: { type: "number" },
         snapshotId: { type: "string", description: "Optional snapshot id the ref came from; a stale id is rejected with stale_ref" },
+        opId: { type: "string", description: "Optional idempotency key (1-64 chars) to deduplicate retries in the same epoch" },
         action: { type: "string", enum: [...MYBROWSER_ACT_ACTIONS] },
         ref: { type: "string", description: "Snapshot ref like e12 or f1e3 (click/type/press/hover/select, optional for scroll)" },
         text: { type: "string", description: "Text to type (type)" },
@@ -105,6 +108,25 @@ export const MYBROWSER_TOOLS: ToolDefinition[] = [
       type: "object",
       properties: { task: taskProp, tab: { type: "number" }, fullPage: { type: "boolean" } },
       required: ["task"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "mybrowser_record",
+    description:
+      "Record a video-only (no audio) WebM clip of a task tab via CDP screencast and save it on the server. " +
+      "Refused on sensitive domains; stops immediately if the user clicks Stop or takes control. " +
+      "Actions: start (begins recording), stop (finalizes and returns the saved .webm path), status (checks active/last recording).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        task: taskProp,
+        action: { type: "string", enum: ["start", "stop", "status"] },
+        tab: { type: "number", description: "Tab id inside the task (start; default: main tab)" },
+        fps: { type: "number", description: "Frames per second (1-8, default 4)" },
+        maxDurationSec: { type: "number", description: "Max recording duration in seconds (5-180, default 60)" },
+      },
+      required: ["task", "action"],
       additionalProperties: false,
     },
   },
@@ -142,6 +164,7 @@ export interface BrowserHands {
   snapshot(gated: GatedTask, args: Record<string, any>): Promise<ToolOutcome>;
   act(gated: GatedTask, args: Record<string, any>): Promise<ToolOutcome>;
   screenshot(gated: GatedTask, args: Record<string, any>): Promise<ToolOutcome>;
+  record?(gated: GatedTask, args: Record<string, any>): Promise<ToolOutcome>;
   closeTask(taskId: string, reason?: string): Promise<void> | void;
   closeTab?(taskId: string, tabId: number): Promise<void> | void;
   debugTaskPages?(taskId: string): Array<{ url: string; closed: boolean }> | Promise<Array<{ url: string; closed: boolean }>>;
@@ -167,8 +190,9 @@ function isPlainArgs(v: unknown): v is Record<string, any> {
 }
 
 const REF_RE = /^(?:f\d+)*e\d+$/;
+const OP_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
 const ACT_ALLOWED_KEYS = new Set([
-  "task", "tab", "snapshotId", "action", "ref", "text", "clear", "key", "url",
+  "task", "tab", "snapshotId", "opId", "action", "ref", "text", "clear", "key", "url",
   "value", "accept", "promptText", "deltaX", "deltaY", "consequential", "timeoutMs",
 ]);
 
@@ -193,6 +217,7 @@ export class ToolExecutor {
         case "mybrowser_snapshot": outcome = await this.snapshot(botSlug, args); break;
         case "mybrowser_act": outcome = await this.act(botSlug, args); break;
         case "mybrowser_screenshot": outcome = await this.screenshot(botSlug, args); break;
+        case "mybrowser_record": outcome = await this.record(botSlug, args); break;
         case "mybrowser_close": outcome = await this.close(botSlug, args); break;
         default: outcome = fail("unknown_tool", `Unknown tool: ${name}`);
       }
@@ -391,6 +416,9 @@ export class ToolExecutor {
     if (args.snapshotId !== undefined && typeof args.snapshotId !== "string") {
       return fail("invalid_arguments", "snapshotId must be a string.");
     }
+    if (args.opId !== undefined && (typeof args.opId !== "string" || !OP_ID_RE.test(args.opId))) {
+      return fail("invalid_arguments", "opId must be 1-64 characters matching [A-Za-z0-9._:-].");
+    }
     if (args.timeoutMs !== undefined && (typeof args.timeoutMs !== "number" || !Number.isFinite(args.timeoutMs) || args.timeoutMs <= 0 || args.timeoutMs > WAIT_MAX_MS)) {
       return fail("invalid_arguments", `timeoutMs must be a number between 1 and ${WAIT_MAX_MS}.`);
     }
@@ -420,7 +448,7 @@ export class ToolExecutor {
 
     const forwarded: Record<string, unknown> = { action };
     for (const key of [
-      "tab", "snapshotId", "ref", "text", "clear", "key", "accept", "promptText",
+      "tab", "snapshotId", "opId", "ref", "text", "clear", "key", "accept", "promptText",
       "value", "deltaX", "deltaY", "consequential", "timeoutMs",
     ]) {
       if (args[key] !== undefined) forwarded[key] = args[key];
@@ -450,6 +478,23 @@ export class ToolExecutor {
       return fail("cdp_error", "El ejecutor no devolvió datos de imagen.");
     }
     outcome.payload.notice = UNTRUSTED_PAGE_NOTICE;
+    return outcome;
+  }
+
+  private async record(botSlug: string, args: Record<string, any>): Promise<ToolOutcome> {
+    const action = typeof args.action === "string" ? args.action : "";
+    if (action !== "start" && action !== "stop" && action !== "status") {
+      return fail("invalid_arguments", "mybrowser_record action must be start, stop, or status.");
+    }
+    const gatedResult = this.requireEnabledTask(botSlug, args);
+    if (!gatedResult.ok) return gatedResult.error;
+    const { gated } = gatedResult;
+    const hands = this.requireHands();
+    if (!hands.record) {
+      return fail("recording_unavailable", "Screen recording is not configured in this bridge.");
+    }
+    const outcome = await hands.record(gated, args);
+    if (outcome.ok && action !== "status") this.deps.tasks.noteCommand(gated.taskId);
     return outcome;
   }
 

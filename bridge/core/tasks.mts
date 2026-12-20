@@ -33,6 +33,8 @@ export interface TaskRecord {
   createdAt: number;
   lastCommandAt: number;
   stateBeforeOffline?: "standby" | "active" | "human_control";
+  /** When set, mybrowser_act refuses until mybrowser_snapshot completes at or after this epoch (post-handback / ambiguous outcome). */
+  snapshotRequiredEpoch?: number;
 }
 
 export type TaskValidation =
@@ -222,6 +224,20 @@ export class TaskManager {
     return [...this.tasks.values()].filter((t) => t.botSlug === botSlug && t.state !== "ended");
   }
 
+  /** Require a fresh mybrowser_snapshot before allowing further actions in this task. */
+  markSnapshotRequired(taskId: string, epoch?: number): void {
+    const rec = this.tasks.get(taskId);
+    if (!rec || rec.state === "ended") return;
+    rec.snapshotRequiredEpoch = Math.max(rec.snapshotRequiredEpoch ?? 0, epoch ?? rec.epoch);
+  }
+
+  /** Clear the fresh-snapshot requirement once mybrowser_snapshot succeeds in this epoch. */
+  clearSnapshotRequired(taskId: string, epoch: number): void {
+    const rec = this.tasks.get(taskId);
+    if (!rec || rec.snapshotRequiredEpoch === undefined) return;
+    if (epoch >= rec.snapshotRequiredEpoch) rec.snapshotRequiredEpoch = undefined;
+  }
+
   updateFromExtension(args: {
     deviceId: string;
     taskId: string;
@@ -244,8 +260,14 @@ export class TaskManager {
     }
     if (rec.state === "ended") return rec;
     if (args.epoch < rec.epoch) return rec;
+    const prevState = rec.state;
     rec.epoch = args.epoch;
     rec.state = args.state;
+    // Returning from human control forces a fresh snapshot before the bot can act again
+    // (the human may have scrolled, navigated, or edited the page while holding control).
+    if (prevState === "human_control" && args.state !== "human_control") {
+      rec.snapshotRequiredEpoch = Math.max(rec.snapshotRequiredEpoch ?? 0, rec.epoch);
+    }
     if (args.tabs) rec.tabs = args.tabs.map(tabSummary);
     if (args.groupId !== undefined) rec.groupId = args.groupId;
     rec.lastCommandAt = this.now();
@@ -255,7 +277,9 @@ export class TaskManager {
   markDeviceOffline(deviceId: string): void {
     for (const rec of this.tasks.values()) {
       if (rec.deviceId !== deviceId || rec.state === "ended") continue;
-      if (rec.state === "standby" || rec.state === "active" || rec.state === "human_control") {
+      // Connection lifecycle and human-control lifecycle are separate: losing WS never
+      // clears or masks `human_control`.
+      if (rec.state === "standby" || rec.state === "active") {
         rec.stateBeforeOffline = rec.state;
         rec.state = "paused_offline";
       }
@@ -277,6 +301,7 @@ export class TaskManager {
         rec.epoch = Math.max(rec.epoch + 1, ext?.epoch ?? rec.epoch + 1);
         continue;
       }
+      const prevEffective = rec.state === "paused_offline" ? rec.stateBeforeOffline : rec.state;
       // ARGUS-06/23: the extension's live non-offline view wins (e.g. if the user took
       // control and handed it back while offline, ext.state="standby" wins over stale
       // bridge memory). Bridge stateBeforeOffline is only a fallback when both sides are paused_offline.
@@ -289,6 +314,9 @@ export class TaskManager {
       }
       rec.stateBeforeOffline = undefined;
       rec.epoch = Math.max(rec.epoch, ext.epoch);
+      if (prevEffective === "human_control" && rec.state !== "human_control") {
+        rec.snapshotRequiredEpoch = Math.max(rec.snapshotRequiredEpoch ?? 0, rec.epoch);
+      }
       active.push(this.toSummary(rec));
     }
     return active;

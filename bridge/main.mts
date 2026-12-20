@@ -7,6 +7,7 @@ import { LoopbackMcpServer } from "./adapters/mcp-http.mts";
 import { AdminSocketServer, InMemoryBotRegistry } from "./adapters/admin-socket.mts";
 import { CdpRelay } from "./adapters/cdp-relay.mts";
 import { PwExecutor } from "./adapters/pw-executor.mts";
+import { ScreenRecorder } from "./adapters/screen-recorder.mts";
 
 const DATA_DIR = resolveStateDir();
 const ADMIN_SOCK = resolveAdminSocketPath();
@@ -33,10 +34,11 @@ const wsServer = new ExtensionWsServer({
   mcpSeenAt,
 });
 
-// Option B1: task-scoped loopback CDP relay + playwright-core hands.
+// Option B1: task-scoped loopback CDP relay + playwright-core hands + CDP screencast recorder.
 const relay = new CdpRelay({ wsServer, tasks });
 await relay.listen();
-const hands = new PwExecutor({ tasks, wsServer, relay });
+const recorder = new ScreenRecorder({ dataDir: DATA_DIR });
+const hands = new PwExecutor({ tasks, wsServer, relay, recorder });
 const tools = new ToolExecutor({ tasks, wsServer, devices, store, hands });
 const mcpServer = new LoopbackMcpServer({
   port: MCP_PORT, bots, tools, store, mcpSeenAt,

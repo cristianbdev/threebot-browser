@@ -27,6 +27,7 @@ import { LoopbackMcpServer } from "../bridge/adapters/mcp-http.mts";
 import { InMemoryBotRegistry } from "../bridge/adapters/admin-socket.mts";
 import { CdpRelay } from "../bridge/adapters/cdp-relay.mts";
 import { PwExecutor } from "../bridge/adapters/pw-executor.mts";
+import { ScreenRecorder, findFfmpegBinary } from "../bridge/adapters/screen-recorder.mts";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CHROME = process.env.TB_CHROME_PATH || path.join(os.homedir(), ".cache/ms-playwright/chromium-1259/chrome-linux64/chrome");
@@ -292,7 +293,8 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
   const { port: wsPort } = await wsServer.listen();
   const relay = new CdpRelay({ wsServer, tasks });
   await relay.listen();
-  const hands = new PwExecutor({ tasks, wsServer, relay });
+  const recorder = new ScreenRecorder({ dataDir: tmpDir });
+  const hands = new PwExecutor({ tasks, wsServer, relay, recorder });
   const tools = new ToolExecutor({ tasks, wsServer, devices, store, hands });
   const mcpServer = new LoopbackMcpServer({ port: 0, bots, tools, store, mcpSeenAt, onMcpSeen: () => wsServer.pushMcpSeen() });
   const { port: mcpPort } = await mcpServer.listen();
@@ -349,7 +351,7 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
   const panelTargetId = (await cdp.send("Target.createTarget", { url: `chrome-extension://${extId}/index.html` })).targetId;
   const panelSession = await cdp.attach(panelTargetId);
   await cdp.send("Runtime.enable", {}, panelSession);
-  await waitFor("panel mounted", async () => cdp!.evalValue(panelSession, `!!document.querySelector(".tb-header")`));
+  await waitFor("panel mounted", async () => cdp!.evalValue(panelSession, `!!document.querySelector(".tb-strip")`));
   const evalPanel = (expr: string) => cdp!.evalValue(panelSession, expr);
   const pairResult = await evalPanel(`chrome.runtime.sendMessage({type:"pair",bridgeWssUrl:"ws://127.0.0.1:${wsPort}/ws",code:${JSON.stringify(pairCode)},deviceName:"E2E-Hands"}).catch(e=>({ok:false,error:String(e)}))`);
   assert.equal(pairResult?.ok, true, `pair failed: ${JSON.stringify(pairResult)}`);
@@ -996,6 +998,220 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     assert.equal(afterCross.code, "task_ended");
     await evalPanel(`chrome.tabs.remove(${JSON.stringify(sharedTabId)}).catch(() => {})`);
     console.log("CASE 14 PASS real shared task + 1-to-1 confirmation deny/allow");
+  });
+
+  // ================================================================ 15. v0.5 human control survives reconnect + post-handback snapshot_required
+  await t.test("15. v0.5 control transfer: human_control survives WS drop/reconnect and handBack requires fresh snapshot", async () => {
+    const { task } = await openOwnTask("/snapshot.html?ctrl=1");
+    const snap1 = await snapshot(task);
+    const btnRef = refFor(snap1.ariaTree, "Normal Button");
+
+    // User takes control via the real panel message.
+    const taken = await evalPanel(`chrome.runtime.sendMessage({type:"takeOver", taskId:${JSON.stringify(task)}})`);
+    assert.equal(taken?.ok, true);
+    assert.equal(taken?.state, "human_control");
+    await waitFor("bridge sees human_control", () => tasks.get(task)?.state === "human_control", 3000);
+
+    // Bot action is refused with human_in_control.
+    const blocked1 = errPayload(await act({ task, action: "click", ref: btnRef }), "act while human_control");
+    assert.equal(blocked1.code, "human_in_control");
+
+    // Simulate a sudden network drop (terminate device WS on server) and wait for automatic reconnect.
+    const conn = (wsServer as any).connected.get(deviceId);
+    assert.ok(conn?.ws, "expected connected device socket");
+    conn.ws.terminate();
+    // Even while offline, extension keeps human_control (never masked as paused_offline).
+    await sleep(150);
+    const offlineState = await swState();
+    const offlineTask = offlineState.tasks.find((x: any) => x.taskId === task);
+    assert.equal(offlineTask?.state, "human_control", "human_control must stay intact while offline");
+    assert.equal(tasks.get(task)?.state, "human_control", "bridge keeps human_control while offline");
+
+    // Wait for automatic reconnect and verify human_control STILL holds.
+    await waitFor("extension reconnected", async () => {
+      const s = await swState();
+      return s?.wsState === "connected" && wsServer.isConnected(deviceId) ? s : null;
+    }, 15_000);
+    const afterReconnectState = await swState();
+    assert.equal(afterReconnectState.tasks.find((x: any) => x.taskId === task)?.state, "human_control");
+    assert.equal(tasks.get(task)?.state, "human_control");
+    const blocked2 = errPayload(await act({ task, action: "click", ref: btnRef }), "act after reconnect still human_control");
+    assert.equal(blocked2.code, "human_in_control");
+
+    // User explicitly hands control back.
+    const handed = await evalPanel(`chrome.runtime.sendMessage({type:"handBack", taskId:${JSON.stringify(task)}})`);
+    assert.equal(handed?.ok, true);
+    await waitFor("bridge sees standby after handBack", () => tasks.get(task)?.state === "standby", 3000);
+
+    // First act without a fresh snapshot MUST fail with snapshot_required.
+    const needSnap = errPayload(await act({ task, action: "click", ref: btnRef }), "act right after handBack without snapshot");
+    assert.equal(needSnap.code, "snapshot_required");
+
+    // Taking a fresh snapshot satisfies the invariant and unlocks actions.
+    const snap2 = await snapshot(task);
+    okPayload(await act({ task, action: "click", ref: refFor(snap2.ariaTree, "Normal Button"), snapshotId: snap2.snapshotId }), "click after fresh snapshot");
+    const afterClick = await snapshot(task);
+    assert.match(afterClick.ariaTree, /normal-clicked/);
+    await closeTask(task);
+    console.log("CASE 15 PASS human_control survives reconnect + snapshot_required after handBack");
+  });
+
+  // ================================================================ 16. v0.5 opId idempotency + ambiguous_outcome
+  await t.test("16. v0.5 idempotency: opId deduplicates retries and mid-action disconnect returns ambiguous_outcome", async () => {
+    const { task } = await openOwnTask("/click.html?idem=1");
+    await evalInPage("/click.html?idem=1", `(() => {
+      window.__clickCount = 0;
+      const b = document.getElementById('normal-btn');
+      b.onclick = () => { window.__clickCount++; document.getElementById('normal-out').textContent = 'count:' + window.__clickCount; };
+      return true;
+    })()`);
+    const snap = await snapshot(task);
+    const btnRef = refFor(snap.ariaTree, "Normal Button");
+
+    // Same opId called twice in the same epoch -> executes once, 2nd returns deduplicated: true.
+    const first = okPayload(await act({ task, action: "click", ref: btnRef, snapshotId: snap.snapshotId, opId: "op-click-1" }), "opId first");
+    assert.equal(first.deduplicated, undefined);
+    const second = okPayload(await act({ task, action: "click", ref: btnRef, snapshotId: snap.snapshotId, opId: "op-click-1" }), "opId second");
+    assert.equal(second.deduplicated, true);
+    const count = await evalInPage("/click.html?idem=1", `window.__clickCount`);
+    assert.equal(count, 1, "deduplicated opId must NOT click twice");
+
+    // Mid-action relay teardown while click is in flight -> ambiguous_outcome (retryable: false) + snapshot_required.
+    await evalInPage("/click.html?idem=1", `(() => {
+      const b = document.getElementById('normal-btn');
+      b.disabled = true;
+      return true;
+    })()`);
+    const inflight = act({ task, action: "click", ref: btnRef, timeoutMs: 4000, opId: "op-ambig-1" });
+    await sleep(150);
+    relay.closeTask(task, { notifyExtension: false, reason: "simulated_mid_action_drop" });
+    const ambigRes = await inflight;
+    assert.equal(ambigRes.isError, true);
+    const ambig = parseTool(ambigRes);
+    assert.equal(ambig.code, "ambiguous_outcome", `expected ambiguous_outcome, got ${JSON.stringify(ambig)}`);
+    assert.equal(ambig.retryable, false, "ambiguous_outcome must never be auto-retryable");
+    // Subsequent act without fresh snapshot must be rejected with snapshot_required.
+    const blockedAfterAmbig = errPayload(await act({ task, action: "scroll", deltaY: 100 }), "act after ambiguous without snapshot");
+    assert.equal(blockedAfterAmbig.code, "snapshot_required");
+    await closeTask(task);
+    console.log("CASE 16 PASS opId deduplication + ambiguous_outcome");
+  });
+
+  // ================================================================ 17. v0.5 CDP screencast recording (mybrowser_record)
+  await t.test("17. v0.5 screen recording: CDP screencast produces valid video-only WebM and stops on takeOver/sensitive", { skip: !findFfmpegBinary() }, async () => {
+    const { task } = await openOwnTask("/click.html?rec=1");
+    const snap = await snapshot(task);
+    const started = okPayload(await callTool("mybrowser_record", { task, action: "start", fps: 4, maxDurationSec: 30 }), "record start");
+    assert.equal(started.recording, true);
+    assert.equal(started.audio, false);
+    assert.equal(started.format, "webm");
+
+    // Verify SW exposes recording indicator to the panel.
+    await waitFor("SW exposes active recording", async () => {
+      const s = await swState();
+      return s.tasks.find((x: any) => x.taskId === task)?.recording ?? null;
+    }, 3000);
+
+    // Mutate the page so Chromium compositor emits multiple screencast frames.
+    okPayload(await act({ task, action: "click", ref: refFor(snap.ariaTree, "Normal Button"), snapshotId: snap.snapshotId }), "click during rec");
+    okPayload(await act({ task, action: "scroll", deltaY: 300 }), "scroll during rec");
+    await sleep(600);
+
+    const stopped = okPayload(await callTool("mybrowser_record", { task, action: "stop" }), "record stop");
+    assert.equal(stopped.audio, false);
+    assert.equal(stopped.format, "webm");
+    assert.ok(typeof stopped.path === "string" && fs.existsSync(stopped.path), `expected webm file on disk: ${JSON.stringify(stopped)}`);
+    assert.ok(stopped.frames > 0, `expected >0 frames: ${JSON.stringify(stopped)}`);
+    assert.ok(stopped.bytes > 100, `expected non-empty webm: ${JSON.stringify(stopped)}`);
+    // Verify genuine WebM/EBML magic header (0x1A 0x45 0xDF 0xA3).
+    const header = fs.readFileSync(stopped.path).subarray(0, 4);
+    assert.deepEqual([...header], [0x1a, 0x45, 0xdf, 0xa3], "recording must be a valid WebM/EBML container");
+
+    // Starting a 2nd recording and taking human control must stop the recording immediately.
+    okPayload(await callTool("mybrowser_record", { task, action: "start", fps: 4, maxDurationSec: 30 }), "record start 2");
+    await evalPanel(`chrome.runtime.sendMessage({type:"takeOver", taskId:${JSON.stringify(task)}})`);
+    await waitFor("recording cleared on takeOver", async () => {
+      const s = await swState();
+      return s.tasks.find((x: any) => x.taskId === task)?.recording === null;
+    }, 3000);
+    // User ends the human-controlled task cleanly via stopTask.
+    await evalPanel(`chrome.runtime.sendMessage({type:"stopTask", taskId:${JSON.stringify(task)}})`);
+    await waitFor("task ended after stopTask", async () => (await swState()).tasks.length === 0, 4000);
+    console.log("CASE 17 PASS CDP screencast WebM recording + instant stop on takeOver");
+  });
+
+  // ================================================================ 18. v0.5 panel strip UI states & WCAG 2.2 accessibility
+  await t.test("18. v0.5 panel UI: Spanish states, no duplicate ..., singular/plural stop, human_control & live region", async () => {
+    // Base panel structure: gear button (no "..."), WCAG status region, zero English jargon.
+    const baseUi = await evalPanel(`(() => {
+      const strip = document.querySelector(".tb-strip");
+      const gear = document.querySelector('button[aria-label="Ajustes del navegador"]');
+      const dots = [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "···");
+      const live = document.querySelector('[role="status"][aria-live="polite"]');
+      return {
+        hasStrip: Boolean(strip),
+        hasGear: Boolean(gear),
+        hasDots: Boolean(dots),
+        hasLive: Boolean(live),
+        text: strip?.textContent || "",
+      };
+    })()`);
+    assert.equal(baseUi.hasStrip, true);
+    assert.equal(baseUi.hasGear, true, "extension settings must use Ajustes del navegador icon button");
+    assert.equal(baseUi.hasDots, false, "duplicate ··· button must be gone");
+    assert.equal(baseUi.hasLive, true, "WCAG 2.2 role=status polite live region must exist");
+    assert.equal(/Stop all|Bridge conectado|\bactive\b/.test(baseUi.text), false, `English/jargon leaked: ${baseUi.text}`);
+
+    // Open 1 task: shows "Tomar control" + "Detener tarea" (NOT "Detener todo").
+    const { task: t1 } = await openOwnTask("/page1.html?ui=1");
+    await snapshot(t1);
+    const oneTaskUi = await waitFor("panel shows 1 task", async () => {
+      const info = await evalPanel(`(() => {
+        const strip = document.querySelector(".tb-strip");
+        const buttons = [...(strip?.querySelectorAll("button") || [])].map((b) => b.textContent?.trim());
+        return { text: strip?.textContent || "", buttons };
+      })()`);
+      return info.buttons.includes("Detener tarea") ? info : null;
+    }, 4000);
+    assert.ok(oneTaskUi.buttons.includes("Tomar control"), `expected Tomar control: ${JSON.stringify(oneTaskUi.buttons)}`);
+    assert.ok(oneTaskUi.buttons.includes("Detener tarea"));
+    assert.equal(oneTaskUi.buttons.some((b: string) => /Detener todo/i.test(b)), false, "singular task must not show Detener todo");
+    assert.match(oneTaskUi.text, /1 pestaña/);
+
+    // Take human control -> shows "Tú tienes el control" + "Devolver control".
+    await evalPanel(`chrome.runtime.sendMessage({type:"takeOver", taskId:${JSON.stringify(t1)}})`);
+    const humanUi = await waitFor("panel shows human_control", async () => {
+      const info = await evalPanel(`(() => {
+        const strip = document.querySelector(".tb-strip");
+        const buttons = [...(strip?.querySelectorAll("button") || [])].map((b) => b.textContent?.trim());
+        const liveText = document.querySelector('[role="status"][aria-live="polite"]')?.textContent || "";
+        return { text: strip?.textContent || "", buttons, liveText };
+      })()`);
+      return info.text.includes("Tú tienes el control") ? info : null;
+    }, 4000);
+    assert.ok(humanUi.buttons.includes("Devolver control"));
+
+    // Open a 2nd task -> mixed states ("2 tareas · 2 pestañas · estados distintos") + "Detener todo (2)".
+    const { task: t2 } = await openOwnTask("/page2.html?ui=2");
+    await snapshot(t2);
+    const twoTaskUi = await waitFor("panel shows 2 tasks mixed states", async () => {
+      const info = await evalPanel(`(() => {
+        const strip = document.querySelector(".tb-strip");
+        const buttons = [...(strip?.querySelectorAll("button") || [])].map((b) => b.textContent?.trim());
+        return { text: strip?.textContent || "", buttons };
+      })()`);
+      return info.text.includes("2 tareas") ? info : null;
+    }, 4000);
+    assert.match(twoTaskUi.text, /2 tareas · 2 pestañas/);
+    assert.match(twoTaskUi.text, /estados distintos/);
+    assert.ok(twoTaskUi.buttons.some((b: string) => b.includes("Detener todo")));
+
+    await evalPanel(`chrome.runtime.sendMessage({type:"stopAll"})`);
+    await waitFor("all tasks cleared in panel", async () => {
+      const s = await swState();
+      return s.tasks.length === 0;
+    }, 5000);
+    console.log("CASE 18 PASS panel UI states & WCAG 2.2 checks");
   });
 
   // ---------------------------------------------------------------- timing summary (p50)

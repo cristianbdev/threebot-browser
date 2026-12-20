@@ -21,6 +21,13 @@ export const MAX_AVATAR_DEF_BYTES = 64 * 1024;
 export const MAX_SNAPSHOT_BYTES = 40 * 1024;
 /** Hard cap for a single screenshot image returned by mybrowser_screenshot (B1). */
 export const MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024;
+/** CDP screencast recording bounds (video only, no audio). */
+export const RECORD_DEFAULT_FPS = 4;
+export const RECORD_MAX_FPS = 8;
+export const RECORD_DEFAULT_DURATION_SEC = 60;
+export const RECORD_MAX_DURATION_SEC = 180;
+export const RECORD_MAX_FRAMES = 900;
+export const RECORD_MAX_BYTES = 25 * 1024 * 1024; // 25 MiB output cap
 /** Root auto-attach uses a task-owned virtual target session per tab. */
 export const VIRTUAL_TAB_SESSION_PREFIX = "tb-tab-";
 /** Synthetic browserContextId announced on task-owned tabs so Playwright accepts them. */
@@ -63,6 +70,11 @@ export type BridgeErrorCode =
   | "sensitive_domain"
   | "sensitive_field"
   | "stale_ref"
+  | "snapshot_required"
+  | "ambiguous_outcome"
+  | "duplicate_operation"
+  | "recording_active"
+  | "recording_unavailable"
   | "debugger_unavailable"
   | "timeout"
   | "aborted_by_human"
@@ -137,10 +149,11 @@ export interface TaskSummary {
 export const MESSAGE_TYPES = [
   "hello", "welcome", "paired", "ping", "pong",
   "device.bots",
-  "task.create", "task.createShared", "task.sharedCreated", "task.update", "task",
+  "task.create", "task.createShared", "task.sharedCreated", "task.update", "task.updateAck", "task",
   "cmd", "result",
   "confirm.request", "confirm.result",
   "cdp.send", "cdp.result", "cdp.event", "cdp.detach",
+  "record.frame", "record.stopped",
 ] as const;
 export type MessageType = (typeof MESSAGE_TYPES)[number];
 const MESSAGE_TYPE_SET = new Set<string>(MESSAGE_TYPES);

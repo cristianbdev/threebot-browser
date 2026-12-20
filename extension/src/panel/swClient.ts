@@ -2,6 +2,14 @@
 // questions use runtime.sendMessage. The chat relay is gone (Embed v3): the panel
 // embeds the real Threebot UI instead of speaking chat itself.
 
+export interface SwTaskRecording {
+  recordingId: string;
+  tabId: number;
+  startedAt: number;
+  maxDurationMs: number;
+  stopping?: boolean;
+}
+
 export interface SwTask {
   taskId: string;
   botSlug: string;
@@ -13,6 +21,8 @@ export interface SwTask {
   endReason: string | null;
   tabs: Array<{ tabId: number; origin: string; host: string; titleUntrusted: string }>;
   titleHint?: string;
+  stopping?: boolean;
+  recording?: SwTaskRecording | null;
 }
 
 export interface SwState {

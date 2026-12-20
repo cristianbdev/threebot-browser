@@ -1,16 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { INITIAL_STATE, SwClient, type SwState } from "./swClient";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { INITIAL_STATE, SwClient, type SwState, type SwTask } from "./swClient";
 import {
   EMBED_PROTOCOL_VERSION,
   originOf,
   parseThreebotMessage,
   postToThreebot,
+  type EmbedTheme,
   type ThreebotContext,
 } from "./embedBridge";
 
-// Embed v3 panel shell (ADR-0003): a ~32px header, a collapsible task strip, and the
-// real Threebot UI in an iframe. The iframe only ever *asks* (share); enablement,
-// the active tab, confirmations and Stop live here and in the SW, outside the iframe.
+// Side Panel shell v0.5.0: theme-synced with Threebot chat, 1-row quiet strip at rest,
+// 2-row flexible control bar during tasks, simultaneous recording indicator (video-only),
+// inline diagnosis/settings drawer (no duplicate `...` colliding with Threebot header),
+// and dedicated WCAG 2.2 status-message live region without stealing focus.
 
 interface EmbedStatus {
   dnrReady: boolean;
@@ -18,6 +20,8 @@ interface EmbedStatus {
   panelTabId: number | null;
   compatAllTabs: boolean;
 }
+
+const LAST_THEME_STORAGE_KEY = "tbLastEmbedTheme";
 
 function randomVerificationCode(): string {
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -30,21 +34,137 @@ function parseDomainLines(text: string): string[] {
   return text.split(/[\n,]+/).map((s) => s.trim().toLowerCase()).filter(Boolean).slice(0, 200);
 }
 
-function mcpDiagnosis(context: ThreebotContext | null, mcpSeenAt: Record<string, number>): { text: string; ok: boolean } {
+function formatDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return `${min}:${String(sec).padStart(2, "0")}`;
+}
+
+function plural(n: number, one: string, many: string): string {
+  return n === 1 ? `1 ${one}` : `${n} ${many}`;
+}
+
+function mcpDiagnosis(context: ThreebotContext | null, mcpSeenAt: Record<string, number>): { text: string; shortReason: string; ok: boolean } {
   const slug = context?.bot?.slug ?? "";
   const name = context?.bot?.name ?? "este Bot";
   const seenAt = slug ? mcpSeenAt[slug] : undefined;
   switch (context?.mcp ?? "unknown") {
     case "registered":
       return seenAt
-        ? { text: `mybrowser registrado para ${name} y visto por el bridge (última sesión ${new Date(seenAt).toLocaleTimeString()}).`, ok: true }
-        : { text: `mybrowser registrado para ${name}, pero el bridge aún no lo ha visto: inicia una sesión nueva (Start fresh) si ${name} no ve las herramientas.`, ok: false };
+        ? {
+            text: `mybrowser registrado para ${name} y confirmado en esta sesión (última actividad ${new Date(seenAt).toLocaleTimeString()}).`,
+            shortReason: "",
+            ok: true,
+          }
+        : {
+            text: `mybrowser está registrado para ${name}, pero esta sesión aún no lo ha usado. Inicia un hilo fresco si no ve las herramientas.`,
+            shortReason: "falta sesión fresca",
+            ok: false,
+          };
     case "disabled":
-      return { text: `mybrowser está registrado para ${name} pero desactivado. Actívalo en Ajustes → Apps de ${name}.`, ok: false };
+      return {
+        text: `mybrowser está registrado para ${name} pero desactivado. Actívalo en Ajustes → Apps de ${name}.`,
+        shortReason: "herramienta desactivada",
+        ok: false,
+      };
     case "missing":
-      return { text: `mybrowser no está registrado para ${name}. Regístralo manualmente (ver README) y nunca lo registramos por ti.`, ok: false };
+      return {
+        text: `mybrowser no está registrado para ${name}. Regístralo manualmente en el servidor (ver README).`,
+        shortReason: "falta registrar herramienta",
+        ok: false,
+      };
     default:
-      return { text: `No se pudo comprobar el registro de mybrowser para ${name} (T3 sin tools.list).`, ok: false };
+      return {
+        text: `No se pudo comprobar si ${name} tiene mybrowser en esta sesión.`,
+        shortReason: "sin confirmar en esta sesión",
+        ok: false,
+      };
+  }
+}
+
+type VisualTone = "neutral" | "ready" | "working" | "human" | "warning" | "stopping";
+
+function StatusIcon({ tone }: { tone: VisualTone }) {
+  switch (tone) {
+    case "ready":
+      return (
+        <svg className="tb-icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M3.2 8.4 6.5 11.7 12.8 4.8" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+    case "working":
+      return (
+        <svg className="tb-icon tb-icon-pulse" viewBox="0 0 16 16" aria-hidden="true">
+          <circle cx="8" cy="8" r="5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeDasharray="18 8" />
+          <circle cx="8" cy="8" r="2" fill="currentColor" />
+        </svg>
+      );
+    case "human":
+      return (
+        <svg className="tb-icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M5.5 8V4.2a.8.8 0 0 1 1.6 0V7m0-3.5a.8.8 0 0 1 1.6 0V7m0-2.8a.8.8 0 0 1 1.6 0V7.5m0-1.8a.8.8 0 0 1 1.6 0v3.8a4 4 0 0 1-4 4H7a3.5 3.5 0 0 1-3.1-1.9L2.6 9.1a.9.9 0 0 1 1.4-1l1.5 1.2V8Z" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+    case "warning":
+      return (
+        <svg className="tb-icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M8 2.4 14 13H2L8 2.4Z" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
+          <path d="M8 6.2v3.3M8 11.3v.4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+        </svg>
+      );
+    case "stopping":
+      return (
+        <svg className="tb-icon" viewBox="0 0 16 16" aria-hidden="true">
+          <rect x="4" y="4" width="8" height="8" rx="1.5" fill="none" stroke="currentColor" strokeWidth="1.7" />
+        </svg>
+      );
+    default:
+      return (
+        <svg className="tb-icon" viewBox="0 0 16 16" aria-hidden="true">
+          <circle cx="8" cy="8" r="5" fill="none" stroke="currentColor" strokeWidth="1.6" />
+          <path d="M8 5.4v2.9l2 1.2" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+        </svg>
+      );
+  }
+}
+
+function SettingsIcon() {
+  return (
+    <svg className="tb-icon" viewBox="0 0 16 16" aria-hidden="true">
+      <path d="M2.5 4.5h7M12 4.5h1.5M2.5 8h2M7 8h6.5M2.5 11.5h5M10 11.5h3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+      <circle cx="10.75" cy="4.5" r="1.4" fill="none" stroke="currentColor" strokeWidth="1.4" />
+      <circle cx="5.75" cy="8" r="1.4" fill="none" stroke="currentColor" strokeWidth="1.4" />
+      <circle cx="8.75" cy="11.5" r="1.4" fill="none" stroke="currentColor" strokeWidth="1.4" />
+    </svg>
+  );
+}
+
+function ChevronIcon({ open }: { open: boolean }) {
+  return (
+    <svg className={`tb-chevron ${open ? "tb-chevron-open" : ""}`} viewBox="0 0 16 16" aria-hidden="true">
+      <path d="M4.5 6.2 8 9.8l3.5-3.6" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function RecIcon() {
+  return (
+    <svg className="tb-icon tb-icon-rec" viewBox="0 0 16 16" aria-hidden="true">
+      <circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
+      <circle cx="8" cy="8" r="2.7" fill="currentColor" />
+    </svg>
+  );
+}
+
+function taskStateLabel(task: SwTask): string {
+  if (task.stopping) return "Deteniendo…";
+  switch (task.state) {
+    case "active": return "trabajando";
+    case "standby": return "en espera";
+    case "human_control": return "tú tienes el control";
+    case "paused_offline": return "sin conexión";
+    default: return "finalizada";
   }
 }
 
@@ -54,45 +174,67 @@ export function App() {
   const client = clientRef.current;
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const contextRef = useRef<ThreebotContext | null>(null);
+  const settingsBtnRef = useRef<HTMLButtonElement | null>(null);
+  const settingsDrawerRef = useRef<HTMLElement | null>(null);
 
   const [sw, setSw] = useState<SwState>(INITIAL_STATE);
   const [frameKey, setFrameKey] = useState(0);
   const [context, setContext] = useState<ThreebotContext | null>(null);
+  const [cachedTheme, setCachedTheme] = useState<EmbedTheme | null>(null);
   const [embedStatus, setEmbedStatus] = useState<EmbedStatus | null>(null);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [tasksOpen, setTasksOpen] = useState(true);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [detailOpen, setDetailOpen] = useState(false);
+  const [pairFormOpen, setPairFormOpen] = useState(false);
   const [pairUrl, setPairUrl] = useState(INITIAL_STATE.bridgeWssUrl);
   const [pairCode, setPairCode] = useState("");
   const [pairError, setPairError] = useState<string | null>(null);
   const [botInput, setBotInput] = useState("");
-  // ARGUS-06: the 4-char verification code shown here so the user can cross-check it
-  // against the Threebot approval tab before clicking Allow there.
   const [approvingCode, setApprovingCode] = useState<string | null>(null);
   const [blockedText, setBlockedText] = useState("");
   const [sensitiveText, setSensitiveText] = useState("");
   const [compatText, setCompatText] = useState(false);
+  const [localStoppingIds, setLocalStoppingIds] = useState<Record<string, boolean>>({});
+  const [localStoppingAll, setLocalStoppingAll] = useState(false);
+  const [localStoppingRecIds, setLocalStoppingRecIds] = useState<Record<string, boolean>>({});
+  const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+  const [statusAnnouncement, setStatusAnnouncement] = useState("");
+  const [nowTick, setNowTick] = useState(() => Date.now());
 
   const threebotOrigin = useMemo(() => originOf(sw.threebotUrl), [sw.threebotUrl]);
-  const iframeSrc = useMemo(() => {
-    if (!threebotOrigin) return "";
-    return `${threebotOrigin}/?embed=sidepanel`;
-  }, [threebotOrigin]);
-  // Never point the iframe at Threebot until the SW has confirmed the DNR rule for
-  // an approved device. Before approval the assistant owns the panel; loading the
-  // iframe earlier would only produce a login/error document (and, with the strict
-  // per-origin frame-ancestors policy, a blocked navigation).
+  const iframeSrc = useMemo(() => (threebotOrigin ? `${threebotOrigin}/?embed=sidepanel` : ""), [threebotOrigin]);
   const iframeAllowed = Boolean(sw.threebotPaired && embedStatus?.dnrReady);
 
   useEffect(() => { contextRef.current = context; }, [context]);
 
-  // Clear the verification code as soon as approval lands (or pairing is forgotten).
+  // Restore last synced Threebot theme immediately on panel mount to avoid light/dark flash.
+  useEffect(() => {
+    try {
+      chrome.storage?.local?.get(LAST_THEME_STORAGE_KEY).then((res) => {
+        const stored = res?.[LAST_THEME_STORAGE_KEY];
+        if (stored && typeof stored === "object" && typeof (stored as EmbedTheme).dark === "boolean") {
+          setCachedTheme(stored as EmbedTheme);
+        }
+      }).catch(() => {});
+    } catch { /* non-extension context */ }
+  }, []);
+
+  useEffect(() => {
+    if (!context?.theme) return;
+    setCachedTheme(context.theme);
+    try {
+      chrome.storage?.local?.set({ [LAST_THEME_STORAGE_KEY]: context.theme }).catch(() => {});
+    } catch { /* ignore */ }
+  }, [context?.theme]);
+
   useEffect(() => {
     if (sw.threebotPaired) setApprovingCode(null);
   }, [sw.threebotPaired]);
 
-  // When approval lands (credential + DNR ready), load/reload the iframe exactly once
-  // per pairing. (The previous prev-paired check raced embedStatus arrival and could
-  // skip the reload, leaving the pre-approval error document in place forever.)
+  useEffect(() => {
+    if (sw.paired && sw.wsState === "connected") setPairFormOpen(false);
+  }, [sw.paired, sw.wsState]);
+
+  // Load/reload the iframe exactly once when approval + DNR become ready.
   const bumpedForPairRef = useRef(false);
   useEffect(() => {
     if (!sw.threebotPaired) { bumpedForPairRef.current = false; return; }
@@ -116,11 +258,44 @@ export function App() {
     setBlockedText(sw.blockedDomains.join("\n"));
     setSensitiveText(sw.sensitiveDomains.join("\n"));
     setCompatText(sw.compatAllTabs);
-    // Settings fields mirror SW state until the user edits; re-runs only on state changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sw.blockedDomains.join(","), sw.sensitiveDomains.join(","), sw.compatAllTabs]);
 
-  // Surface registration (D5) + DNR status, once per SW state change that matters.
+  // Clear local optimistic stopping flags once tasks disappear from SW state.
+  useEffect(() => {
+    const liveIds = new Set(sw.tasks.map((t) => t.taskId));
+    setLocalStoppingIds((prev) => {
+      const next: Record<string, boolean> = {};
+      let changed = false;
+      for (const [id, v] of Object.entries(prev)) {
+        if (v && liveIds.has(id)) next[id] = true;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+    if (sw.tasks.length === 0) setLocalStoppingAll(false);
+    const liveRecIds = new Set(sw.tasks.filter((t) => t.recording).map((t) => t.taskId));
+    setLocalStoppingRecIds((prev) => {
+      const next: Record<string, boolean> = {};
+      let changed = false;
+      for (const [id, v] of Object.entries(prev)) {
+        if (v && liveRecIds.has(id)) next[id] = true;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [sw.tasks]);
+
+  // Live timer ONLY while recording (never inside aria-live).
+  const activeRecordingTask = useMemo(() => sw.tasks.find((t) => Boolean(t.recording)) ?? null, [sw.tasks]);
+  useEffect(() => {
+    if (!activeRecordingTask?.recording) return;
+    setNowTick(Date.now());
+    const id = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [activeRecordingTask?.recording?.recordingId]);
+
+  // Surface registration (D5) + DNR status.
   useEffect(() => {
     let live = true;
     void (async () => {
@@ -131,7 +306,7 @@ export function App() {
         } else {
           await client.request({ type: "registerPanelSurface", surface: "sidePanel" });
         }
-      } catch { /* SW will retry on the next state */ }
+      } catch { /* SW retries */ }
       try {
         const status = await client.request<EmbedStatus & { ok: boolean }>({ type: "getEmbedStatus" });
         if (live && status?.ok) setEmbedStatus(status);
@@ -139,6 +314,20 @@ export function App() {
     })();
     return () => { live = false; };
   }, [client, sw.threebotPaired, sw.compatAllTabs, sw.panelTabId]);
+
+  // Keyboard Esc closes inline settings drawer and returns focus cleanly to trigger button.
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setSettingsOpen(false);
+        settingsBtnRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [settingsOpen]);
 
   const swRef = useRef(sw);
   useEffect(() => { swRef.current = sw; }, [sw]);
@@ -182,7 +371,6 @@ export function App() {
     });
   }, [threebotOrigin]);
 
-  // Inbound iframe messages: exact source + exact origin, closed schema (embedBridge).
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       const iframe = iframeRef.current;
@@ -194,7 +382,7 @@ export function App() {
         postActiveTab();
         postTasks();
       } else if (msg.type === "threebot:context") {
-        setContext({ bot: msg.bot, threadId: msg.threadId, mcp: msg.mcp });
+        setContext({ bot: msg.bot, threadId: msg.threadId, mcp: msg.mcp, ...(msg.theme ? { theme: msg.theme } : {}) });
       } else if (msg.type === "threebot:share-request") {
         void (async () => {
           const gesture = (navigator as Navigator & { userActivation?: { isActive: boolean } }).userActivation?.isActive === true;
@@ -222,7 +410,6 @@ export function App() {
     return () => window.removeEventListener("message", onMessage);
   }, [client, threebotOrigin, postActiveTab, postTasks]);
 
-  // Keep the iframe informed: active tab polls, bot/bridge changes, task list mirrors.
   useEffect(() => {
     if (!sw.threebotPaired && !embedStatus) return;
     void postActiveTab();
@@ -263,10 +450,14 @@ export function App() {
         type: "pair", bridgeWssUrl: pairUrl.trim(), code: pairCode.trim(),
         deviceName: sw.deviceName || "Brave-Lenovo",
       });
-      if (!res?.ok) setPairError(res?.error || "No se pudo vincular.");
-      else setPairCode("");
+      if (!res?.ok) setPairError(res?.error || "No se pudo vincular el navegador con el servidor.");
+      else {
+        setPairCode("");
+        setPairFormOpen(false);
+        setStatusAnnouncement("Navegador vinculado con el servidor.");
+      }
     } catch {
-      setPairError("No se pudo vincular.");
+      setPairError("No se pudo vincular el navegador con el servidor.");
     }
   };
 
@@ -282,81 +473,637 @@ export function App() {
       sensitiveDomains: parseDomainLines(sensitiveText),
       compatAllTabs: compatText,
     }).catch(() => {});
+    setStatusAnnouncement("Ajustes del navegador guardados.");
   };
 
+  const handleStopTask = async (taskId: string) => {
+    if (localStoppingIds[taskId]) return;
+    setActionFeedback(null);
+    setLocalStoppingIds((prev) => ({ ...prev, [taskId]: true }));
+    setStatusAnnouncement("Deteniendo tarea…");
+    try {
+      const res = await client.request<any>({ type: "stopTask", taskId });
+      if (!res?.ok) {
+        setLocalStoppingIds((prev) => { const n = { ...prev }; delete n[taskId]; return n; });
+        setActionFeedback("No se pudo confirmar el cierre de la tarea. Reintenta.");
+        setStatusAnnouncement("No se pudo detener la tarea.");
+      } else {
+        setStatusAnnouncement("Tarea detenida.");
+      }
+    } catch {
+      setLocalStoppingIds((prev) => { const n = { ...prev }; delete n[taskId]; return n; });
+      setActionFeedback("Error al detener la tarea. Reintenta.");
+      setStatusAnnouncement("No se pudo detener la tarea.");
+    }
+  };
+
+  const handleStopAll = async () => {
+    if (localStoppingAll) return;
+    setActionFeedback(null);
+    setLocalStoppingAll(true);
+    setStatusAnnouncement("Deteniendo todas las tareas…");
+    try {
+      await client.request({ type: "stopAll" });
+      setStatusAnnouncement("Todas las tareas fueron detenidas.");
+    } catch {
+      setLocalStoppingAll(false);
+      setActionFeedback("No se pudieron detener todas las tareas. Reintenta.");
+    }
+  };
+
+  const handleTakeOver = async (taskId: string) => {
+    setActionFeedback(null);
+    try {
+      await client.request({ type: "takeOver", taskId });
+      setStatusAnnouncement("Tú tienes el control de la tarea.");
+    } catch {
+      setActionFeedback("No se pudo tomar el control. Reintenta.");
+    }
+  };
+
+  const handleHandBack = async (taskId: string) => {
+    setActionFeedback(null);
+    try {
+      await client.request({ type: "handBack", taskId });
+      setStatusAnnouncement("Control devuelto al asistente.");
+    } catch {
+      setActionFeedback("No se pudo devolver el control. Reintenta.");
+    }
+  };
+
+  const handleStopRecording = async (taskId: string) => {
+    if (localStoppingRecIds[taskId]) return;
+    setLocalStoppingRecIds((prev) => ({ ...prev, [taskId]: true }));
+    setStatusAnnouncement("Deteniendo grabación…");
+    try {
+      await client.request({ type: "stopRecording", taskId });
+      setStatusAnnouncement("Grabación detenida.");
+    } catch {
+      setLocalStoppingRecIds((prev) => { const n = { ...prev }; delete n[taskId]; return n; });
+      setActionFeedback("No se pudo detener la grabación. Reintenta.");
+    }
+  };
+
+  const handleRetryConnection = async () => {
+    setActionFeedback(null);
+    await client.request({ type: "retryConnection" }).catch(() => {});
+  };
+
+  // ---------------------------------------------------------------- derived state (strict separation of connection, permission, task & recording)
+
   const diagMcp = mcpDiagnosis(context, sw.mcpSeenAt);
-  const bridgeText = sw.wsState === "connected" ? "Bridge conectado"
-    : sw.wsState === "revoked" ? "Bridge: dispositivo revocado"
-    : !sw.paired ? "Bridge sin emparejar"
-    : `Bridge ${sw.wsState}`;
-  const needsAssistant = !sw.threebotPaired || !sw.paired;
+  const currentBotName = context?.bot?.name ?? null;
+  const currentBotSlug = context?.bot?.slug ?? "";
+  const currentBotEnabled = Boolean(currentBotSlug && sw.enabledBots.includes(currentBotSlug));
+  const serverConnected = sw.paired && sw.wsState === "connected";
+  const serverRevoked = sw.wsState === "revoked";
+  const serverReconnecting = sw.paired && (sw.wsState === "reconnecting" || sw.wsState === "connecting");
+  const serverUnavailable = sw.paired && !serverConnected && !serverReconnecting;
+
+  // All 3+1 conditions must be confirmed simultaneously before promising that the bot can use the browser.
+  const canBotUseBrowser = Boolean(
+    sw.threebotPaired && serverConnected && context !== null && currentBotEnabled && diagMcp.ok,
+  );
+
+  const liveTasks = sw.tasks;
+  const taskCount = liveTasks.length;
+  const totalTabs = liveTasks.reduce((sum, t) => sum + Math.max(1, t.tabs.length), 0);
+  const singleTask = taskCount === 1 ? liveTasks[0]! : null;
+
+  const isTaskStopping = (t: SwTask) => Boolean(t.stopping || localStoppingIds[t.taskId] || localStoppingAll);
+  const effectiveStates = new Set(liveTasks.map((t) => (isTaskStopping(t) ? "stopping" : t.state)));
+  const hasMixedStates = taskCount > 1 && effectiveStates.size > 1;
+  const anyHumanControl = liveTasks.some((t) => t.state === "human_control");
+
+  let stripTone: VisualTone = "neutral";
+  let stripHeadline = "";
+  let stripSubnote: string | null = null;
+
+  if (taskCount > 0) {
+    if (singleTask) {
+      const botLabel = context?.bot?.slug === singleTask.botSlug && currentBotName ? currentBotName : singleTask.botSlug;
+      const tabLabel = plural(Math.max(1, singleTask.tabs.length), "pestaña", "pestañas");
+      if (isTaskStopping(singleTask)) {
+        stripTone = "stopping";
+        stripHeadline = "Deteniendo…";
+      } else if (singleTask.state === "human_control") {
+        stripTone = "human";
+        stripHeadline = `Tú tienes el control · ${tabLabel}`;
+        if (!serverConnected) stripSubnote = "Sin conexión con el servidor; mantienes el control.";
+      } else if (singleTask.state === "active") {
+        stripTone = "working";
+        stripHeadline = `${botLabel} está trabajando · ${tabLabel}`;
+      } else if (singleTask.state === "paused_offline") {
+        stripTone = "warning";
+        stripHeadline = serverReconnecting
+          ? `Tarea en pausa · reconectando (${tabLabel})`
+          : `Tarea en pausa · sin conexión (${tabLabel})`;
+      } else {
+        stripTone = "neutral";
+        stripHeadline = `La tarea está en espera · ${tabLabel}`;
+      }
+    } else {
+      const counts = `${plural(taskCount, "tarea", "tareas")} · ${plural(totalTabs, "pestaña", "pestañas")}`;
+      if (localStoppingAll || liveTasks.every((t) => isTaskStopping(t))) {
+        stripTone = "stopping";
+        stripHeadline = "Deteniendo…";
+      } else if (hasMixedStates) {
+        stripTone = anyHumanControl ? "human" : "working";
+        stripHeadline = `${counts} · estados distintos`;
+      } else if (effectiveStates.has("human_control")) {
+        stripTone = "human";
+        stripHeadline = `Tú tienes el control · ${counts}`;
+      } else if (effectiveStates.has("active")) {
+        stripTone = "working";
+        stripHeadline = `Trabajando · ${counts}`;
+      } else if (effectiveStates.has("paused_offline")) {
+        stripTone = "warning";
+        stripHeadline = `En pausa · sin conexión · ${counts}`;
+      } else {
+        stripTone = "neutral";
+        stripHeadline = `En espera · ${counts}`;
+      }
+    }
+  } else if (!sw.threebotPaired) {
+    stripTone = "warning";
+    stripHeadline = "Autoriza este navegador en Threebot";
+  } else if (!sw.paired) {
+    stripTone = "warning";
+    stripHeadline = "Puedes chatear · Falta vincular el navegador con el servidor";
+  } else if (serverRevoked) {
+    stripTone = "warning";
+    stripHeadline = "Puedes chatear · Este navegador fue revocado";
+  } else if (serverReconnecting) {
+    stripTone = "neutral";
+    stripHeadline = "Puedes chatear · Reconectando el control del navegador…";
+  } else if (serverUnavailable) {
+    stripTone = "warning";
+    stripHeadline = "Puedes chatear · El control del navegador no está disponible";
+  } else if (context === null) {
+    stripTone = "neutral";
+    stripHeadline = "Comprobando disponibilidad…";
+  } else if (canBotUseBrowser && currentBotName) {
+    stripTone = "ready";
+    stripHeadline = `${currentBotName} puede usar el navegador`;
+  } else {
+    stripTone = "warning";
+    const who = currentBotName ?? "Este asistente";
+    stripHeadline = `Navegador conectado · ${who} aún no puede usarlo`;
+    stripSubnote = !currentBotEnabled
+      ? "Habilítalo en este navegador para darle acceso."
+      : diagMcp.shortReason
+        ? `Motivo: ${diagMcp.shortReason}.`
+        : null;
+  }
+
+  // Announce meaningful transitions to screen readers once (never flapping reconnects or timer ticks).
+  const prevHeadlineRef = useRef<string>("");
+  const prevRecordingRef = useRef<string | null>(null);
+  useEffect(() => {
+    const recId = activeRecordingTask?.recording?.recordingId ?? null;
+    if (recId && prevRecordingRef.current !== recId) {
+      setStatusAnnouncement("Grabación iniciada, sin audio.");
+    } else if (!recId && prevRecordingRef.current) {
+      setStatusAnnouncement("Grabación detenida.");
+    }
+    prevRecordingRef.current = recId;
+  }, [activeRecordingTask?.recording?.recordingId]);
+
+  useEffect(() => {
+    const prev = prevHeadlineRef.current;
+    prevHeadlineRef.current = stripHeadline;
+    if (!prev || prev === stripHeadline) return;
+    // Skip noisy intermediate checking/reconnecting flashes.
+    if (/Comprobando|Reconectando/i.test(stripHeadline)) return;
+    setStatusAnnouncement(stripHeadline);
+  }, [stripHeadline]);
+
+  // Theme variables synced from Threebot (or cached from last session); falls back to CSS media query.
+  const effectiveTheme = context?.theme ?? cachedTheme;
+  const rootThemeClass = effectiveTheme ? (effectiveTheme.dark ? "tb-theme-dark" : "tb-theme-light") : "tb-theme-auto";
+  const rootThemeStyle = useMemo<CSSProperties>(() => {
+    if (!effectiveTheme) return {};
+    const vars: Record<string, string> = {};
+    if (effectiveTheme.bg) vars["--tb-bg"] = effectiveTheme.bg;
+    if (effectiveTheme.elevated) vars["--tb-elevated"] = effectiveTheme.elevated;
+    if (effectiveTheme.card) vars["--tb-card"] = effectiveTheme.card;
+    if (effectiveTheme.fg) vars["--tb-fg"] = effectiveTheme.fg;
+    if (effectiveTheme.muted) vars["--tb-muted"] = effectiveTheme.muted;
+    if (effectiveTheme.border) vars["--tb-border"] = effectiveTheme.border;
+    if (effectiveTheme.borderStrong) vars["--tb-border-strong"] = effectiveTheme.borderStrong;
+    if (effectiveTheme.danger) vars["--tb-danger"] = effectiveTheme.danger;
+    if (effectiveTheme.success) vars["--tb-success"] = effectiveTheme.success;
+    return vars as CSSProperties;
+  }, [effectiveTheme]);
+
+  const connectionDiagLabel = serverConnected
+    ? "Conectado al servidor"
+    : serverRevoked
+      ? "Dispositivo revocado"
+      : !sw.paired
+        ? "Sin vincular"
+        : serverReconnecting
+          ? "Reconectando…"
+          : "Sin conexión";
+
+  const showTaskActionRow = taskCount > 0;
+  const showQuickConnectAction =
+    sw.threebotPaired && taskCount === 0 && (
+      !sw.paired
+      || serverRevoked
+      || serverUnavailable
+      || (serverConnected && context !== null && !canBotUseBrowser)
+    );
+
+  const recording = activeRecordingTask?.recording ?? null;
+  const recordingStopping = Boolean(
+    activeRecordingTask && (recording?.stopping || localStoppingRecIds[activeRecordingTask.taskId]),
+  );
 
   return (
-    <div className="tb-root">
-      <header className="tb-header">
-        <span className={`tb-dot ${sw.wsState === "connected" ? "tb-dot-on" : ""}`} aria-hidden="true" />
-        <span className="tb-status-text" title={sw.wsError || bridgeText}>
-          {context?.bot?.name ?? "Threebot"} · {bridgeText}
-        </span>
-        <button type="button" className="tb-menu-btn" aria-label="Diagnóstico y ajustes" aria-expanded={menuOpen} onClick={() => setMenuOpen((v) => !v)}>
-          ···
-        </button>
+    <div className={`tb-root ${rootThemeClass}`} style={rootThemeStyle}>
+      {/* Dedicated WCAG 2.2 status-message live region (never moves focus; excludes recording clock). */}
+      <div className="tb-sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {statusAnnouncement}
+      </div>
+
+      {/* Unified top browser status region (1 quiet row at rest; 2 flexible rows during active tasks). */}
+      <header className={`tb-strip tb-tone-${stripTone}`} aria-label="Estado del control del navegador">
+        <div className="tb-strip-row">
+          {taskCount > 0 ? (
+            <button
+              type="button"
+              className="tb-strip-toggle"
+              aria-expanded={detailOpen}
+              aria-controls="tb-task-detail"
+              onClick={() => setDetailOpen((v) => !v)}
+            >
+              <StatusIcon tone={stripTone} />
+              <span className="tb-strip-text">{stripHeadline}</span>
+              <ChevronIcon open={detailOpen} />
+            </button>
+          ) : (
+            <div className="tb-strip-static">
+              <StatusIcon tone={stripTone} />
+              <span className="tb-strip-text">{stripHeadline}</span>
+            </div>
+          )}
+
+          <button
+            ref={settingsBtnRef}
+            type="button"
+            className={`tb-icon-btn ${settingsOpen ? "tb-icon-btn-active" : ""}`}
+            aria-label="Ajustes del navegador"
+            aria-expanded={settingsOpen}
+            aria-controls="tb-settings-panel"
+            title="Ajustes del navegador"
+            onClick={() => setSettingsOpen((v) => !v)}
+          >
+            <SettingsIcon />
+          </button>
+        </div>
+
+        {stripSubnote && (
+          <p className="tb-strip-subnote">{stripSubnote}</p>
+        )}
+
+        {/* Quick next-step action when disconnected, unlinked, or bot not ready (only 1 clear step). */}
+        {showQuickConnectAction && (
+          <div className="tb-action-row">
+            {!sw.paired && (
+              <button type="button" className="tb-btn tb-btn-primary" onClick={() => setPairFormOpen((v) => !v)}>
+                {pairFormOpen ? "Ocultar formulario" : "Vincular navegador"}
+              </button>
+            )}
+            {sw.paired && serverRevoked && (
+              <button type="button" className="tb-btn tb-btn-primary" onClick={() => setPairFormOpen(true)}>
+                Volver a vincular
+              </button>
+            )}
+            {sw.paired && serverUnavailable && !serverRevoked && (
+              <button type="button" className="tb-btn" onClick={() => void handleRetryConnection()}>
+                Reintentar conexión
+              </button>
+            )}
+            {serverConnected && context !== null && !canBotUseBrowser && (
+              currentBotSlug && !currentBotEnabled ? (
+                <button type="button" className="tb-btn tb-btn-primary" onClick={() => void toggleBot(currentBotSlug)}>
+                  Habilitar {currentBotName ?? currentBotSlug}
+                </button>
+              ) : (
+                <button type="button" className="tb-btn" onClick={() => setSettingsOpen(true)}>
+                  Ver diagnóstico
+                </button>
+              )
+            )}
+          </div>
+        )}
+
+        {/* Active task controls (Row 2, flexible wrap at 360-420 px, exact singular/plural wording). */}
+        {showTaskActionRow && (
+          <div className="tb-action-row">
+            {singleTask ? (
+              <>
+                {singleTask.state !== "human_control" ? (
+                  <button
+                    type="button"
+                    className="tb-btn"
+                    aria-disabled={isTaskStopping(singleTask) || undefined}
+                    onClick={() => { if (!isTaskStopping(singleTask)) void handleTakeOver(singleTask.taskId); }}
+                  >
+                    Tomar control
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="tb-btn tb-btn-primary"
+                    aria-disabled={isTaskStopping(singleTask) || undefined}
+                    onClick={() => { if (!isTaskStopping(singleTask)) void handleHandBack(singleTask.taskId); }}
+                  >
+                    Devolver control
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="tb-btn tb-btn-danger"
+                  aria-disabled={isTaskStopping(singleTask) || undefined}
+                  onClick={() => { if (!isTaskStopping(singleTask)) void handleStopTask(singleTask.taskId); }}
+                >
+                  {isTaskStopping(singleTask) ? "Deteniendo…" : "Detener tarea"}
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="tb-btn"
+                  aria-expanded={detailOpen}
+                  aria-controls="tb-task-detail"
+                  onClick={() => setDetailOpen((v) => !v)}
+                >
+                  {detailOpen ? "Ocultar detalle" : "Ver tareas"}
+                </button>
+                <button
+                  type="button"
+                  className="tb-btn tb-btn-danger"
+                  aria-disabled={localStoppingAll || undefined}
+                  onClick={() => { if (!localStoppingAll) void handleStopAll(); }}
+                >
+                  {localStoppingAll ? "Deteniendo…" : `Detener todo (${taskCount})`}
+                </button>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* Simultaneous recording indicator: orthogonal to control state, always visible while recording. */}
+        {activeRecordingTask && recording && (
+          <div className="tb-rec-bar" aria-label="Grabación de pantalla activa">
+            <div className="tb-rec-info">
+              <RecIcon />
+              <span>
+                {recordingStopping ? "Deteniendo grabación…" : "Grabando · sin audio · "}
+                {!recordingStopping && (
+                  <time className="tb-rec-clock">{formatDuration(nowTick - recording.startedAt)}</time>
+                )}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="tb-btn tb-btn-danger"
+              aria-disabled={recordingStopping || undefined}
+              onClick={() => { if (!recordingStopping) void handleStopRecording(activeRecordingTask.taskId); }}
+            >
+              {recordingStopping ? "Deteniendo…" : "Detener grabación"}
+            </button>
+          </div>
+        )}
+
+        {actionFeedback && (
+          <p className="tb-error" role="alert">{actionFeedback}</p>
+        )}
+
+        {/* Expanded per-task detail (sites, tabs, individual actions). */}
+        {taskCount > 0 && detailOpen && (
+          <div id="tb-task-detail" className="tb-detail">
+            {liveTasks.map((task) => {
+              const stopping = isTaskStopping(task);
+              const host = task.tabs[0]?.host || task.lockedOrigin || "Sin sitio";
+              const tabCountLabel = plural(Math.max(1, task.tabs.length), "pestaña", "pestañas");
+              return (
+                <div key={task.taskId} className="tb-detail-card">
+                  <div className="tb-detail-meta">
+                    <span className="tb-detail-title">
+                      {task.botSlug} · {host}
+                    </span>
+                    <span className="tb-detail-sub">
+                      {task.kind === "shared" ? "Pestaña compartida" : "Grupo propio"} · {tabCountLabel} · {taskStateLabel(task)}
+                    </span>
+                    {task.state === "human_control" && (
+                      <span className="tb-detail-note">
+                        El asistente no puede actuar hasta que le devuelvas el control.
+                      </span>
+                    )}
+                    {task.tabs.length > 1 && (
+                      <ul className="tb-detail-tabs">
+                        {task.tabs.map((tb) => (
+                          <li key={tb.tabId}>{tb.host || tb.origin || `Pestaña ${tb.tabId}`}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                  {taskCount > 1 && (
+                    <div className="tb-action-row">
+                      {task.state !== "human_control" ? (
+                        <button
+                          type="button"
+                          className="tb-btn"
+                          aria-disabled={stopping || undefined}
+                          onClick={() => { if (!stopping) void handleTakeOver(task.taskId); }}
+                        >
+                          Tomar control ({host})
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="tb-btn tb-btn-primary"
+                          aria-disabled={stopping || undefined}
+                          onClick={() => { if (!stopping) void handleHandBack(task.taskId); }}
+                        >
+                          Devolver control ({host})
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="tb-btn tb-btn-danger"
+                        aria-disabled={stopping || undefined}
+                        onClick={() => { if (!stopping) void handleStopTask(task.taskId); }}
+                      >
+                        {stopping ? "Deteniendo…" : `Detener (${host})`}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </header>
 
-      {sw.tasks.length > 0 && (
-        <section className="tb-tasks" aria-label="Tareas del navegador">
-          <button type="button" className="tb-tasks-head" onClick={() => setTasksOpen((v) => !v)}>
-            Tareas ({sw.tasks.length}) {tasksOpen ? "▾" : "▸"}
-          </button>
-          <button type="button" className="tb-btn tb-btn-danger" onClick={() => void client.request({ type: "stopAll" }).catch(() => {})}>
-            Stop all
-          </button>
-          {tasksOpen && sw.tasks.map((task) => (
-            <div key={task.taskId} className="tb-task-row">
-              <span className="tb-task-label" title={task.taskId}>
-                {task.botSlug} · {task.tabs[0]?.host || task.lockedOrigin || "—"} · {task.state}
-              </span>
-              {task.state !== "human_control"
-                ? <button type="button" className="tb-btn" onClick={() => void client.request({ type: "takeOver", taskId: task.taskId }).catch(() => {})}>Tomar control</button>
-                : <button type="button" className="tb-btn" onClick={() => void client.request({ type: "handBack", taskId: task.taskId }).catch(() => {})}>Devolver</button>}
-              <button type="button" className="tb-btn" onClick={() => void client.request({ type: "stopTask", taskId: task.taskId }).catch(() => {})}>Stop</button>
-            </div>
-          ))}
+      {/* Step 1 only: Threebot browser authorization card (shown before the iframe can load). */}
+      {!sw.threebotPaired && (
+        <section className="tb-assistant" aria-label="Autorizar navegador en Threebot">
+          <div className="tb-card">
+            <p className="tb-card-title"><strong>Paso 1 · Autorizar este navegador en Threebot</strong></p>
+            <p className="tb-hint">
+              Aprueba este navegador una sola vez. La pestaña de Threebot mostrará un código de 4 caracteres para confirmar que coincide con este panel.
+            </p>
+            {approvingCode && (
+              <p className="tb-code" role="status">
+                Código de verificación: <strong>{approvingCode}</strong> — comprueba que coincide antes de pulsar Permitir.
+              </p>
+            )}
+            <button type="button" className="tb-btn tb-btn-primary" onClick={() => void approveInThreebot()}>
+              Autorizar en Threebot
+            </button>
+          </div>
         </section>
       )}
 
-      {needsAssistant && (
-        <section className="tb-assistant" aria-label="Asistente de emparejamiento">
-          {!sw.threebotPaired && (
-            <div className="tb-card">
-              <p><strong>Paso 1 · Threebot</strong></p>
-              <p className="tb-hint">Aprueba este navegador en Threebot (una sola vez). La pestaña de aprobación muestra un código de 4 caracteres para comprobar que es este panel.</p>
-              {approvingCode && (
-                <p className="tb-code" role="status">
-                  Código de verificación: <strong>{approvingCode}</strong> — confirma que coincide con la pestaña de Threebot antes de pulsar Permitir allí.
-                </p>
-              )}
-              <button type="button" className="tb-btn tb-btn-primary" onClick={() => void approveInThreebot()}>
-                Aprobar en Threebot
-              </button>
-            </div>
-          )}
-          {!sw.paired && (
-            <div className="tb-card">
-              <p><strong>Paso 2 · Bridge</strong></p>
-              <p className="tb-hint">Genera un código en el HP con <code>node bridge/cli.mts pair --ttl 24h</code> y pégalo aquí. El TTL es solo la ventana para canjear el código una vez; después el dispositivo sigue vinculado hasta revocarlo.</p>
-              <label className="tb-field">Bridge WSS
-                <input value={pairUrl} onChange={(e) => setPairUrl(e.target.value)} />
-              </label>
-              <label className="tb-field">Código
-                <input value={pairCode} onChange={(e) => setPairCode(e.target.value)} autoComplete="off" />
-              </label>
-              {pairError && <p className="tb-error" role="alert">{pairError}</p>}
+      {/* Step 2 inline form: only when Threebot is paired AND user needs initial linking (or after explicit revocation). */}
+      {sw.threebotPaired && (!sw.paired || serverRevoked) && pairFormOpen && (
+        <section className="tb-assistant" aria-label="Vincular navegador con el servidor">
+          <div className="tb-card">
+            <p className="tb-card-title"><strong>Vincular navegador con el servidor</strong></p>
+            <p className="tb-hint">
+              Genera un código de un solo uso en el servidor con <code>node bridge/cli.mts pair --ttl 24h</code> y pégalo aquí. La vigencia solo aplica para canjear el código una vez; después el navegador queda vinculado hasta revocarlo.
+            </p>
+            <label className="tb-field">Servidor (WSS)
+              <input value={pairUrl} onChange={(e) => setPairUrl(e.target.value)} />
+            </label>
+            <label className="tb-field">Código de vinculación
+              <input value={pairCode} onChange={(e) => setPairCode(e.target.value)} autoComplete="off" />
+            </label>
+            {pairError && <p className="tb-error" role="alert">{pairError}</p>}
+            <div className="tb-action-row">
               <button type="button" className="tb-btn tb-btn-primary" disabled={!pairCode.trim()} onClick={() => void doPairBridge()}>
-                Vincular bridge
+                Vincular navegador
+              </button>
+              <button type="button" className="tb-btn" onClick={() => setPairFormOpen(false)}>
+                Cancelar
               </button>
             </div>
+          </div>
+        </section>
+      )}
+
+      {/* Inline disclosure panel for 3+1 diagnosis & browser settings (in document flow; does not trap focus over iframe). */}
+      {settingsOpen && (
+        <section
+          id="tb-settings-panel"
+          ref={settingsDrawerRef}
+          className="tb-settings-panel"
+          aria-label="Diagnóstico y ajustes del navegador"
+        >
+          <div className="tb-menu-head">
+            <strong>Diagnóstico y ajustes</strong>
+            <button
+              type="button"
+              className="tb-btn"
+              onClick={() => { setSettingsOpen(false); settingsBtnRef.current?.focus(); }}
+            >
+              Cerrar
+            </button>
+          </div>
+
+          <ol className="tb-diag">
+            <li>
+              <span>{sw.threebotPaired ? "✓" : "○"} 1 · Navegador autorizado en Threebot</span>
+              {!sw.threebotPaired && <button type="button" className="tb-btn" onClick={() => void approveInThreebot()}>Autorizar en Threebot</button>}
+              {sw.threebotPaired && (
+                <button type="button" className="tb-btn" onClick={() => { setApprovingCode(null); void client.request({ type: "forgetThreebotDevice" }).catch(() => {}); }}>
+                  Olvidar en este navegador
+                </button>
+              )}
+              {sw.threebotPaired && (
+                <span className="tb-hint">Para revocarlo también en el servidor: Ajustes → Acceso remoto → Navegadores emparejados.</span>
+              )}
+            </li>
+            <li>
+              <span>{serverConnected ? "✓" : "○"} 2 · Conexión con el servidor — {connectionDiagLabel}{sw.wsError ? ` (${sw.wsError})` : ""}</span>
+              {!sw.paired && (
+                <button type="button" className="tb-btn" onClick={() => { setSettingsOpen(false); setPairFormOpen(true); }}>
+                  Vincular navegador
+                </button>
+              )}
+              {sw.paired && !serverConnected && !serverRevoked && (
+                <button type="button" className="tb-btn" onClick={() => void handleRetryConnection()}>
+                  Reintentar conexión
+                </button>
+              )}
+              {sw.paired && (
+                <button type="button" className="tb-btn" onClick={() => void client.request({ type: "forgetPairing" }).catch(() => {})}>
+                  Olvidar vinculación
+                </button>
+              )}
+            </li>
+            <li>
+              <span>{context?.bot && currentBotEnabled ? "✓" : "○"} 3 · Asistente habilitado en este navegador{currentBotName ? ` — ${currentBotName}` : ""}</span>
+              {context?.bot && (
+                <button type="button" className="tb-btn" onClick={() => void toggleBot(context.bot!.slug)}>
+                  {currentBotEnabled ? "Deshabilitar" : "Habilitar"}
+                </button>
+              )}
+            </li>
+            <li>
+              <span>{diagMcp.ok ? "✓" : "○"} 4 · Herramienta mybrowser — {diagMcp.text}</span>
+            </li>
+          </ol>
+
+          <h3>Asistentes habilitados</h3>
+          {sw.enabledBots.length === 0 && <p className="tb-hint">Ninguno. Escribe el identificador exacto del asistente.</p>}
+          <ul className="tb-bot-list">
+            {sw.enabledBots.map((slug) => (
+              <li key={slug}>
+                <span>{slug}</span>
+                <button type="button" className="tb-btn" onClick={() => void toggleBot(slug)}>Deshabilitar</button>
+              </li>
+            ))}
+          </ul>
+          <div className="tb-row">
+            <input value={botInput} onChange={(e) => setBotInput(e.target.value)} placeholder="identificador-del-bot" aria-label="Identificador del asistente" />
+            <button
+              type="button"
+              className="tb-btn"
+              disabled={!/^[a-z0-9._-]+$/i.test(botInput.trim())}
+              onClick={() => { void toggleBot(botInput.trim()); setBotInput(""); }}
+            >
+              Habilitar
+            </button>
+          </div>
+
+          <h3>Dominios (vacíos por defecto)</h3>
+          <p className="tb-hint">Vacío = sin bloqueos ni confirmaciones extra por dominio. Se mantiene siempre el bloqueo de esquemas internos del navegador.</p>
+          <label className="tb-field">Bloqueados (uno por línea)
+            <textarea value={blockedText} onChange={(e) => setBlockedText(e.target.value)} rows={2} />
+          </label>
+          <label className="tb-field">Sensibles — piden confirmación y bloquean capturas/grabación (uno por línea)
+            <textarea value={sensitiveText} onChange={(e) => setSensitiveText(e.target.value)} rows={2} />
+          </label>
+          <label className="tb-check">
+            <input type="checkbox" checked={compatText} onChange={(e) => setCompatText(e.target.checked)} />
+            Modo compatibilidad: autenticar todas las pestañas de Threebot de este perfil
+          </label>
+          {compatText && (
+            <p className="tb-warn" role="alert">
+              Riesgo: sin acotar por pestaña, cualquier pestaña de Threebot de este perfil quedará autenticada con la credencial del dispositivo. Actívalo solo si tu navegador no puede acotar por panel.
+            </p>
           )}
+          <div className="tb-action-row">
+            <button type="button" className="tb-btn tb-btn-primary" onClick={() => void saveDomainSettings()}>
+              Guardar ajustes
+            </button>
+          </div>
         </section>
       )}
 
@@ -367,97 +1114,23 @@ export function App() {
             ref={iframeRef}
             className="tb-frame"
             src={iframeSrc}
-            title="Threebot"
+            title="Chat de Threebot"
             onLoad={onIframeLoad}
           />
         ) : (
-          <p className="tb-hint tb-frame-wait">Preparando el panel…</p>
+          <p className="tb-hint tb-frame-wait">
+            {sw.threebotPaired ? "Cargando Threebot…" : "Autoriza este navegador arriba para abrir Threebot."}
+          </p>
         )}
       </main>
 
-      {menuOpen && (
-        <div className="tb-menu" role="dialog" aria-label="Diagnóstico y ajustes">
-          <div className="tb-menu-head">
-            <strong>Diagnóstico</strong>
-            <button type="button" className="tb-btn" onClick={() => setMenuOpen(false)}>Cerrar</button>
-          </div>
-          <ol className="tb-diag">
-            <li>
-              <span>{sw.threebotPaired ? "✓" : "○"} 0 · Threebot aprobó este navegador</span>
-              {!sw.threebotPaired && <button type="button" className="tb-btn" onClick={() => void approveInThreebot()}>Aprobar en Threebot</button>}
-              {sw.threebotPaired && <button type="button" className="tb-btn" onClick={() => { setApprovingCode(null); void client.request({ type: "forgetThreebotDevice" }).catch(() => {}); }}>Olvidar</button>}
-              {approvingCode && <span className="tb-hint">Código de verificación: <strong>{approvingCode}</strong></span>}
-              {sw.threebotPaired && <span className="tb-hint">«Olvidar» solo borra la copia local de este navegador. Para revocarla también en el servidor de Threebot: Ajustes → Acceso remoto → Navegadores emparejados.</span>}
-            </li>
-            <li>
-              <span>{sw.wsState === "connected" ? "✓" : "○"} 1 · Extensión conectada al bridge — {bridgeText}{sw.wsError ? ` (${sw.wsError})` : ""}</span>
-              {!sw.paired && <button type="button" className="tb-btn" onClick={() => setMenuOpen(false)}>Emparejar en el asistente</button>}
-              {sw.paired && <button type="button" className="tb-btn" onClick={() => void client.request({ type: "forgetPairing" }).catch(() => {})}>Olvidar vinculación</button>}
-            </li>
-            <li>
-              <span>{context?.bot && sw.enabledBots.includes(context.bot.slug) ? "✓" : "○"} 2 · Bot habilitado en este navegador{context?.bot ? ` — ${context.bot.name}` : ""}</span>
-              {context?.bot && (
-                <button type="button" className="tb-btn" onClick={() => void toggleBot(context.bot!.slug)}>
-                  {sw.enabledBots.includes(context.bot.slug) ? "Deshabilitar" : "Habilitar"}
-                </button>
-              )}
-            </li>
-            <li>
-              <span>{diagMcp.ok ? "✓" : "○"} 3 · MCP mybrowser — {diagMcp.text}</span>
-            </li>
-          </ol>
-
-          <h3>Bots habilitados</h3>
-          {sw.enabledBots.length === 0 && <p className="tb-hint">Ninguno. Escribe el slug exacto del Bot (el mismo de su carpeta).</p>}
-          <ul className="tb-bot-list">
-            {sw.enabledBots.map((slug) => (
-              <li key={slug}>
-                <span>{slug}</span>
-                <button type="button" className="tb-btn" onClick={() => void toggleBot(slug)}>Deshabilitar</button>
-              </li>
-            ))}
-          </ul>
-          <div className="tb-row">
-            <input value={botInput} onChange={(e) => setBotInput(e.target.value)} placeholder="slug-del-bot" aria-label="Slug del Bot" />
-            <button
-              type="button" className="tb-btn"
-              disabled={!/^[a-z0-9._-]+$/i.test(botInput.trim())}
-              onClick={() => { void toggleBot(botInput.trim()); setBotInput(""); }}
-            >
-              Habilitar
-            </button>
-          </div>
-
-          <h3>Dominios (vacíos por defecto)</h3>
-          <p className="tb-hint">Vacío = sin bloqueos ni confirmaciones extra por dominio. Se mantiene la denylist dura de esquemas del sistema.</p>
-          <label className="tb-field">Bloqueados (uno por línea)
-            <textarea value={blockedText} onChange={(e) => setBlockedText(e.target.value)} rows={2} />
-          </label>
-          <label className="tb-field">Sensibles — piden confirmación (uno por línea)
-            <textarea value={sensitiveText} onChange={(e) => setSensitiveText(e.target.value)} rows={2} />
-          </label>
-          <label className="tb-check">
-            <input type="checkbox" checked={compatText} onChange={(e) => setCompatText(e.target.checked)} />
-            Modo compatibilidad: autenticar todas las pestañas de Threebot de este perfil
-          </label>
-          {compatText && (
-            <p className="tb-warn" role="alert">
-              Riesgo: sin acotar por pestaña, cualquier pestaña de Threebot de este perfil quedará autenticada con la credencial del dispositivo. Solo actívalo si tu navegador no puede acotar por panel.
-            </p>
-          )}
-          <button type="button" className="tb-btn tb-btn-primary" onClick={() => void saveDomainSettings()}>
-            Guardar ajustes
-          </button>
-        </div>
-      )}
-
       {sw.pendingConfirmations.map((conf) => (
-        <div key={conf.id} className="tb-confirm" role="alertdialog" aria-label="Confirmación requerida">
+        <div key={conf.id} className="tb-confirm" role="alertdialog" aria-modal="true" aria-label="Confirmación requerida">
           <p>
             <strong>{conf.botSlug}</strong> quiere: {conf.actionLabel}
             {conf.host ? ` en ${conf.host}` : ""}
           </p>
-          <div className="tb-row">
+          <div className="tb-action-row">
             <button type="button" className="tb-btn tb-btn-primary" onClick={() => void client.request({ type: "confirmResult", id: conf.id, approved: true }).catch(() => {})}>
               Permitir una vez
             </button>

@@ -28,4 +28,10 @@ declare namespace chrome {
     }
     function getCurrent(): Promise<Window | undefined>;
   }
+  namespace storage {
+    const local: {
+      get(key: string): Promise<Record<string, unknown>>;
+      set(items: Record<string, unknown>): Promise<void>;
+    };
+  }
 }
