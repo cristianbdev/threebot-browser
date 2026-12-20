@@ -82,6 +82,10 @@ export const DENIED_CDP_METHODS = Object.freeze(new Set([
   "Target.attachToBrowserTarget",
   "Target.getTargets",
   "Target.setDiscoverTargets",
+  // MHTML / cross-origin resource dumps not needed by playwright-core (ARGUS-15).
+  "Page.captureSnapshot",
+  "Page.getResourceContent",
+  "Page.searchInResource",
 ]));
 
 export const DENIED_CDP_PREFIXES = Object.freeze(["Storage.", "Fetch."]);

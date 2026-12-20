@@ -560,20 +560,25 @@ async function ensureAttached(task, tabId) {
     throw new CmdError("debugger_unavailable", `No se pudo adjuntar el depurador: ${msg}`);
   }
   attachedTabs.set(tabId, { timer: null, taskId: task.taskId, autoAttach: false });
-  // ARGUS-03: if this tab had an open JS dialog before (re)attach, dismiss it BEFORE
-  // Page.enable / Page.setLifecycleEventsEnabled, which block in Chromium while a dialog is up.
-  if (openDialogTabs.has(tabId)) {
+  // ARGUS-03/14: on own tasks, if a tab already had an open JS dialog before (re)attach,
+  // dismiss it BEFORE Page.enable (which blocks in Chromium) and log it in the panel.
+  // On shared tasks never auto-dismiss a user's dialog.
+  if (task.kind !== "shared" && openDialogTabs.has(tabId)) {
     await cdp.send({ tabId }, "Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
     openDialogTabs.delete(tabId);
+    logEvent("control", `Se cerró un diálogo JS pendiente en la pestaña de ${task.botSlug} al reconectar.`);
   }
   const cdpWithTimeout = (method, params, ms = 1500) => Promise.race([
     cdp.send({ tabId }, method, params),
     sleep(ms).then(() => { throw new Error(`init timeout: ${method}`); }),
   ]);
   try { await cdpWithTimeout("Page.enable", {}); } catch {
-    // Fallback: an unseen JS dialog opened while detached can block Page.enable.
-    await cdp.send({ tabId }, "Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
-    try { await cdpWithTimeout("Page.enable", {}, 1000); } catch { /* best effort */ }
+    if (task.kind !== "shared") {
+      // Fallback: an unseen JS dialog opened while detached can block Page.enable on own tabs.
+      await cdp.send({ tabId }, "Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
+      logEvent("control", `Se cerró un diálogo JS que bloqueaba la reconexión en la pestaña de ${task.botSlug}.`);
+      try { await cdpWithTimeout("Page.enable", {}, 1000); } catch { /* best effort */ }
+    }
   }
   try { await cdpWithTimeout("Page.setLifecycleEventsEnabled", { enabled: true }); } catch { /* best effort */ }
   try {
@@ -848,11 +853,13 @@ async function runSyntheticCdp(task, sess, verdict) {
         if (!tab) continue;
         const wasAttached = attachedTabs.has(tb.tabId);
         await ensureAttached(task, tb.tabId);
-        // ARGUS-03: if a tab already had an open JS dialog (while still attached) on reconnect,
+        // ARGUS-03/14: on own tasks, if a tab already had an open JS dialog on reconnect,
         // dismiss it before announcing so playwright-core's initial Page.getFrameTree never hangs.
-        if (openDialogTabs.has(tb.tabId)) {
+        // On shared tasks, never auto-dismiss a dialog that may belong to the user.
+        if (task.kind !== "shared" && openDialogTabs.has(tb.tabId)) {
           await cdp.send({ tabId: tb.tabId }, "Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
           openDialogTabs.delete(tb.tabId);
+          logEvent("control", `Se cerró un diálogo JS pendiente en la pestaña de ${task.botSlug} al reconectar.`);
         }
         // On reconnect against an already-attached debugger session, reset Runtime so the new
         // playwright-core client's Runtime.enable re-emits Runtime.executionContextCreated.
