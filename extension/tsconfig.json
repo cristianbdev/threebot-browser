@@ -1,0 +1,27 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "allowImportingTsExtensions": true,
+    "forceConsistentCasingInFileNames": true,
+    "types": ["vite/client"],
+    "baseUrl": ".",
+    "paths": {
+      "react": ["./node_modules/@types/react"],
+      "react/jsx-runtime": ["./node_modules/@types/react/jsx-runtime"],
+      "react-dom": ["./node_modules/@types/react-dom"],
+      "@threebot/lib/*": ["../vendor/threebot/web/src/lib/*"],
+      "@threebot/i18n/*": ["../vendor/threebot/shared/i18n/*"],
+      "@threebot/styles/*": ["../vendor/threebot/web/src/styles/*"],
+      "@threebot/web/*": ["../vendor/threebot/web/src/*"]
+    }
+  },
+  "include": ["src"]
+}

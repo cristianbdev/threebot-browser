@@ -1486,18 +1486,29 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   return true;
 });
 
+function ensureWatchdogAlarm() {
+  try {
+    const created = chrome.alarms.create(WATCHDOG_ALARM, { periodInMinutes: 0.5 });
+    if (created && typeof created.catch === "function") created.catch(() => {});
+  } catch { /* alarms unavailable */ }
+}
+
+function bootState() {
+  loadState()
+    .then(() => { if (shouldKeepWsConnected()) ensureWsConnection(true); })
+    .catch(() => { /* storage raced a shutdown; next start retries */ });
+}
+
 chrome.runtime.onInstalled.addListener(() => {
   try { chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }); } catch { /* ignore */ }
-  chrome.alarms.create(WATCHDOG_ALARM, { periodInMinutes: 0.5 });
+  ensureWatchdogAlarm();
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  chrome.alarms.create(WATCHDOG_ALARM, { periodInMinutes: 0.5 });
-  void loadState().then(() => { if (shouldKeepWsConnected()) ensureWsConnection(true); });
+  ensureWatchdogAlarm();
+  bootState();
 });
 
 try { chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }); } catch { /* ignore */ }
-chrome.alarms.create(WATCHDOG_ALARM, { periodInMinutes: 0.5 });
-void loadState().then(() => {
-  if (shouldKeepWsConnected()) ensureWsConnection(true);
-});
+ensureWatchdogAlarm();
+bootState();
