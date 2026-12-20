@@ -24,7 +24,11 @@ import { checkUrl, originOf } from "./policy.js";
 export const VIRTUAL_TAB_SESSION_PREFIX = "tb-tab-";
 export const VIRTUAL_BROWSER_CONTEXT_ID = "tb-default";
 
-/** Chrome debugger reasons for which we must never re-attach automatically. */
+/**
+ * Chrome debugger reasons for which we must never re-attach automatically.
+ * `canceled_by_user` is the standard Chrome DetachReason; extra defensive values are kept
+ * harmlessly in case a Chromium fork emits them.
+ */
 export const NO_REATTACH_REASONS = Object.freeze(new Set([
   "canceled_by_user",
   "paused",
@@ -81,6 +85,46 @@ export const DENIED_CDP_METHODS = Object.freeze(new Set([
 ]));
 
 export const DENIED_CDP_PREFIXES = Object.freeze(["Storage.", "Fetch."]);
+
+/**
+ * Explicit session-level allowlist (ARGUS-07): only the CDP domains and narrow Network/Target
+ * methods that playwright-core actually uses on an attached page/OOPIF session.
+ * Everything else (e.g. Network.setExtraHTTPHeaders, Network.getResponseBody, Debugger.*,
+ * Profiler.*, SystemInfo.*) is denied by default.
+ */
+export const ALLOWED_SESSION_CDP_PREFIXES = Object.freeze([
+  "Page.",
+  "Runtime.",
+  "DOM.",
+  "Input.",
+  "Accessibility.",
+  "Emulation.",
+  "Log.",
+  "Inspector.",
+  "CSS.",
+  "Overlay.",
+  "Security.",
+  "DOMSnapshot.",
+  "Audits.",
+]);
+
+export const ALLOWED_SESSION_CDP_METHODS = Object.freeze(new Set([
+  "Network.enable",
+  "Network.disable",
+  "Network.setCacheDisabled",
+  "Network.emulateNetworkConditions",
+  "Network.setUserAgentOverride",
+  "Target.setAutoAttach",
+  "Target.getTargetInfo",
+  "Target.detachFromTarget",
+]));
+
+export function isAllowedSessionCdpMethod(method) {
+  if (typeof method !== "string" || !method) return false;
+  if (isDeniedCdpMethod(method)) return false;
+  if (ALLOWED_SESSION_CDP_METHODS.has(method)) return true;
+  return ALLOWED_SESSION_CDP_PREFIXES.some((prefix) => method.startsWith(prefix));
+}
 
 export function isDeniedCdpMethod(method) {
   if (typeof method !== "string" || !method) return false;
@@ -222,8 +266,18 @@ export function classifyCdpCommand(input = {}) {
     }
     return { action: "synthetic", kind: "sessionAutoAttach", result: {} };
   }
+  if (method === "Target.getTargetInfo") {
+    const ownedTabId = tabIdFromVirtualSession(sessionId);
+    if (ownedTabId !== null && (!params?.targetId || String(params.targetId) === String(ownedTabId))) {
+      return { action: "synthetic", kind: "sessionTargetInfo", params: { tabId: ownedTabId } };
+    }
+    return deny("operation_not_allowed", "Target.getTargetInfo is only allowed for the owned tab session.");
+  }
   if (method === "Runtime.runIfWaitingForDebugger") {
     return { action: "synthetic", kind: "runIfWaitingForDebugger", result: {} };
+  }
+  if (!isAllowedSessionCdpMethod(method)) {
+    return deny("operation_not_allowed", `CDP session method not in allowlist: ${method}`);
   }
   if (method === "Page.navigate") {
     const blocked = validateNavigationUrl(params?.url, { taskKind, lockedOrigin, blockedDomains });

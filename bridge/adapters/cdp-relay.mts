@@ -85,6 +85,28 @@ export class CdpRelay {
   private sessionsByToken = new Map<string, CdpTaskSession>();
   private extPending = new Map<string, PendingExtCommand>();
   private cdpSeq = 0;
+  private onDialogClosed: ((taskId: string, tabId: number) => void) | null = null;
+  private pendingIdentityProbes = new Map<string, (tabId: number) => void>();
+
+  setDialogClosedListener(fn: ((taskId: string, tabId: number) => void) | null): void {
+    this.onDialogClosed = fn;
+  }
+
+  /** ARGUS-08: correlate a Playwright Page to its exact tabId by watching an inert nonce echo on its sessionId. */
+  waitForPageIdentity(nonce: string, timeoutMs = 3_000): Promise<number | null> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingIdentityProbes.delete(nonce);
+        resolve(null);
+      }, timeoutMs);
+      timer.unref?.();
+      this.pendingIdentityProbes.set(nonce, (tabId) => {
+        clearTimeout(timer);
+        this.pendingIdentityProbes.delete(nonce);
+        resolve(tabId);
+      });
+    });
+  }
 
   constructor(opts: CdpRelayOptions) {
     this.opts = opts;
@@ -96,6 +118,13 @@ export class CdpRelay {
     });
     this.wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD_BYTES });
     this.httpServer.on("upgrade", (req, socket, head) => {
+      // ARGUS-12: refuse browser-originated upgrades (CSWSH) and non-loopback Host headers (DNS rebinding).
+      const expectedHost = `127.0.0.1:${this.boundPort}`;
+      if (req.headers.origin !== undefined || req.headers.host !== expectedHost) {
+        socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       const match = /^\/cdp\/([A-Za-z0-9_-]+)$/.exec(url.pathname);
       if (!match) {
@@ -247,6 +276,16 @@ export class CdpRelay {
     const params = msg.params && typeof msg.params === "object" ? msg.params : {};
     const clientSessionId = typeof msg.sessionId === "string" && msg.sessionId ? msg.sessionId : undefined;
     session.lastActivityAt = Date.now();
+
+    if (this.pendingIdentityProbes.size > 0 && clientSessionId?.startsWith(VIRTUAL_TAB_SESSION_PREFIX)) {
+      const rest = clientSessionId.slice(VIRTUAL_TAB_SESSION_PREFIX.length);
+      if (/^\d+$/.test(rest)) {
+        const serialized = JSON.stringify(params);
+        for (const [nonce, resolve] of [...this.pendingIdentityProbes]) {
+          if (serialized.includes(nonce)) resolve(Number(rest));
+        }
+      }
+    }
 
     const task = this.tasks.get(session.taskId);
     if (!task || task.state === "ended") {
@@ -464,6 +503,9 @@ export class CdpRelay {
       if (typeof params.targetId === "string" && /^\d+$/.test(params.targetId)) {
         session.tabIds.delete(Number(params.targetId));
       }
+    } else if (method === "Page.javascriptDialogClosed" && outerSessionId?.startsWith(VIRTUAL_TAB_SESSION_PREFIX)) {
+      const rest = outerSessionId.slice(VIRTUAL_TAB_SESSION_PREFIX.length);
+      if (/^\d+$/.test(rest)) this.onDialogClosed?.(taskId, Number(rest));
     }
     this.sendToPlaywright(session, {
       method,

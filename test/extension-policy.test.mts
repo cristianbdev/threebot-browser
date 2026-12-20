@@ -92,6 +92,13 @@ test("B1 CDP policy denies browser-level/cookie/target-discovery methods everywh
     classifyCdpCommand({ method: "Target.createTarget", params: { url: "https://app.example/" }, taskKind: "shared", tabIds: [1] }).action,
     "deny",
   );
+  // Session allowlist (ARGUS-07): Network.setExtraHTTPHeaders, Debugger.enable etc. are denied;
+  // Target.getTargetInfo on own tab returns synthetic sessionTargetInfo (ARGUS-08).
+  assert.equal(classifyCdpCommand({ method: "Network.setExtraHTTPHeaders", sessionId: virtualSessionForTab(1), tabIds: [1] }).action, "deny");
+  assert.equal(classifyCdpCommand({ method: "Network.getResponseBody", sessionId: virtualSessionForTab(1), tabIds: [1] }).action, "deny");
+  assert.equal(classifyCdpCommand({ method: "Debugger.enable", sessionId: virtualSessionForTab(1), tabIds: [1] }).action, "deny");
+  assert.equal(classifyCdpCommand({ method: "Target.getTargetInfo", sessionId: virtualSessionForTab(1), tabIds: [1] }).action, "synthetic");
+  assert.equal(classifyCdpCommand({ method: "Target.getTargetInfo", params: { targetId: "999" }, sessionId: virtualSessionForTab(1), tabIds: [1] }).action, "deny");
   // BringToFront / activateTarget are no-ops so automation does not steal focus.
   assert.equal(classifyCdpCommand({ method: "Page.bringToFront", sessionId: virtualSessionForTab(1), tabIds: [1] }).action, "noop");
   assert.equal(isNoReattachReason("canceled_by_user"), true);

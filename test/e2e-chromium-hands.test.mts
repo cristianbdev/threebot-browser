@@ -36,6 +36,14 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 // ---------------------------------------------------------------- fixture pages
 
 const FIXTURES: Record<string, string> = {
+  "/sensitive.html": `<!doctype html><html><head><meta charset="utf-8"><title>Checkout</title></head><body>
+    <form>
+      <label>Password <input type="password" id="pw" name="password"></label>
+      <label>Card number <input autocomplete="cc-number" name="cardnumber" id="cc"></label>
+      <label>One-time code <input autocomplete="one-time-code" name="otp" id="otp"></label>
+      <label>Public Note <input type="text" id="note" name="note"></label>
+    </form>
+  </body></html>`,
   "/snapshot.html": `<!doctype html><html><head><meta charset="utf-8"><title>Snapshot Page</title></head><body>
     <h1>Snapshot Heading</h1>
     <button id="normal-button" onclick="document.getElementById('normal-out').textContent='normal-clicked'">Normal Button</button>
@@ -142,6 +150,8 @@ const FIXTURES: Record<string, string> = {
     <h1>Dialogs</h1>
     <button id="ask-confirm" onclick="window.__confirmResult=confirm('Proceed with dialog?')?'accepted':'dismissed';document.getElementById('confirm-out').textContent=window.__confirmResult;">Trigger Choice</button>
     <span id="confirm-out">confirm-idle</span>
+    <button id="ask-pay" onclick="window.__payResult=confirm('Pagar 300 EUR?')?'paid':'cancelled';document.getElementById('pay-out').textContent=window.__payResult;">Trigger Bill</button>
+    <span id="pay-out">pay-idle</span>
     <button id="ask-prompt" onclick="window.__promptResult=prompt('Your name?','default-name');document.getElementById('prompt-out').textContent=String(window.__promptResult);">Trigger Prompt</button>
     <span id="prompt-out">prompt-idle</span>
     <button id="after-dialog" onclick="document.getElementById('after-out').textContent='after-clicked'">After Dialog</button>
@@ -395,7 +405,10 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     assert.equal(typeof payload.tab, "number");
     return payload as { task: string; tab: number };
   };
-  const snapshot = async (task: string) => okPayload(await timed("mybrowser_snapshot", () => callTool("mybrowser_snapshot", { task })), "snapshot");
+  const snapshot = async (task: string, tab?: number) => okPayload(
+    await timed("mybrowser_snapshot", () => callTool("mybrowser_snapshot", typeof tab === "number" ? { task, tab } : { task })),
+    "snapshot",
+  );
   const act = async (args: Record<string, unknown>) => timed(`mybrowser_act:${String(args.action)}`, () => callTool("mybrowser_act", args));
   const closeTask = async (task: string) => {
     const payload = okPayload(await callTool("mybrowser_close", { task }), "close");
@@ -792,6 +805,197 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     const afterStop = errPayload(await callTool("mybrowser_snapshot", { task }), "snapshot after stop all");
     assert.equal(afterStop.code, "task_ended");
     console.log("CASE 11 PASS isolation+stop all");
+  });
+
+  // ================================================================ 12. ARGUS-01/06 sensitive redaction & press guards
+  await t.test("12. ARGUS-01/06: sensitive fields redacted in snapshot, paste and sensitive press blocked", async () => {
+    const { task } = await openOwnTask("/sensitive.html");
+    // Fill password, card, OTP and a public note directly in the page (simulating user input).
+    await evalInPage("/sensitive.html", `(() => {
+      document.getElementById('pw').value = 'hunter2-SECRET';
+      document.getElementById('cc').value = '4111111111111111';
+      document.getElementById('otp').value = '913377';
+      document.getElementById('note').value = 'public-ok';
+      return true;
+    })()`);
+    const snap = await snapshot(task);
+    assert.equal(snap.ariaTree.includes("hunter2-SECRET"), false, "password value must be redacted");
+    assert.equal(snap.ariaTree.includes("4111111111111111"), false, "card value must be redacted");
+    assert.equal(snap.ariaTree.includes("913377"), false, "OTP value must be redacted");
+    assert.match(snap.ariaTree, /\[redactado\]/);
+    assert.match(snap.ariaTree, /public-ok/, "non-sensitive input value stays visible");
+    // Pressing printable char on password field or Ctrl+V on any field is rejected.
+    const pwRef = refFor(snap.ariaTree, "Password");
+    const sensPress = errPayload(await act({ task, action: "press", ref: pwRef, key: "a" }), "press on password");
+    assert.equal(sensPress.code, "sensitive_field");
+    const noteRef = refFor(snap.ariaTree, "Public Note");
+    const pasteErr = errPayload(await act({ task, action: "press", ref: noteRef, key: "Control+V" }), "Ctrl+V blocked");
+    assert.equal(pasteErr.code, "operation_not_allowed");
+    await closeTask(task);
+    console.log("CASE 12 PASS sensitive redaction + press guards");
+  });
+
+  // ================================================================ 13. ARGUS-02/03/08 multi-tab + external dialog close + UTF-8 cap
+  await t.test("13. ARGUS-02/03/04/08: multi-tab per-page dialog isolation, external close recovery, and UTF-8 byte cap", async () => {
+    const { task, tab: tabA } = await openOwnTask("/dialogs.html?multi=A");
+    // Open a second tab B in the SAME task via mybrowser_open { task }.
+    const openB = okPayload(await callTool("mybrowser_open", { task, url: `${fixture.origin}/page2.html` }), "open tab B");
+    const tabB = openB.tab as number;
+    assert.ok(tabB && tabB !== tabA);
+
+    const snapA = await snapshot(task, tabA);
+    const triggerRef = refFor(snapA.ariaTree, "Trigger Choice");
+    const opened = okPayload(await act({ task, tab: tabA, action: "click", ref: triggerRef, snapshotId: snapA.snapshotId }), "open dialog on tab A");
+    assert.equal(opened.dialogOpened?.type, "confirm");
+
+    // Tab B MUST NOT be blocked by Tab A's dialog (ARGUS-03 + ARGUS-08 identity mapping).
+    const snapB = await snapshot(task, tabB);
+    assert.equal(snapB.pendingDialog, null, "tab B must not inherit tab A's dialog");
+    assert.match(snapB.ariaTree, /Page Two/);
+
+    // External close of Tab A's dialog (browser-initiated navigation from outside the bot): pendingDialog MUST clear (ARGUS-02).
+    const targetA = (await cdp!.targets()).find((x) => x.type === "page" && String(x.url).includes("/dialogs.html?multi=A"));
+    assert.ok(targetA, "Tab A target should exist");
+    const extSid = await cdp!.attach(targetA.targetId);
+    await cdp!.send("Page.navigate", { url: `${fixture.origin}/dialogs.html?multi=A&human=1` }, extSid, 8000);
+    await cdp!.send("Target.detachFromTarget", { sessionId: extSid }).catch(() => {});
+    await waitFor("tab A dialog cleared after external nav", async () => {
+      const s = await snapshot(task, tabA);
+      return s.pendingDialog === null && s.ariaTree.includes("Dialogs") ? s : null;
+    }, 5000);
+    // Tab A is interactive again after external close.
+    const snapAAfter = await snapshot(task, tabA);
+    okPayload(await act({ task, tab: tabA, action: "click", ref: refFor(snapAAfter.ariaTree, "After Dialog"), snapshotId: snapAAfter.snapshotId }), "click after external close");
+    const finalA = await snapshot(task, tabA);
+    assert.match(finalA.ariaTree, /after-clicked/);
+
+    // ARGUS-03 reconnect: open a 3rd tab C, trigger an alert on tab A, close tab C externally
+    // (bumping epoch), and verify reconnect recovers both tab B and tab A without hanging.
+    const openC = okPayload(await callTool("mybrowser_open", { task, url: `${fixture.origin}/open-ready.html?multi=C` }), "open tab C");
+    assert.ok(typeof openC.tab === "number");
+    await evalInPage("/dialogs.html?multi=A&human=1", `setTimeout(()=>alert('reconnect-alert'),10);true`);
+    await sleep(300);
+    const targetC = (await cdp!.targets()).find((x) => x.type === "page" && String(x.url).includes("/open-ready.html?multi=C"));
+    assert.ok(targetC, "Tab C target should exist");
+    await cdp!.send("Target.closeTarget", { targetId: targetC.targetId });
+    await sleep(500);
+    const afterReconnectB = await snapshot(task, tabB);
+    assert.match(afterReconnectB.ariaTree, /Page Two/);
+    assert.equal(afterReconnectB.pendingDialog, null);
+    const afterReconnectA = await snapshot(task, tabA);
+    assert.match(afterReconnectA.ariaTree, /Dialogs/);
+    assert.equal(afterReconnectA.pendingDialog, null);
+
+    // ARGUS-04: multi-byte UTF-8 payload (3.5M CJK chars = ~10.5 MB UTF-8) is rejected cleanly by SW without dropping device WS.
+    const liveTask = tasks.get(task)!;
+    const bigRes = await new Promise<any>((resolve, reject) => {
+      const cdpId = `big_utf8_${Date.now()}`;
+      const prev = (wsServer as any).cdpHandlers;
+      const orig = prev.onResult;
+      const timer = setTimeout(() => { prev.onResult = orig; reject(new Error("timeout big utf8")); }, 8000);
+      prev.onResult = (devId: string, msg: any) => {
+        if (msg.cdpId === cdpId) { clearTimeout(timer); prev.onResult = orig; resolve(msg); return; }
+        orig?.(devId, msg);
+      };
+      wsServer.sendCdp(liveTask.deviceId, {
+        type: "cdp.send", cdpId, taskId: task, epoch: liveTask.epoch,
+        sessionId: `tb-tab-${tabB}`, method: "Runtime.evaluate",
+        params: { expression: "'中'.repeat(3500000)", returnByValue: true },
+      });
+    });
+    assert.equal(bigRes.ok, false, "oversized UTF-8 result must be rejected by SW before WS send");
+    assert.match(String(bigRes.error?.message || ""), /payload_too_large/i);
+    // Device WS is still connected and healthy!
+    assert.equal(wsServer.isConnected(liveTask.deviceId), true, "device WS must survive oversized UTF-8 payload");
+    const stillWorks = await snapshot(task, tabB);
+    assert.match(stillWorks.ariaTree, /Page Two/);
+
+    await closeTask(task);
+    console.log("CASE 13 PASS multi-tab + external dialog close + UTF-8 byte cap");
+  });
+
+  // ================================================================ 14. ARGUS-05/09/10 real shared task + 1-to-1 confirmation deny/allow
+  await t.test("14. ARGUS-05/09/10: real shared task origin lock and 1-to-1 dialog confirmation deny/allow", async () => {
+    // 14a: Real 1-to-1 confirmation for consequential confirm("Pagar 300 EUR?") dialog (ARGUS-05 + ARGUS-09).
+    const { task: payTask } = await openOwnTask("/dialogs.html?pay=1");
+    const paySnap = await snapshot(payTask);
+    const payBtn = refFor(paySnap.ariaTree, "Trigger Bill");
+    const openedPay = okPayload(await act({ task: payTask, action: "click", ref: payBtn, snapshotId: paySnap.snapshotId }), "open payment dialog");
+    assert.equal(openedPay.dialogOpened?.type, "confirm");
+    assert.match(String(openedPay.dialogOpened?.message || ""), /Pagar 300/);
+
+    // Attempt accept -> must pause for confirmation; user denies -> confirmation_denied and dialog stays pending.
+    const denyPromise = act({ task: payTask, action: "dialog", accept: true });
+    const pendingDeny = await waitFor("pending confirmation for dialog accept (deny)", async () => {
+      const s = await swState();
+      return s.pendingConfirmations?.[0] ?? null;
+    }, 5000);
+    await evalPanel(`chrome.runtime.sendMessage({type:"confirmResult", id:${JSON.stringify(pendingDeny.id)}, approved:false})`);
+    const denyErr = errPayload(await denyPromise, "denied dialog accept");
+    assert.equal(denyErr.code, "confirmation_denied");
+    const stillPending = await snapshot(payTask);
+    assert.equal(stillPending.pendingDialog?.type, "confirm", "dialog must stay pending after denied confirmation");
+
+    // Retry accept -> user approves -> dialog accepted and DOM updates.
+    const allowPromise = act({ task: payTask, action: "dialog", accept: true });
+    const pendingAllow = await waitFor("pending confirmation for dialog accept (allow)", async () => {
+      const s = await swState();
+      return s.pendingConfirmations?.[0] ?? null;
+    }, 5000);
+    await evalPanel(`chrome.runtime.sendMessage({type:"confirmResult", id:${JSON.stringify(pendingAllow.id)}, approved:true})`);
+    const allowOk = okPayload(await allowPromise, "approved dialog accept");
+    assert.equal(allowOk.accepted, true);
+    const afterPay = await waitFor("payment DOM updated", async () => {
+      const s = await snapshot(payTask);
+      return s.ariaTree.includes("paid") && s.pendingDialog === null ? s : null;
+    }, 5000);
+    assert.match(afterPay.ariaTree, /paid/);
+    await closeTask(payTask);
+
+    // 14b: Real shared task created through the real panel shareTab flow + live origin lock (ARGUS-09 + ARGUS-10).
+    const sharedTabId = await evalPanel(`(async () => {
+      const tab = await chrome.tabs.create({ url: ${JSON.stringify(`${fixture.origin}/isolation.html?shared=1`)}, active: true });
+      for (let i = 0; i < 40; i++) {
+        const cur = await chrome.tabs.get(tab.id);
+        if (cur.status === "complete") break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return tab.id;
+    })()`);
+    const shareRes = await evalPanel(`chrome.runtime.sendMessage({
+      type: "shareTab",
+      gesture: true,
+      bot: "max",
+      tabId: ${JSON.stringify(sharedTabId)},
+      expectedOrigin: ${JSON.stringify(fixture.origin)},
+      clientMessageId: "e2e-shared-14",
+    })`);
+    assert.equal(shareRes?.ok, true, `real shareTab failed: ${JSON.stringify(shareRes)}`);
+    const sharedTaskId = String(shareRes.taskId);
+    await waitFor("bridge registered shared task", () => (tasks.get(sharedTaskId) ? true : null), 3000);
+
+    // Bot can snapshot and click inside the real shared tab.
+    const sharedSnap = await snapshot(sharedTaskId);
+    assert.match(sharedSnap.ariaTree, /TASK_TAB_CONTENT/);
+    okPayload(await act({ task: sharedTaskId, action: "click", ref: refFor(sharedSnap.ariaTree, "Isolation Button"), snapshotId: sharedSnap.snapshotId }), "click in real shared tab");
+    const sharedClicked = await snapshot(sharedTaskId);
+    assert.match(sharedClicked.ariaTree, /iso-clicked/);
+
+    // Cross-origin navigate is refused with origin_locked.
+    const crossOrigin = `http://localhost:${fixture.port}/page2.html`;
+    const lockedErr = errPayload(await act({ task: sharedTaskId, action: "navigate", url: crossOrigin }), "shared cross-origin nav");
+    assert.equal(lockedErr.code, "origin_locked");
+
+    // If the shared tab navigates cross-origin on its own (redirect / link), the SW ends the task immediately (ARGUS-10).
+    await evalInPage("/isolation.html?shared=1", `location.href = ${JSON.stringify(crossOrigin)}`);
+    await waitFor("shared task ended on cross-origin move", async () => {
+      const rec = tasks.get(sharedTaskId);
+      return rec && rec.state === "ended" ? rec : null;
+    }, 5000);
+    const afterCross = errPayload(await callTool("mybrowser_snapshot", { task: sharedTaskId }), "snapshot after shared cross-origin");
+    assert.equal(afterCross.code, "task_ended");
+    await evalPanel(`chrome.tabs.remove(${JSON.stringify(sharedTabId)}).catch(() => {})`);
+    console.log("CASE 14 PASS real shared task + 1-to-1 confirmation deny/allow");
   });
 
   // ---------------------------------------------------------------- timing summary (p50)

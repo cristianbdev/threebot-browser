@@ -131,12 +131,17 @@ relay (`cdp-relay.mts`) tunneled through the authenticated WSS link to the exten
   `type` with `clear: true|false`, `press`, `hover`, `select`, `scroll`, `navigate`, `dialog`).
   Playwright's internal locator/actionability checks run exclusively in its isolated utility world.
 - **Strict per-task CDP boundary (three-layer enforcement):** both the bridge relay and the
-  extension (`cdp-policy.js` + `cdp-engine.js`) deny all browser-level cookie/storage/permission
-  and cross-tab discovery methods (`Storage.*`, `Network.getAllCookies`, `Network.getCookies`,
-  `Network.setCookie*`, `Browser.grantPermissions`, `Target.getTargets`, `Target.attachToTarget`,
-  `Target.createBrowserContext`, `Fetch.*`, etc.) and reject any `sessionId` not owned by the
-  task. Root commands are answered strictly from a tiny synthetic allowlist — closing the
-  sessionless-command cookie leak present in generic CDP relays.
+  extension (`cdp-policy.js` + `cdp-engine.js`) use an explicit **allowlist** for both root
+  synthetic commands and per-session CDP domains/methods (`Page.*`, `Runtime.*`, `DOM.*`,
+  `Input.*`, `Accessibility.*`, `Emulation.*`, `CSS.*`, `Overlay.*`, `Log.*`, `Target.setAutoAttach`,
+  and a minimal read-only subset of `Network.*` — never `Storage.*`, `Fetch.*`, cookie methods,
+  `Network.setExtraHTTPHeaders`, `Browser.*`, or cross-tab target discovery) and reject any
+  `sessionId` not owned by the task. The service worker also strips `cookie`/`set-cookie` headers
+  and `associatedCookies` from `Network.*ExtraInfo` events before emitting them to the bridge,
+  and enforces a 6 MiB UTF-8 byte cap on both `cdp.result` and `cdp.event` frames. Residual risk:
+  the bridge process on the HP still needs `Runtime.evaluate` internally inside Playwright's
+  isolated utility world for actionability and aria snapshots; this capability is never exposed
+  over MCP.
 
 ## Security invariants (unchanged by Embed v3 / B1)
 

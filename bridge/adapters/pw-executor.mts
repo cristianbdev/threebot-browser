@@ -2,6 +2,7 @@
 // actions over a task-scoped CDP relay; no MCP tool ever accepts arbitrary JavaScript.
 // Playwright's own engine (ariaSnapshot mode:'ai', getByRef, actionability, isolated
 // world) runs through the extension's audited chrome.debugger relay.
+import { randomUUID } from "node:crypto";
 import { chromium } from "playwright-core";
 import type { Browser, BrowserContext, Dialog, Locator, Page } from "playwright-core";
 import {
@@ -49,6 +50,8 @@ interface SnapshotRecord {
   title: string;
   ariaTree: string;
   refs: Map<string, SnapshotRefInfo>;
+  sensitiveRefs: Set<string>;
+  hasSensitive: boolean;
   at: number;
   truncated: boolean;
 }
@@ -67,10 +70,12 @@ interface TaskState {
   epoch: number;
   browser: Browser;
   context: BrowserContext;
+  pageByTabId: Map<number, Page>;
+  tabIdByPage: WeakMap<Page, number>;
   snapshots: Map<number, SnapshotRecord>;
   snapshotCounter: number;
-  pendingDialog: PendingDialogInfo | null;
-  dialogWaiters: Array<(dialog: PendingDialogInfo) => void>;
+  pendingDialogs: Map<Page, PendingDialogInfo>;
+  dialogWaiters: Map<Page, Array<(dialog: PendingDialogInfo) => void>>;
   closing: boolean;
 }
 
@@ -128,6 +133,72 @@ export function parseAriaRefs(ariaTree: string): Map<string, SnapshotRefInfo> {
   return refs;
 }
 
+const INPUT_ROLES = new Set(["textbox", "combobox", "searchbox", "spinbutton"]);
+const MAX_SENSITIVE_CHECK_REFS = 80;
+const SENSITIVE_CHECK_BATCH = 12;
+
+/** ARGUS-01: replace values on lines belonging to sensitive refs with "[redactado]" (including indented child lines). */
+export function redactAriaTree(ariaTree: string, sensitiveRefs: ReadonlySet<string>): string {
+  if (sensitiveRefs.size === 0) return ariaTree;
+  const lines = ariaTree.split("\n");
+  const out: string[] = [];
+  let skipIndent: number | null = null;
+  for (const line of lines) {
+    const indent = line.length - line.trimStart().length;
+    if (skipIndent !== null) {
+      if (line.trim() !== "" && indent > skipIndent) continue;
+      skipIndent = null;
+    }
+    const refMatch = /\[ref=([a-zA-Z0-9_-]+)\]/.exec(line);
+    if (refMatch && sensitiveRefs.has(refMatch[1]!)) {
+      const token = refMatch[0];
+      const refEnd = line.indexOf(token) + token.length;
+      const colonIdx = line.indexOf(":", refEnd);
+      if (colonIdx !== -1) {
+        if (line.slice(colonIdx + 1).trim() === "") skipIndent = indent;
+        out.push(`${line.slice(0, colonIdx)}: "[redactado]"`);
+        continue;
+      }
+    }
+    out.push(line);
+  }
+  return out.join("\n");
+}
+
+const ALLOWED_NAMED_KEYS = new Set([
+  "Enter", "Tab", "Escape", "Backspace", "Delete", "Space", " ",
+  "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+  "Home", "End", "PageUp", "PageDown", "Insert",
+  "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+]);
+const ALLOWED_MODIFIERS = new Set(["Control", "Alt", "Shift", "Meta", "ControlOrMeta"]);
+
+/** ARGUS-06: validate press keys/shortcuts and block clipboard-paste chords everywhere. */
+export function classifyPressKey(rawKey: string): { valid: boolean; isPaste: boolean; isPrintable: boolean; isEnter: boolean; reason?: string } {
+  const key = rawKey.trim();
+  if (!key || key.length > 40) return { valid: false, isPaste: false, isPrintable: false, isEnter: false, reason: "Invalid key." };
+  const parts = key.split("+");
+  const main = parts[parts.length - 1]!;
+  const mods = parts.slice(0, -1);
+  for (const m of mods) {
+    if (!ALLOWED_MODIFIERS.has(m)) {
+      return { valid: false, isPaste: false, isPrintable: false, isEnter: false, reason: `Unsupported modifier: ${m}` };
+    }
+  }
+  const singleChar = [...main].length === 1;
+  if (!singleChar && !ALLOWED_NAMED_KEYS.has(main)) {
+    return { valid: false, isPaste: false, isPrintable: false, isEnter: false, reason: `Unsupported key: ${main}` };
+  }
+  const lowerMods = new Set(mods.map((m) => m.toLowerCase()));
+  const lowerMain = main.toLowerCase();
+  const isPaste =
+    ((lowerMods.has("control") || lowerMods.has("meta") || lowerMods.has("controlormeta")) && lowerMain === "v")
+    || (lowerMods.has("shift") && lowerMain === "insert");
+  const isPrintable = (mods.length === 0 || (mods.length === 1 && lowerMods.has("shift"))) && (singleChar || main === "Space");
+  const isEnter = mods.length === 0 && main === "Enter";
+  return { valid: true, isPaste, isPrintable, isEnter };
+}
+
 function mapConfirmErrorCode(code: string): BridgeErrorCode {
   if (code === "shared_tab_origin_locked") return "origin_locked";
   return code as BridgeErrorCode;
@@ -145,6 +216,13 @@ export class PwExecutor implements BrowserHands {
     this.tasks = opts.tasks;
     this.wsServer = opts.wsServer;
     this.relay = opts.relay;
+    // ARGUS-02/03: clear per-page pendingDialog whenever Chrome closes a dialog externally.
+    this.relay.setDialogClosedListener((taskId, tabId) => {
+      const state = this.states.get(taskId);
+      if (!state) return;
+      const page = state.pageByTabId.get(tabId);
+      if (page) state.pendingDialogs.delete(page);
+    });
   }
 
   async dispose(): Promise<void> {
@@ -186,22 +264,25 @@ export class PwExecutor implements BrowserHands {
       epoch: gated.epoch,
       browser,
       context,
+      pageByTabId: new Map(),
+      tabIdByPage: new WeakMap(),
       snapshots: new Map(),
       snapshotCounter: 0,
-      pendingDialog: null,
-      dialogWaiters: [],
+      pendingDialogs: new Map(),
+      dialogWaiters: new Map(),
       closing: false,
     };
     this.states.set(gated.taskId, state);
     browser.on("disconnected", () => {
       if (this.states.get(gated.taskId) === state) this.states.delete(gated.taskId);
     });
-    for (const page of context.pages()) this.attachDialogListener(state, page);
-    context.on("page", (page) => this.attachDialogListener(state, page));
+    for (const page of context.pages()) this.wirePage(state, page);
+    context.on("page", (page) => this.wirePage(state, page));
+    await Promise.all(context.pages().map((page) => this.registerPageIdentity(state, page)));
     return state;
   }
 
-  private attachDialogListener(state: TaskState, page: Page): void {
+  private wirePage(state: TaskState, page: Page): void {
     page.on("dialog", (dialog) => {
       if (state.closing) return;
       const info: PendingDialogInfo = {
@@ -211,28 +292,75 @@ export class PwExecutor implements BrowserHands {
         defaultValue: dialog.defaultValue(),
         openedAt: Date.now(),
       };
-      state.pendingDialog = info;
-      const waiters = state.dialogWaiters.splice(0);
+      state.pendingDialogs.set(page, info);
+      const waiters = state.dialogWaiters.get(page)?.splice(0) ?? [];
       for (const resolve of waiters) resolve(info);
     });
+    // ARGUS-02: main-frame navigation or page close always clears any open JS dialog on that page.
+    page.on("framenavigated", (frame) => {
+      if (frame === page.mainFrame()) state.pendingDialogs.delete(page);
+    });
+    page.on("close", () => {
+      state.pendingDialogs.delete(page);
+      state.dialogWaiters.delete(page);
+      const tabId = state.tabIdByPage.get(page);
+      if (typeof tabId === "number" && state.pageByTabId.get(tabId) === page) {
+        state.pageByTabId.delete(tabId);
+      }
+    });
+    void this.registerPageIdentity(state, page);
   }
 
-  async closeTask(taskId: string, _reason = "closed"): Promise<void> {
+  /** ARGUS-08: resolve exact tabId for a Playwright Page via inert nonce correlation on its CDP sessionId (no Target.attachToTarget). */
+  private async registerPageIdentity(state: TaskState, page: Page): Promise<number | null> {
+    const known = state.tabIdByPage.get(page);
+    if (typeof known === "number") return known;
+    if (state.closing || page.isClosed()) return null;
+    const nonce = `tb_id_${randomUUID()}`;
+    const waitTabId = this.relay.waitForPageIdentity(nonce, 2500);
+    try {
+      const evalPromise = page.evaluate((x) => x, nonce);
+      evalPromise.catch(() => {});
+      await Promise.race([evalPromise, sleep(2500)]);
+      const tabId = await waitTabId;
+      if (typeof tabId === "number") {
+        state.pageByTabId.set(tabId, page);
+        state.tabIdByPage.set(page, tabId);
+        return tabId;
+      }
+    } catch {
+      // Best-effort: page may have closed or be blocked by a dialog.
+    }
+    return null;
+  }
+
+  async closeTask(taskId: string, reason = "closed"): Promise<void> {
     const state = this.states.get(taskId);
     if (!state) {
-      this.relay.closeTask(taskId, { notifyExtension: true, reason: "closed" });
+      this.relay.closeTask(taskId, { notifyExtension: true, reason });
       return;
     }
     state.closing = true;
-    state.pendingDialog = null;
+    state.pendingDialogs.clear();
+    state.dialogWaiters.clear();
+    state.pageByTabId.clear();
     this.states.delete(taskId);
-    await state.browser.close().catch(() => {});
-    this.relay.closeTask(taskId, { notifyExtension: true, reason: "closed" });
+    // Close the relay first so the extension receives the exact reason (e.g. "reconnect" vs "closed")
+    // before Playwright's WS close fires a generic "playwright_closed".
+    this.relay.closeTask(taskId, { notifyExtension: true, reason });
+    await Promise.race([state.browser.close().catch(() => {}), sleep(1000)]);
   }
 
   closeTab(taskId: string, tabId: number): void {
     const state = this.states.get(taskId);
-    if (state) state.snapshots.delete(tabId);
+    if (!state) return;
+    state.snapshots.delete(tabId);
+    const page = state.pageByTabId.get(tabId);
+    if (page) {
+      state.pendingDialogs.delete(page);
+      state.dialogWaiters.delete(page);
+      state.pageByTabId.delete(tabId);
+    }
   }
 
   /** Diagnostics for tests: the pages playwrght-core actually sees in this task's connection. */
@@ -254,19 +382,24 @@ export class PwExecutor implements BrowserHands {
   private async pageForTab(state: TaskState, task: TaskRecord, tabId?: number): Promise<{ page: Page; tabId: number }> {
     const targetTabId = typeof tabId === "number" ? tabId : task.tabs[0]?.tabId;
     if (typeof targetTabId !== "number") throw new HandsError("tab_not_in_task", "La tarea no tiene pestañas abiertas.");
-    const idx = task.tabs.findIndex((tb) => tb.tabId === targetTabId);
-    if (idx < 0) throw new HandsError("tab_not_in_task", "Esa pestaña no pertenece a esta tarea.");
-    // Target.attachedToTarget events are emitted in task.tabs order (new tabs append to
-    // both lists), so Playwright's default-context pages line up with task.tabs.
-    const deadline = Date.now() + 1500;
-    let pages = state.context.pages().filter((p) => !p.isClosed());
-    while (pages.length <= idx && Date.now() < deadline) {
-      await sleep(25);
-      pages = state.context.pages().filter((p) => !p.isClosed());
+    if (!task.tabs.some((tb) => tb.tabId === targetTabId)) {
+      throw new HandsError("tab_not_in_task", "Esa pestaña no pertenece a esta tarea.");
     }
-    const page = pages[idx];
-    if (!page) throw new HandsError("cdp_error", "playwright-core aún no ve la pestaña de la tarea en el relay.");
-    return { page, tabId: targetTabId };
+    // ARGUS-08: resolve strictly by tabId identity (never by positional index in context.pages()).
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      const existing = state.pageByTabId.get(targetTabId);
+      if (existing && !existing.isClosed()) return { page: existing, tabId: targetTabId };
+      for (const p of state.context.pages()) {
+        if (!p.isClosed() && state.tabIdByPage.get(p) === undefined) {
+          await this.registerPageIdentity(state, p);
+        }
+      }
+      const mapped = state.pageByTabId.get(targetTabId);
+      if (mapped && !mapped.isClosed()) return { page: mapped, tabId: targetTabId };
+      await sleep(25);
+    }
+    throw new HandsError("cdp_error", "playwright-core aún no identifica la pestaña solicitada en el relay.");
   }
 
   private async confirmViaExtension(gated: GatedTask, tabId: number, args: Record<string, unknown>): Promise<void> {
@@ -286,11 +419,11 @@ export class PwExecutor implements BrowserHands {
     if (!result.ok) throw new HandsError(mapConfirmErrorCode(result.error.code), result.error.message);
   }
 
-  private async sensitiveCheckViaExtension(gated: GatedTask, url: string): Promise<boolean> {
+  private async sensitiveCheckViaExtension(gated: GatedTask, tabId: number, url: string): Promise<boolean> {
     const result = await this.wsServer.request(
       gated.deviceId,
       "cmd",
-      { cmd: { taskId: gated.taskId, epoch: gated.epoch, op: "sensitiveCheck", args: { url } } },
+      { cmd: { taskId: gated.taskId, epoch: gated.epoch, op: "sensitiveCheck", args: { tabId, url } } },
       this.opts.cmdTimeoutMs ?? 10_000,
     );
     if (!result.ok) throw new HandsError(mapConfirmErrorCode(result.error.code), result.error.message);
@@ -320,24 +453,26 @@ export class PwExecutor implements BrowserHands {
     return "";
   }
 
-  private async maybeDialogOpened(state: TaskState): Promise<{ type: string; message: string; defaultValue: string } | null> {
-    const pending = state.pendingDialog;
+  private maybeDialogOpened(state: TaskState, page: Page): { type: string; message: string; defaultValue: string } | null {
+    const pending = state.pendingDialogs.get(page);
     if (!pending) return null;
     return { type: pending.type, message: pending.message, defaultValue: pending.defaultValue };
   }
 
   /**
-   * Run a Playwright action while racing against a dialog opening. A JS dialog blocks the
-   * renderer and would otherwise hang the action until timeout; return dialogOpened
+   * Run a Playwright action while racing against a dialog opening on THIS page. A JS dialog
+   * blocks the renderer and would otherwise hang the action until timeout; return dialogOpened
    * instead and let mybrowser_act { action: "dialog" } resolve it.
    */
-  private async runWithDialogRace(state: TaskState, action: Promise<unknown>): Promise<{ dialog: PendingDialogInfo | null; value: unknown }> {
-    if (state.pendingDialog) {
-      throw new HandsError("blocked_by_dialog", "Hay un diálogo JS pendiente; resuélvelo con mybrowser_act { action: \"dialog\", accept, promptText? }.");
+  private async runWithDialogRace(state: TaskState, page: Page, action: Promise<unknown>): Promise<{ dialog: PendingDialogInfo | null; value: unknown }> {
+    if (state.pendingDialogs.has(page)) {
+      throw new HandsError("blocked_by_dialog", "Hay un diálogo JS pendiente en esta pestaña; resuélvelo con mybrowser_act { action: \"dialog\", accept, promptText? }.");
     }
     let resolveDialog!: (dialog: PendingDialogInfo) => void;
     const dialogPromise = new Promise<PendingDialogInfo>((resolve) => { resolveDialog = resolve; });
-    state.dialogWaiters.push(resolveDialog);
+    const waiters = state.dialogWaiters.get(page) ?? [];
+    waiters.push(resolveDialog);
+    state.dialogWaiters.set(page, waiters);
     // If the dialog wins the race the action promise may still settle later (possibly with
     // an error after the dialog is dismissed); swallow it so it never becomes unhandled.
     action.catch(() => {});
@@ -354,11 +489,15 @@ export class PwExecutor implements BrowserHands {
       if (late.kind === "dialog") return { dialog: late.dialog, value: undefined };
       return { dialog: null, value: first.value };
     } catch (err) {
-      if (state.pendingDialog) return { dialog: state.pendingDialog, value: undefined };
+      const pending = state.pendingDialogs.get(page);
+      if (pending) return { dialog: pending, value: undefined };
       throw err;
     } finally {
-      const idx = state.dialogWaiters.indexOf(resolveDialog);
-      if (idx >= 0) state.dialogWaiters.splice(idx, 1);
+      const list = state.dialogWaiters.get(page);
+      if (list) {
+        const idx = list.indexOf(resolveDialog);
+        if (idx >= 0) list.splice(idx, 1);
+      }
     }
   }
 
@@ -398,16 +537,59 @@ export class PwExecutor implements BrowserHands {
 
   // ---------------------------------------------------------------- snapshot
 
+  /**
+   * ARGUS-01: identify sensitive input refs in the snapshot and fail-closed if inspection
+   * fails or exceeds the per-snapshot budget so secrets (password, card, OTP) never leak.
+   */
+  private async findSensitiveRefs(page: Page, refs: Map<string, SnapshotRefInfo>): Promise<Set<string>> {
+    const sensitive = new Set<string>();
+    const candidates: string[] = [];
+    for (const [ref, info] of refs) {
+      const role = info.role.toLowerCase();
+      if (INPUT_ROLES.has(role) || isSensitiveField({ name: info.name })) {
+        candidates.push(ref);
+      }
+    }
+    if (candidates.length === 0) return sensitive;
+    const toInspect = candidates.slice(0, MAX_SENSITIVE_CHECK_REFS);
+    // Fail-closed: any input ref beyond the budget is treated as sensitive and redacted.
+    for (let i = MAX_SENSITIVE_CHECK_REFS; i < candidates.length; i++) {
+      sensitive.add(candidates[i]!);
+    }
+    for (let i = 0; i < toInspect.length; i += SENSITIVE_CHECK_BATCH) {
+      const batch = toInspect.slice(i, i + SENSITIVE_CHECK_BATCH);
+      await Promise.all(batch.map(async (ref) => {
+        try {
+          const loc = page.getByRef(ref);
+          const attrs = await this.describeElementForPolicy(loc, 1500);
+          if (isSensitiveField({
+            type: attrs.type,
+            autocomplete: attrs.autocomplete,
+            name: attrs.name,
+            id: attrs.id,
+          })) {
+            sensitive.add(ref);
+          }
+        } catch {
+          // Fail-closed: if we could not verify whether this input is sensitive, redact it.
+          sensitive.add(ref);
+        }
+      }));
+    }
+    return sensitive;
+  }
+
   async snapshot(gated: GatedTask, args: Record<string, any>): Promise<ToolOutcome> {
     const state = await this.ensureState(gated);
     const task = this.currentTask(gated.taskId);
     const { page, tabId } = await this.pageForTab(state, task, typeof args.tab === "number" ? args.tab : undefined);
     const url = stripUrlForSummary(page.url());
     const last = state.snapshots.get(tabId);
+    const pendingDialog = state.pendingDialogs.get(page) ?? null;
 
-    if (state.pendingDialog) {
-      // Renderer is blocked while a JS dialog is open: never call ariaSnapshot here, it
-      // would hang. Report the pending dialog and reuse the last known tree.
+    if (pendingDialog) {
+      // Renderer is blocked while a JS dialog is open on THIS page: never call ariaSnapshot,
+      // it would hang. Report the pending dialog and reuse the last known redacted tree.
       state.snapshotCounter += 1;
       const snapshotId = `snap_${Date.now().toString(36)}_${state.snapshotCounter}`;
       const payload: Record<string, unknown> = {
@@ -417,7 +599,7 @@ export class PwExecutor implements BrowserHands {
         title: last?.title ?? "",
         untrusted: true,
         ariaTree: last?.ariaTree ?? "",
-        pendingDialog: { type: state.pendingDialog.type, message: state.pendingDialog.message, defaultValue: state.pendingDialog.defaultValue },
+        pendingDialog: { type: pendingDialog.type, message: pendingDialog.message, defaultValue: pendingDialog.defaultValue },
         ...(last?.truncated ? { truncated: true, truncatedNotice: `ariaTree truncado a ${MAX_SNAPSHOT_BYTES} bytes.` } : {}),
       };
       if (last) {
@@ -432,13 +614,16 @@ export class PwExecutor implements BrowserHands {
     } catch (err) {
       throw this.mapPlaywrightError(err, gated.taskId);
     }
-    const { text, truncated } = truncateUtf8(fullTree, MAX_SNAPSHOT_BYTES);
+    const { text: boundedText, truncated } = truncateUtf8(fullTree, MAX_SNAPSHOT_BYTES);
+    const refs = parseAriaRefs(boundedText);
+    const sensitiveRefs = await this.findSensitiveRefs(page, refs);
+    const text = redactAriaTree(boundedText, sensitiveRefs);
     state.snapshotCounter += 1;
     const snapshotId = `snap_${Date.now().toString(36)}_${state.snapshotCounter}`;
     let title = last?.title ?? "";
     try { title = sanitizeUntrustedTitle(await page.title()); } catch { /* keep last */ }
     const record: SnapshotRecord = {
-      snapshotId, url, title, ariaTree: text, refs: parseAriaRefs(text), at: Date.now(), truncated,
+      snapshotId, url, title, ariaTree: text, refs, sensitiveRefs, hasSensitive: sensitiveRefs.size > 0, at: Date.now(), truncated,
     };
     state.snapshots.set(tabId, record);
     const payload: Record<string, unknown> = {
@@ -466,17 +651,31 @@ export class PwExecutor implements BrowserHands {
 
     try {
       if (action === "dialog") {
-        const pending = state.pendingDialog;
+        const pending = state.pendingDialogs.get(page);
         if (!pending) throw new HandsError("invalid_arguments", "No hay ningún diálogo JS pendiente en esta pestaña.");
         const accept = args.accept === true;
         const promptText = typeof args.promptText === "string" ? args.promptText : undefined;
+        // ARGUS-05: accepting confirm/prompt/beforeunload passes through the 1-to-1 confirmation policy.
+        if (accept && (pending.type === "confirm" || pending.type === "prompt" || pending.type === "beforeunload")) {
+          const snippet = pending.message.replace(/\s+/g, " ").trim().slice(0, 80);
+          await this.confirmViaExtension(gated, tabId, {
+            actionLabel: `aceptar el diálogo «${snippet || pending.type}»`,
+            accessibleName: snippet,
+            consequential: args.consequential === true,
+          });
+        }
         try {
           if (accept) await pending.dialog.accept(promptText);
           else await pending.dialog.dismiss();
         } catch (err) {
+          // ARGUS-02: if the user already dismissed the dialog manually, clear the stale record.
+          if (/No dialog is showing|already handled/i.test(errMessage(err))) {
+            state.pendingDialogs.delete(page);
+            throw new HandsError("invalid_arguments", "El diálogo JS ya había sido cerrado fuera del bot.");
+          }
           throw this.mapPlaywrightError(err, gated.taskId);
         }
-        state.pendingDialog = null;
+        state.pendingDialogs.delete(page);
         return {
           ok: true,
           payload: {
@@ -487,8 +686,8 @@ export class PwExecutor implements BrowserHands {
         };
       }
 
-      if (state.pendingDialog) {
-        throw new HandsError("blocked_by_dialog", "Hay un diálogo JS pendiente; resuélvelo con mybrowser_act { action: \"dialog\", accept, promptText? }.");
+      if (state.pendingDialogs.has(page)) {
+        throw new HandsError("blocked_by_dialog", "Hay un diálogo JS pendiente en esta pestaña; resuélvelo con mybrowser_act { action: \"dialog\", accept, promptText? }.");
       }
 
       if (action === "navigate") {
@@ -570,11 +769,11 @@ export class PwExecutor implements BrowserHands {
               await loc.pressSequentially(text, { timeout: timeoutMs });
             }
           };
-          raced = await this.runWithDialogRace(state, doType());
+          raced = await this.runWithDialogRace(state, page, doType());
         } catch (err) {
           throw this.mapPlaywrightError(err, gated.taskId);
         }
-        const dialogOpened = raced.dialog ? await this.maybeDialogOpened(state) : null;
+        const dialogOpened = raced.dialog ? this.maybeDialogOpened(state, page) : null;
         return {
           ok: true,
           payload: { ok: true, action: "type", ref, clear, url: urlNow(), ...(dialogOpened ? { dialogOpened } : {}) },
@@ -592,11 +791,11 @@ export class PwExecutor implements BrowserHands {
         });
         let raced;
         try {
-          raced = await this.runWithDialogRace(state, loc.selectOption(values, { timeout: timeoutMs }));
+          raced = await this.runWithDialogRace(state, page, loc.selectOption(values, { timeout: timeoutMs }));
         } catch (err) {
           throw this.mapPlaywrightError(err, gated.taskId);
         }
-        const dialogOpened = raced.dialog ? await this.maybeDialogOpened(state) : null;
+        const dialogOpened = raced.dialog ? this.maybeDialogOpened(state, page) : null;
         return {
           ok: true,
           payload: { ok: true, action: "select", ref, values, url: urlNow(), ...(dialogOpened ? { dialogOpened } : {}) },
@@ -620,14 +819,33 @@ export class PwExecutor implements BrowserHands {
 
       if (action === "click" || action === "press") {
         let isFileInput = false;
+        let targetIsSensitive = false;
         let accessibleName = latest?.refs.get(ref)?.name ?? "";
-        try {
-          if (action === "click") {
-            const attrs = await this.describeElementForPolicy(loc, timeoutMs);
-            isFileInput = String(attrs.type ?? "").toLowerCase() === "file";
+        const key = action === "press" ? String(args.key ?? "") : "";
+        const keyInfo = action === "press" ? classifyPressKey(key) : null;
+        if (action === "press") {
+          if (!keyInfo?.valid) {
+            throw new HandsError("invalid_arguments", keyInfo?.reason || `Tecla no permitida: ${key}`);
           }
+          // ARGUS-06: block clipboard paste shortcuts everywhere so clipboard content cannot be exfiltrated via snapshot.
+          if (keyInfo.isPaste) {
+            throw new HandsError("operation_not_allowed", "Los atajos de pegado del portapapeles (Ctrl+V / Cmd+V / Shift+Insert) están bloqueados.");
+          }
+        }
+        try {
+          const attrs = await this.describeElementForPolicy(loc, timeoutMs);
+          isFileInput = String(attrs.type ?? "").toLowerCase() === "file";
+          targetIsSensitive = isSensitiveField({
+            type: attrs.type, autocomplete: attrs.autocomplete, name: attrs.name, id: attrs.id,
+          });
         } catch (err) {
           throw this.mapPlaywrightError(err, gated.taskId);
+        }
+        if (action === "press" && targetIsSensitive) {
+          const allowedOnSensitive = key === "Enter" || key === "Tab" || key === "Shift+Tab" || key === "Escape";
+          if (!allowedOnSensitive) {
+            throw new HandsError("sensitive_field", "No se permite interactuar con esa tecla en un campo sensible.");
+          }
         }
         if (!accessibleName) accessibleName = await this.accessibleNameFor(state, tabId, ref, loc);
         let raced;
@@ -639,25 +857,25 @@ export class PwExecutor implements BrowserHands {
             consequential: args.consequential === true,
           });
           try {
-            raced = await this.runWithDialogRace(state, loc.click({ timeout: timeoutMs }));
+            raced = await this.runWithDialogRace(state, page, loc.click({ timeout: timeoutMs }));
           } catch (err) {
             throw this.mapPlaywrightError(err, gated.taskId);
           }
         } else {
-          const key = String(args.key ?? "");
-          // Enter can submit a form; the extension confirmation policy stays authoritative.
+          // ARGUS-06 / Ada §3.5c: Enter on a page/form with sensitive inputs is consequential.
+          const formHasSensitive = Boolean(latest?.hasSensitive) || targetIsSensitive;
           await this.confirmViaExtension(gated, tabId, {
             actionLabel: `pulsar ${key} en «${accessibleName || "un elemento"}»`,
             accessibleName,
-            consequential: args.consequential === true,
+            consequential: args.consequential === true || (Boolean(keyInfo?.isEnter) && formHasSensitive),
           });
           try {
-            raced = await this.runWithDialogRace(state, loc.press(key, { timeout: timeoutMs }));
+            raced = await this.runWithDialogRace(state, page, loc.press(key, { timeout: timeoutMs }));
           } catch (err) {
             throw this.mapPlaywrightError(err, gated.taskId);
           }
         }
-        const dialogOpened = raced.dialog ? await this.maybeDialogOpened(state) : null;
+        const dialogOpened = raced.dialog ? this.maybeDialogOpened(state, page) : null;
         return {
           ok: true,
           payload: {
@@ -680,15 +898,23 @@ export class PwExecutor implements BrowserHands {
     const state = await this.ensureState(gated);
     const task = this.currentTask(gated.taskId);
     const { page, tabId } = await this.pageForTab(state, task, typeof args.tab === "number" ? args.tab : undefined);
-    if (state.pendingDialog) {
-      throw new HandsError("blocked_by_dialog", "Hay un diálogo JS pendiente; resuélvelo con mybrowser_act { action: \"dialog\" } antes de capturar.");
+    if (state.pendingDialogs.has(page)) {
+      throw new HandsError("blocked_by_dialog", "Hay un diálogo JS pendiente en esta pestaña; resuélvelo con mybrowser_act { action: \"dialog\" } antes de capturar.");
     }
     const tabInfo = task.tabs.find((tb) => tb.tabId === tabId);
-    const sensitive = await this.sensitiveCheckViaExtension(gated, tabInfo?.origin || page.url());
+    const urlBefore = page.url();
+    const sensitive = await this.sensitiveCheckViaExtension(gated, tabId, urlBefore);
     if (sensitive) throw new HandsError("sensitive_domain", "Captura denegada en un dominio sensible.");
     const fullPage = args.fullPage === true;
     const timeout = this.opts.actionTimeoutMs ?? DEFAULT_ACTION_TIMEOUT_MS;
-    const host = hostOf(page.url()) || (tabInfo?.host ?? "");
+    const host = hostOf(urlBefore) || (tabInfo?.host ?? "");
+    const verifyPostCapture = async () => {
+      const urlAfter = page.url();
+      if (urlAfter !== urlBefore) {
+        const sensitiveAfter = await this.sensitiveCheckViaExtension(gated, tabId, urlAfter);
+        if (sensitiveAfter) throw new HandsError("sensitive_domain", "Captura denegada: la pestaña navegó a un dominio sensible.");
+      }
+    };
 
     const tooBig = (buf: Buffer) => buf.length > MAX_SCREENSHOT_BYTES;
     const isPayloadTooLarge = (err: unknown) => /payload_too_large|WS frame cap/i.test(errMessage(err));
@@ -700,6 +926,7 @@ export class PwExecutor implements BrowserHands {
         if (!isPayloadTooLarge(err)) throw err;
       }
       if (buf && !tooBig(buf)) {
+        await verifyPostCapture();
         return {
           ok: true,
           payload: { taskId: gated.taskId, host, format: "png", bytes: buf.length, fullPage },
@@ -716,6 +943,7 @@ export class PwExecutor implements BrowserHands {
           if (!isPayloadTooLarge(err)) throw err;
         }
         if (buf && !tooBig(buf)) {
+          await verifyPostCapture();
           return {
             ok: true,
             payload: {
@@ -731,6 +959,7 @@ export class PwExecutor implements BrowserHands {
       for (const quality of [60, 40, 20]) {
         buf = await page.screenshot({ type: "jpeg", quality, fullPage: false, timeout });
         if (!tooBig(buf)) {
+          await verifyPostCapture();
           return {
             ok: true,
             payload: {

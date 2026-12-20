@@ -74,7 +74,36 @@ let attachedTabs = new Map(); // tabId -> { timer, taskId, autoAttach }
 /** taskId -> task-scoped CDP relay bookkeeping (active only while playwright-core is connected) */
 let cdpSessions = new Map(); // taskId -> { taskId, tabSessions: Map<tabId,{announced}>, childSessions: Map<childSessionId,{tabId,parentSessionId}> }
 let cdpKeepaliveTimer = null;
-let expectedNavigations = new Map(); // tabId -> {origin, until}
+/** tabIds with an observed open JS dialog (ARGUS-03: dismissed before reconnect announce so connectOverCDP never hangs). */
+const openDialogTabs = new Set();
+const UTF8_ENCODER = new TextEncoder();
+const MAX_CDP_WIRE_BYTES = 6 * 1024 * 1024; // 6 MiB UTF-8, safely under the bridge's 8 MiB WS maxPayload (ARGUS-04)
+
+function utf8Bytes(str) {
+  return UTF8_ENCODER.encode(str).byteLength;
+}
+
+/** ARGUS-07: strip cookies and raw cookie headers from Network.*ExtraInfo before crossing the WSS bridge. */
+function sanitizeCdpEventParams(method, params) {
+  if (!params || typeof params !== "object") return {};
+  if (method !== "Network.requestWillBeSentExtraInfo" && method !== "Network.responseReceivedExtraInfo") {
+    return params;
+  }
+  const clean = { ...params };
+  if ("associatedCookies" in clean) clean.associatedCookies = [];
+  if ("blockedCookies" in clean) clean.blockedCookies = [];
+  if ("headersText" in clean) delete clean.headersText;
+  if (clean.headers && typeof clean.headers === "object") {
+    const filtered = {};
+    for (const [k, v] of Object.entries(clean.headers)) {
+      const lower = k.toLowerCase();
+      if (lower === "cookie" || lower === "set-cookie") continue;
+      filtered[k] = v;
+    }
+    clean.headers = filtered;
+  }
+  return clean;
+}
 let confirms = new Map(); // id -> pending confirmation
 let taskQueues = new Map(); // taskId -> Promise chain
 let lastActAt = new Map(); // taskId -> timestamp
@@ -531,12 +560,26 @@ async function ensureAttached(task, tabId) {
     throw new CmdError("debugger_unavailable", `No se pudo adjuntar el depurador: ${msg}`);
   }
   attachedTabs.set(tabId, { timer: null, taskId: task.taskId, autoAttach: false });
-  try { await cdp.send({ tabId }, "Page.enable", {}); } catch { /* best effort */ }
-  try { await cdp.send({ tabId }, "Page.setLifecycleEventsEnabled", { enabled: true }); } catch { /* best effort */ }
+  // ARGUS-03: if this tab had an open JS dialog before (re)attach, dismiss it BEFORE
+  // Page.enable / Page.setLifecycleEventsEnabled, which block in Chromium while a dialog is up.
+  if (openDialogTabs.has(tabId)) {
+    await cdp.send({ tabId }, "Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
+    openDialogTabs.delete(tabId);
+  }
+  const cdpWithTimeout = (method, params, ms = 1500) => Promise.race([
+    cdp.send({ tabId }, method, params),
+    sleep(ms).then(() => { throw new Error(`init timeout: ${method}`); }),
+  ]);
+  try { await cdpWithTimeout("Page.enable", {}); } catch {
+    // Fallback: an unseen JS dialog opened while detached can block Page.enable.
+    await cdp.send({ tabId }, "Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
+    try { await cdpWithTimeout("Page.enable", {}, 1000); } catch { /* best effort */ }
+  }
+  try { await cdpWithTimeout("Page.setLifecycleEventsEnabled", { enabled: true }); } catch { /* best effort */ }
   try {
     // OOPIF/child frames auto-attach: waitForDebuggerOnStart stays false so owned tabs are
     // never paused; Playwright's per-session Target.setAutoAttach is acknowledged by policy.
-    await cdp.send({ tabId }, "Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
+    await cdpWithTimeout("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
     const entry = attachedTabs.get(tabId);
     if (entry) entry.autoAttach = true;
   } catch { /* OOPIF auto-attach unavailable: same-process frames still work */ }
@@ -700,20 +743,28 @@ function buildTabTargetInfo(tabId, tab) {
 }
 
 function emitCdpEvent(task, method, params, sessionId) {
-  wsSend({
+  const cleanParams = sanitizeCdpEventParams(method, params);
+  const msg = {
     type: "cdp.event",
     taskId: task.taskId,
     epoch: task.epoch,
     method,
-    params: params || {},
+    params: cleanParams,
     ...(sessionId ? { sessionId } : {}),
-  });
+  };
+  const bytes = utf8Bytes(JSON.stringify({ v: PROTOCOL_VERSION, ...msg }));
+  if (bytes > MAX_CDP_WIRE_BYTES) {
+    // ARGUS-04: drop oversized CDP event rather than blowing up the device WebSocket.
+    logEvent("cdp", `Evento CDP ${method} omitido (${bytes} bytes > tope WS).`);
+    return;
+  }
+  wsSend(msg);
 }
 
 function getCdpSession(task) {
   let sess = cdpSessions.get(task.taskId);
-  if (!sess) {
-    sess = { taskId: task.taskId, tabSessions: new Map(), childSessions: new Map() };
+  if (!sess || sess.epoch !== task.epoch) {
+    sess = { taskId: task.taskId, epoch: task.epoch, tabSessions: new Map(), childSessions: new Map() };
     cdpSessions.set(task.taskId, sess);
   }
   return sess;
@@ -785,11 +836,29 @@ async function runSyntheticCdp(task, sess, verdict) {
     case "sessionAutoAttach":
     case "runIfWaitingForDebugger":
       return verdict.result || {};
+    case "sessionTargetInfo": {
+      const tabId = verdict.params?.tabId;
+      const tab = typeof tabId === "number" ? await chrome.tabs.get(tabId).catch(() => null) : null;
+      if (!tab) throw new CmdError("tab_not_in_task", "La pestaña ya no existe.");
+      return { targetInfo: buildTabTargetInfo(tabId, tab) };
+    }
     case "setAutoAttach": {
       for (const tb of [...task.tabs]) {
         const tab = await chrome.tabs.get(tb.tabId).catch(() => null);
         if (!tab) continue;
+        const wasAttached = attachedTabs.has(tb.tabId);
         await ensureAttached(task, tb.tabId);
+        // ARGUS-03: if a tab already had an open JS dialog (while still attached) on reconnect,
+        // dismiss it before announcing so playwright-core's initial Page.getFrameTree never hangs.
+        if (openDialogTabs.has(tb.tabId)) {
+          await cdp.send({ tabId: tb.tabId }, "Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
+          openDialogTabs.delete(tb.tabId);
+        }
+        // On reconnect against an already-attached debugger session, reset Runtime so the new
+        // playwright-core client's Runtime.enable re-emits Runtime.executionContextCreated.
+        if (wasAttached) {
+          await cdp.send({ tabId: tb.tabId }, "Runtime.disable", {}).catch(() => {});
+        }
         const state = sess.tabSessions.get(tb.tabId);
         if (state?.announced) continue;
         sess.tabSessions.set(tb.tabId, { announced: true });
@@ -858,14 +927,14 @@ async function handleCdpSend(msg) {
   const reply = (payload) => wsSend({ type: "cdp.result", cdpId, ...payload });
   const replyBounded = (result) => {
     const payload = result ?? {};
-    const serializedLen = JSON.stringify(payload).length;
-    if (serializedLen > 6 * 1024 * 1024) {
+    const wireBytes = utf8Bytes(JSON.stringify({ v: PROTOCOL_VERSION, type: "cdp.result", cdpId, ok: true, result: payload }));
+    if (wireBytes > MAX_CDP_WIRE_BYTES) {
       reply({
         ok: false,
         error: {
           code: "cdp_error",
           cdpCode: -32000,
-          message: `payload_too_large: CDP result (${serializedLen} chars) exceeds WS frame cap`,
+          message: `payload_too_large: CDP result (${wireBytes} bytes) exceeds WS frame cap`,
         },
       });
       return;
@@ -907,6 +976,8 @@ async function handleCdpSend(msg) {
     }
     assertEpoch(gated, epoch);
     const { tabId, target } = resolveDebuggerTarget(gated, sess, sessionId);
+    // ARGUS-10: verify live shared-tab origin lock before forwarding any session CDP command.
+    if (gated.kind === "shared") await assertSharedLocked(gated, tabId);
     const result = await cdp.send(target, method, params);
     noteActivity(tabId);
     if (gated.state === "standby") {
@@ -993,9 +1064,12 @@ async function handleCmd(msg) {
       const tabId = resolveTaskTab(gated, args);
       data = await handleConfirmCmd(gated, tabId, args, epoch);
     } else if (op === "sensitiveCheck") {
-      // B1: screenshot refused on sensitive domains (config lives in the extension).
-      const url = typeof args.url === "string" ? args.url : "";
-      data = { sensitive: isSensitiveDomain(url, config.sensitiveDomains) };
+      // B1 / ARGUS-11: read live tab URL in the extension instead of trusting a stale bridge copy.
+      const tabId = resolveTaskTab(gated, args);
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (gated.kind === "shared") await assertSharedLocked(gated, tabId);
+      const liveUrl = tab?.url || (typeof args.url === "string" ? args.url : "");
+      data = { sensitive: isSensitiveDomain(liveUrl, config.sensitiveDomains) };
     } else if (op === "openTab") {
       if (gated.kind === "shared") throw new CmdError("origin_locked", "Una pestaña compartida no abre pestañas nuevas; usa tu grupo propio.");
       const target = typeof args.url === "string" ? args.url : "";
@@ -1319,8 +1393,23 @@ function ensureWsConnection(force = false) {
     } else if (msg.type === "cdp.send") {
       await handleCdpSend(msg);
     } else if (msg.type === "cdp.detach" && typeof msg.taskId === "string") {
-      // Bridge closed the task's playwright-core connection: detach its debuggers cleanly.
-      await closeTaskCdpSession(msg.taskId, typeof msg.reason === "string" ? msg.reason : "bridge_detach", { notifyBridge: false });
+      // Bridge closed the task's playwright-core connection.
+      // Ignore stale-epoch detaches so a reconnect's old-epoch teardown never tears down the new epoch's session.
+      const reason = typeof msg.reason === "string" ? msg.reason : "bridge_detach";
+      const curTask = tasks[msg.taskId];
+      const curSess = cdpSessions.get(msg.taskId);
+      const staleEpoch = typeof msg.epoch === "number" && (
+        (curTask && msg.epoch < curTask.epoch)
+        || (curSess && msg.epoch < curSess.epoch)
+      );
+      if (staleEpoch) {
+        if (curSess && curSess.epoch <= msg.epoch) cdpSessions.delete(msg.taskId);
+      } else if (reason === "reconnect") {
+        // Reconnect replaces the Playwright WS client without tearing down active debuggers.
+        cdpSessions.delete(msg.taskId);
+      } else {
+        await closeTaskCdpSession(msg.taskId, reason, { notifyBridge: false });
+      }
     } else if (msg.type === "cmd") {
       await replyResult(msg.id, () => handleCmd(msg));
     } else if (msg.type === "task.create") {
@@ -1704,6 +1793,22 @@ chrome.debugger.onEvent.addListener(async (source, method, params) => {
     emitCdpEvent(task, method, params || {}, parentSessionId);
     return;
   }
+  if (method === "Page.javascriptDialogOpening") {
+    openDialogTabs.add(tabId);
+  } else if (method === "Page.javascriptDialogClosed") {
+    openDialogTabs.delete(tabId);
+  } else if (method === "Page.frameNavigated" && !sourceSessionId && !params?.frame?.parentId) {
+    // ARGUS-10: proactively cut shared tasks on main-frame cross-origin navigation before forwarding.
+    openDialogTabs.delete(tabId);
+    if (task.kind === "shared" && task.lockedOrigin && typeof params?.frame?.url === "string") {
+      const navOrigin = originOf(params.frame.url);
+      if (navOrigin !== task.lockedOrigin) {
+        await endTaskLocal(task.taskId, "origin_changed", true);
+        logEvent("task", `La pestaña compartida cambió de origen: acceso de ${task.botSlug} terminado.`);
+        return;
+      }
+    }
+  }
   emitCdpEvent(task, method, params || {}, sourceSessionId ?? virtualSessionForTab(tabId));
 });
 
@@ -1755,14 +1860,9 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       return;
     }
     if (task.kind === "shared" && task.lockedOrigin && check.origin !== task.lockedOrigin) {
-      const expected = expectedNavigations.get(tabId);
-      const botInitiated = expected && expected.origin === check.origin && expected.until > Date.now();
-      if (!botInitiated) {
-        await endTaskLocal(task.taskId, "origin_changed", true);
-        logEvent("task", `La pestaña compartida cambió de origen: acceso de ${task.botSlug} terminado.`);
-        return;
-      }
-      expectedNavigations.delete(tabId);
+      await endTaskLocal(task.taskId, "origin_changed", true);
+      logEvent("task", `La pestaña compartida cambió de origen: acceso de ${task.botSlug} terminado.`);
+      return;
     }
     const entry = task.tabs.find((tb) => tb.tabId === tabId);
     if (entry) {

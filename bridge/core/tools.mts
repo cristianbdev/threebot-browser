@@ -288,9 +288,18 @@ export class ToolExecutor {
         taskId: gated.taskId, epoch: gated.epoch, op: "openTab", args: { url },
       });
       if (!result.ok) return { ok: false, error: result.error };
-      const data = typeof result.data === "object" && result.data !== null ? result.data : {};
+      const data = typeof result.data === "object" && result.data !== null ? result.data as Record<string, unknown> : {};
+      const tabId = typeof data.tabId === "number" ? data.tabId : undefined;
       this.deps.tasks.noteCommand(gated.taskId);
-      return { ok: true, payload: { ...data, task: gated.taskId, host: new URL(url).hostname } };
+      return {
+        ok: true,
+        payload: {
+          ...data,
+          task: gated.taskId,
+          ...(tabId !== undefined ? { tab: tabId } : {}),
+          host: new URL(url).hostname,
+        },
+      };
     }
 
     const result = await this.deps.wsServer.request(deviceId, "task.create", {
