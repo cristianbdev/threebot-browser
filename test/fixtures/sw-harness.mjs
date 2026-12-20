@@ -51,9 +51,10 @@ globalThis.chrome = {
   },
   storage: {
     local: { get: async () => { await sleep(STORAGE_DELAY); return JSON.parse(JSON.stringify(storageLocal)); }, set: async () => {} },
-    session: { get: async () => { await sleep(STORAGE_DELAY); return JSON.parse(JSON.stringify(storageSession)); }, set: async (v) => { Object.assign(storageSession, JSON.parse(JSON.stringify(v))); } },
+    session: { get: async () => { await sleep(STORAGE_DELAY); return JSON.parse(JSON.stringify(storageSession)); }, set: async (v) => { Object.assign(storageSession, JSON.parse(JSON.stringify(v))); }, remove: async (k) => { delete storageSession[k]; } },
   },
   tabs: {
+    TAB_ID_NONE: -1,
     onCreated: ev("tabs.onCreated"), onUpdated: ev("tabs.onUpdated"), onRemoved: ev("tabs.onRemoved"),
     get: async (id) => ({ id, url: tabUrl, title: "T", status: "complete", windowId: 1 }),
     query: async () => [], create: async () => ({ id: 99 }), group: async () => 1, remove: async () => {},
@@ -68,10 +69,12 @@ globalThis.chrome = {
     create: (id, opts, cb) => { notifications.push({ id, title: opts?.title }); cb?.(); return Promise.resolve(id); }, clear: () => {},
   },
   runtime: {
-    onConnect: ev("runtime.onConnect"), onMessage: ev("runtime.onMessage"),
+    onConnect: ev("runtime.onConnect"), onMessage: ev("runtime.onMessage"), onMessageExternal: ev("runtime.onMessageExternal"),
     onInstalled: ev("runtime.onInstalled"), onStartup: ev("runtime.onStartup"),
-    getManifest: () => ({ version: "0.2.0" }), lastError: undefined,
+    getManifest: () => ({ version: "0.3.0" }), lastError: undefined,
+    id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   },
+  declarativeNetRequest: { updateSessionRules: async () => {}, getSessionRules: async () => [] },
   action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setTitle: async () => {} },
   sidePanel: { setPanelBehavior: () => {} },
 };

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Threebot Browser",
-  "version": "0.2.0",
-  "description": "Side Panel nativo de Threebot con control supervisado del navegador por tarea (ADR-0002).",
+  "version": "0.3.0",
+  "description": "Panel lateral con Threebot real embebido y control supervisado del navegador por tarea (ADR-0003).",
   "minimum_chrome_version": "120",
   "permissions": [
     "sidePanel",
@@ -12,12 +12,20 @@
     "alarms",
     "idle",
     "storage",
-    "notifications"
+    "notifications",
+    "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [
     "https://cristianbdev-hp.tail3c914c.ts.net:10005/*",
-    "https://cristianbdev-hp.tail3c914c.ts.net:10007/*"
+    "wss://cristianbdev-hp.tail3c914c.ts.net:10005/*",
+    "https://cristianbdev-hp.tail3c914c.ts.net:10007/*",
+    "wss://cristianbdev-hp.tail3c914c.ts.net:10007/*"
   ],
+  "externally_connectable": {
+    "matches": [
+      "https://cristianbdev-hp.tail3c914c.ts.net:10005/*"
+    ]
+  },
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",

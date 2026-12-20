@@ -10,6 +10,22 @@ declare namespace chrome {
     }
     function connect(info?: { name?: string }): Port;
     function sendMessage(message: unknown): Promise<any>;
+    function getManifest(): { version?: string };
+    const id: string;
     const lastError: { message?: string } | undefined;
+  }
+  namespace tabs {
+    interface Tab {
+      id?: number;
+      url?: string;
+    }
+    function getCurrent(): Promise<Tab | undefined>;
+    function create(createProperties: { url?: string }): Promise<Tab>;
+  }
+  namespace windows {
+    interface Window {
+      id?: number;
+    }
+    function getCurrent(): Promise<Window | undefined>;
   }
 }

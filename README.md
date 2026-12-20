@@ -3,36 +3,128 @@
 Supervised browser collaboration for Threebot Bots (Chromium MV3 extension + local HP bridge).
 Designed as a standalone private repository with a clean integration path into `swk-tools/threebot` (`#497`).
 
-Vertical slice 1 implements ADR-0002: a native Side Panel (React 19 + Vite + Tailwind 4) whose
-chat is relayed by the bridge to T3 with a reduced-scope token, and whose browser control is
-granted per task by the user's own enablement decisions in the extension.
+Embed v3 (ADR-0003) replaces the old native panel chat: the Side Panel now embeds the **real
+Threebot UI** in an iframe and authenticates it with a revocable per-browser device credential
+that the extension injects via `declarativeNetRequest` (never visible to page JavaScript).
+The panel keeps only the trust-anchoring pieces outside the iframe: bot enablement, the
+active-tab authority, one-shot confirmations, Stop/Stop all, and a 3+1-part diagnosis.
 
 ## Layout
 
-- `shared/browser-protocol.mts` — zero-dependency v2 protocol (tasks, scopes, chat relay, typed errors), denylist, and sanitization helpers.
-- `bridge/core/` — pure logic (`devices.mts` with browser/chat scopes, `tasks.mts`, `chat-policy.mts` allowlist, `tools.mts` for `mybrowser_*`).
-- `bridge/adapters/` — standalone adapters (`ws-server.mts`, loopback-only `mcp-http.mts`, Unix-socket `admin-socket.mts`, 0600 `store-json.mts`, `t3-chat.mts`).
-- `extension/` — MV3 extension: service worker under `src/sw/` (closed CDP allowlist) and React Side Panel under `src/panel/`. Build with `npm --prefix extension run build` → `extension/dist/` (load that folder unpacked in Brave).
-- `vendor/threebot/` — read-only vendored Threebot modules (see `scripts/sync-threebot.mts` + `MANIFEST.json`).
+- `shared/browser-protocol.mts` — zero-dependency v2 protocol (tasks, the single `browser` scope, typed errors), hard scheme denylist, and sanitization helpers. There is no chat relay anymore.
+- `bridge/core/` — pure logic (`devices.mts` pairing with TTL flags, `tasks.mts`, `tools.mts` for `mybrowser_*`).
+- `bridge/adapters/` — standalone adapters (`ws-server.mts`, loopback-only `mcp-http.mts`, Unix-socket `admin-socket.mts`, 0600 `store-json.mts`).
+- `extension/` — MV3 extension: service worker under `src/sw/` (closed CDP allowlist, DNR rule, shared-tab authority) and the lightweight React panel under `src/panel/` (iframe + pure `embedBridge.ts`). Build with `npm --prefix extension run build` → `extension/dist/` (load that folder unpacked).
 - `test/` — Node native test suite (`npm test`).
 
-## Run (vertical slice 1)
+## Run
 
-- Install bridge deps once: `npm --prefix bridge install`
+- Install deps once: `npm --prefix bridge install && npm --prefix extension install`
 - Start bridge: `node bridge/main.mts` (WS `127.0.0.1:3791`, MCP loopback-only `127.0.0.1:3792`, admin on the Unix socket below)
 - Expose WS on tailnet only: `tailscale serve --bg --https=10007 http://127.0.0.1:3791`
-- Chat token (read+operate scopes only): `node bridge/cli.mts t3 setup`
-- Pair a browser: `node bridge/cli.mts pair --scope browser,chat` (default scope is `browser` only)
+- Pair a browser: `node bridge/cli.mts pair --ttl 24h` (choices: `1h`, `24h`, `7d`; default `24h`)
 - Enable a bot for MCP: `node bridge/cli.mts bots enable <slug>`
-- Grant/revoke a scope: `node bridge/cli.mts devices grant <deviceId> chat`
 - Check health & security invariants: `node bridge/cli.mts doctor`
-- Build the extension: `npm --prefix extension install && npm --prefix extension run build`, then load `extension/dist/` unpacked in Brave
+- Build the extension: `npm --prefix extension run build`, then load `extension/dist/` unpacked
 - Run tests: `npm test`
 
 State lives in `$XDG_STATE_HOME/threebot-browser` (fallback `~/.local/state/threebot-browser`, dir `0700`, files `0600`); the admin socket is `$XDG_RUNTIME_DIR/threebot-browser/admin.sock` (`0600`). Override both with `THREEBOT_BROWSER_DATA_DIR` / `THREEBOT_BROWSER_ADMIN_SOCK` (tests do).
 
-## Not in slice 1 (S8–S9 seams)
+## Two one-time pairings (read this before assuming anything expired)
 
-Side chats, fresh-context new sessions, model picker UI, attachments upload, and the CDP-heavy
-actions (`select`/`scroll`/`dialog`, OOPIF). The protocol, policy tables and panel structure
-already leave clean seams for them.
+Pairing happens **twice, once each**, with two different credentials:
+
+1. **Threebot approval (browser → Threebot).** From the panel, “Aprobar en Threebot” opens a
+   normal tab where you approve this extension (with a 4-character code cross-check). Threebot
+   stores only a hash of the device secret (0600, outside node-sync) and hands the secret to
+   the extension once. Changing your Threebot password revokes all paired browsers.
+2. **Bridge code (extension → bridge).** `pair --ttl 1h|24h|7d` (default `24h`, single-use,
+   max 5 attempts, never indefinite) prints a one-time code. **The TTL is only the window to
+   redeem that code once.** After redemption the browser stays paired indefinitely until the
+   device is revoked — the TTL does **not** expire a paired device, and there is no periodic
+   re-pairing.
+
+Revoke either side independently: Settings → Remote access → *Paired browsers* in Threebot
+(row 0 of the diagnosis), or `devices revoke <id> browser` / revoke-all on the bridge (row 1).
+
+## Extension ↔ MCP are separate (diagnosis rows 0–3)
+
+The extension **never registers MCP automatically**. The `···` menu diagnoses four distinct
+halves, each with its own owner:
+
+| # | Half | Who knows | Fix |
+|---|---|---|---|
+| 0 | Threebot approved this browser | Extension (stored credential) | “Aprobar en Threebot” |
+| 1 | Extension ↔ bridge | Extension (WSS) | Pair with a code / reconnect |
+| 2 | Bot enabled in this browser | Extension (local allowlist) | Toggle in the panel |
+| 3 | MCP `mybrowser` registered for that Bot | Threebot (`/api/mcp/projects/:id/effective`) + bridge signal (`mcpSeenAt`, last authenticated MCP call) | Register manually (below); if registered but unseen, start a fresh session |
+
+### Register `mybrowser` manually for a Bot (step by step)
+
+1. On the HP: `node bridge/cli.mts bots enable <bot-slug>` — save the token it prints (shown once).
+2. In Threebot, open that Bot → **Settings → Apps** (MCP servers) → add a server:
+   - Name: exactly `mybrowser`
+   - Type: HTTP (streamable), URL: `http://127.0.0.1:3792/mcp`
+   - Header: `Authorization: Bearer <token from step 1>`
+3. Save, then start a **fresh session** (“Start fresh”) so the new session loads the server.
+4. Verify: panel `···` row 3 turns ✓ (registered + seen), and ask the Bot to run `mybrowser_status`.
+
+The bridge MCP listener is loopback-only, so this works when the Bot's T3 sessions run on the
+same machine as the bridge (the HP). Row 3's “seen” half is a heuristic: the bridge knows some
+session of that Bot called MCP, not that your current session has it loaded — hence
+“start a fresh session if the Bot doesn't see the tools”, never a stronger claim.
+
+## How the device credential is scoped (D5)
+
+The session DNR rule always carries `requestDomains` + `initiatorDomains` + a `urlFilter`
+for Threebot's origin, so other sites never receive the header. On top of that:
+
+- **Side Panel (normal case):** `tabIds: [chrome.tabs.TAB_ID_NONE]` — only non-tab contexts
+  (the panel and Threebot's own service worker) get the header; normal tabs keep using
+  their cookie session.
+- **Panel running inside a tab** (Opera/Vivaldi/fallback surfaces, or a pinned panel tab):
+  the panel self-identifies with `chrome.tabs.getCurrent()`, the SW validates that it is
+  this extension's own page, and the rule becomes `[TAB_ID_NONE, <that exact tabId>]`
+  while the tab exists; closing the tab retracts it. The panel never loads the iframe
+  until the SW confirms the rule is installed.
+- **Compatibility mode (opt-in, off by default):** a settings toggle in the panel drops
+  `tabIds` entirely. Consequence, stated in the UI: *every* Threebot tab in this browser
+  profile is then authenticated by the device credential. We never enable this silently;
+  only turn it on if your browser genuinely cannot scope by tab. `frame-ancestors 'self'
+  chrome-extension:` on Threebot's HTML still stops other origins from framing it.
+
+## Browser compatibility (honest matrix)
+
+| Browser | Surface | Status |
+|---|---|---|
+| Chrome | Side Panel | **Primary target.** DNR `TAB_ID_NONE` path; verified in the headless spike (Chrome for Testing 160) with a tab-hosted panel standing in for the Side Panel. |
+| Edge | Side Panel | **Primary target** (same Chromium APIs); not yet exercised end-to-end. |
+| Brave | Side Panel | **Primary target, pending real-device checks L1–L4:** panel `tabId` behaviour, Shields vs. the embedded SW/storage, `externally_connectable`, and file/paste/mic inside the iframe. The pre-embed G1 failure (no cookie in the iframe) is what the device credential fixes. |
+| Opera, Vivaldi, Arc | Sidebar / tab or window fallback | **Best-effort** until someone tests them: the panel self-identifies its surface (D5) and degrades to exact-tab scoping, but we make no promises yet. |
+
+## Spike/test builds
+
+Point a build at a throwaway gateway/bridge with env vars (the spike does exactly this):
+
+```sh
+TB_SPIKE_THREEBOT_ORIGIN=http://localhost:4310 TB_SPIKE_BRIDGE_WS_ORIGIN=ws://localhost:4391 \
+  npm --prefix extension run build
+```
+
+This appends those origins to `host_permissions` and `externally_connectable.matches` in
+`dist/manifest.json`. Never point a production build at a spike origin.
+
+## Security invariants (unchanged by Embed v3)
+
+- Engine stays audited: `tasks.mts`/`tools.mts`, the six `mybrowser_*` tools, Unix-socket
+  admin (0600, Host/content-type checked), frozen CDP allowlist, 1-to-1 confirmations with
+  deny-on-timeout, 120 s idle detach, Stop/Stop all.
+- `sensitiveDomains: []` and `blockedDomains: []` by default — empty means no extra
+  per-domain rules; the hard scheme denylist (`chrome:`, `brave:`, `edge:`, `file:`, …)
+  always applies.
+- Sharing a tab from the embedded composer requires a real user gesture
+  (`navigator.userActivation.isActive` checked in the panel), the active tab of the panel's
+  window, a matching origin, and an enabled bot — re-validated in the SW before the bridge
+  is told (`task.sharedCreated`, ack-gated, idempotent by `clientMessageId`). `postMessage`
+  is exact-origin in both directions with a closed type list and a 16 KiB ceiling; there is
+  no wildcard target anywhere in the embed code (static-tested).

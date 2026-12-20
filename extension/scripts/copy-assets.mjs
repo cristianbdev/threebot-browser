@@ -1,5 +1,10 @@
 // Copies the MV3 pieces Vite does not build (manifest, service worker, icons)
 // into dist/ so the folder loads directly as an unpacked extension.
+//
+// Spike/test builds can point the manifest at a throwaway gateway with env vars:
+//   TB_SPIKE_THREEBOT_ORIGIN=http://localhost:4310 TB_SPIKE_BRIDGE_WS_ORIGIN=ws://localhost:4391 \
+//     npm --prefix extension run build
+// which appends those origins to host_permissions and externally_connectable.matches.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,7 +12,17 @@ import { fileURLToPath } from "node:url";
 const extRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const dist = path.join(extRoot, "dist");
 
-fs.copyFileSync(path.join(extRoot, "manifest.json"), path.join(dist, "manifest.json"));
+const manifest = JSON.parse(fs.readFileSync(path.join(extRoot, "manifest.json"), "utf8"));
+const spikeThreebot = process.env.TB_SPIKE_THREEBOT_ORIGIN;
+const spikeBridge = process.env.TB_SPIKE_BRIDGE_WS_ORIGIN;
+if (spikeThreebot) manifest.host_permissions = [...new Set([...(manifest.host_permissions ?? []), `${spikeThreebot.replace(/\/$/, "")}/*`])];
+if (spikeBridge) manifest.host_permissions = [...new Set([...(manifest.host_permissions ?? []), `${spikeBridge.replace(/\/$/, "")}/*`])];
+if (spikeThreebot) {
+  manifest.externally_connectable = {
+    matches: [...new Set([...(manifest.externally_connectable?.matches ?? []), `${spikeThreebot.replace(/\/$/, "")}/*`])],
+  };
+}
+fs.writeFileSync(path.join(dist, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
 
 const swSrc = path.join(extRoot, "src", "sw");
 const swDest = path.join(dist, "src", "sw");

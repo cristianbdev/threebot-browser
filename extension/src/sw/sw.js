@@ -49,6 +49,12 @@ let config = {
   blockedDomains: [],
   sensitiveDomains: [],
   theme: "auto",
+  // Embed v3 device credential (Threebot approval). Held only here + storage.local;
+  // never exposed to the panel or page JS — DNR injects it from the SW.
+  threebotCredential: null,
+  threebotDeviceId: null,
+  // D5 opt-in: only when the user explicitly enables it in panel settings.
+  compatAllTabs: false,
 };
 
 /** taskId -> task record (persisted in storage.session) */
@@ -74,8 +80,12 @@ let wsReconnectTimer = null;
 let wsKeepaliveTimer = null;
 
 const panelPorts = new Set();
-const chatReqs = new Map(); // bridge chat id -> {port, panelId, op}
-const chatSubs = new Map(); // subId -> port
+const pendingWsRequests = new Map(); // bridge ack id -> {resolve}
+// D5 panel surface: "sidePanel" (tabIds [TAB_ID_NONE]) or "tab" (panel tab registered).
+let panelTabId = null;
+let panelSurface = null;
+let pendingPairNonce = null;
+let mcpSeenAt = {}; // bridge signal: bot slug -> last authenticated MCP call (epoch ms)
 const recentEvents = [];
 
 function logEvent(kind, message, meta = {}) {
@@ -191,6 +201,12 @@ function getPublicState() {
     sensitiveDomains: [...config.sensitiveDomains],
     theme: config.theme,
     scopes: [...wsScopes],
+    threebotPaired: Boolean(config.threebotCredential),
+    threebotDeviceId: config.threebotDeviceId || null,
+    compatAllTabs: Boolean(config.compatAllTabs),
+    panelTabId,
+    panelSurface,
+    mcpSeenAt: { ...mcpSeenAt },
     wsState,
     wsError,
     tasks: activeTasks(),
@@ -295,6 +311,136 @@ async function notifyTaskStarted(task) {
       buttons: [{ title: "Detener tarea" }],
     });
   } catch { /* notifications permission may be absent; panel remains the channel */ }
+}
+
+// ---------------------------------------------------------------- Embed v3: DNR device rule (D5)
+
+const DNR_RULE_IDS = [1, 2];
+const DNR_RESOURCE_TYPES = ["xmlhttprequest", "websocket", "image", "media", "other", "sub_frame", "font", "stylesheet", "script", "ping"];
+
+function originOfUrl(raw) {
+  try { return new URL(raw).origin; } catch { return null; }
+}
+
+function sanitizeMcpSeenAt(raw) {
+  const out = {};
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof k === "string" && typeof v === "number" && Number.isFinite(v)) out[k] = v;
+    }
+  }
+  return out;
+}
+
+/**
+ * (Re)install the session DNR rule that injects `X-Threebot-Device`. Session rules die
+ * with the browser, so this runs on startup/install, on wake (ready), when the credential
+ * arrives, and whenever the panel surface or compat setting changes. D5 scoping:
+ *  - compatAllTabs (explicit user opt-in): no tabIds restriction at all;
+ *  - panel running as a tab (panelTabId registered): [TAB_ID_NONE, panelTabId];
+ *  - otherwise (real Side Panel): [TAB_ID_NONE] only.
+ * initiatorDomains + requestDomains + urlFilter always apply.
+ */
+async function installThreebotDnrRule() {
+  try {
+    if (!config.threebotCredential) {
+      await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: DNR_RULE_IDS });
+      return { ready: false, reason: "no_credential" };
+    }
+    let url;
+    try { url = new URL(config.threebotUrl); } catch { return { ready: false, reason: "bad_threebot_url" }; }
+    const host = url.hostname;
+    if (!host || (url.protocol !== "https:" && url.protocol !== "http:")) return { ready: false, reason: "bad_threebot_url" };
+    const portPart = url.port ? `:${url.port}` : "";
+    const httpFilter = `|${url.protocol}//${host}${portPart}/`;
+    const wsFilter = `|${url.protocol === "https:" ? "wss" : "ws"}://${host}${portPart}/`;
+    const tabIds = config.compatAllTabs
+      ? undefined
+      : panelTabId != null ? [chrome.tabs.TAB_ID_NONE, panelTabId] : [chrome.tabs.TAB_ID_NONE];
+    const conditionBase = {
+      requestDomains: [host],
+      initiatorDomains: [host],
+      resourceTypes: DNR_RESOURCE_TYPES,
+      ...(tabIds ? { tabIds } : {}),
+    };
+    const mkAction = () => ({
+      type: "modifyHeaders",
+      requestHeaders: [{ header: "x-threebot-device", operation: "set", value: config.threebotCredential }],
+    });
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: DNR_RULE_IDS,
+      rules: [
+        { id: 1, priority: 1, action: mkAction(), condition: { ...conditionBase, urlFilter: httpFilter } },
+        { id: 2, priority: 1, action: mkAction(), condition: { ...conditionBase, urlFilter: wsFilter } },
+      ],
+    });
+    return { ready: true };
+  } catch (err) {
+    logEvent("embed", `DNR rule install failed: ${err?.message || err}`);
+    return { ready: false, reason: String(err?.message || err) };
+  }
+}
+
+function wsRequestBridge(type, payload, timeoutMs = 8000) {
+  return new Promise((resolve) => {
+    const id = `extreq_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    const timer = setTimeout(() => { pendingWsRequests.delete(id); resolve(null); }, timeoutMs);
+    pendingWsRequests.set(id, { resolve: (v) => { clearTimeout(timer); resolve(v); } });
+    if (!wsSend({ type, id, ...payload })) {
+      clearTimeout(timer);
+      pendingWsRequests.delete(id);
+      resolve(null);
+    }
+  });
+}
+
+/**
+ * Share request forwarded by the panel page (which checked the real user activation
+ * in the iframe->panel hop). The SW re-validates everything it can: gesture attestation
+ * from the panel, bot enabled here, the tab is still the active tab of the panel's
+ * window, and the origin still matches. Creates the task locally (reusing the audited
+ * shared-task path), reports it to the bridge, and only answers ok after the ack.
+ */
+async function shareTabFromPanel(req) {
+  const id = String(req?.id || "");
+  const fail = (error, extra = {}) => ({ ok: false, id, error, ...extra });
+  if (!req || req.gesture !== true) return fail("no_gesture");
+  const bot = String(req.bot || "");
+  if (!botEnabled(bot)) return fail("bot_not_enabled");
+  const active = await getPanelActiveTab().catch(() => null);
+  if (!active || active.tabId !== req.tabId) return fail("tab_changed");
+  if (active.blocked) return fail("url_blocked");
+  if (req.expectedOrigin && active.origin !== req.expectedOrigin) {
+    return fail("origin_changed", active.origin ? { currentOrigin: active.origin } : {});
+  }
+  let created;
+  try {
+    created = await handleTaskCreateShared({ bot, tabId: req.tabId, expectedOrigin: req.expectedOrigin, clientMessageId: req.clientMessageId });
+  } catch (err) {
+    const code = err instanceof CmdError ? err.code : "invalid_arguments";
+    const mapped = code === "tab_not_in_task" ? "tab_busy" : code;
+    const extra = err instanceof CmdError && err.extra?.currentOrigin ? { currentOrigin: err.extra.currentOrigin } : {};
+    return fail(mapped, extra);
+  }
+  const ack = await wsRequestBridge("task.sharedCreated", {
+    taskId: created.taskId, bot, tabId: req.tabId,
+    origin: created.origin || active.origin || "",
+    clientMessageId: req.clientMessageId || null,
+  }, 5000);
+  if (!ack?.ok) {
+    await endTaskLocal(created.taskId, "dispatch_failed", true).catch(() => {});
+    return fail("bridge_offline");
+  }
+  return { ok: true, id, taskId: created.taskId, origin: created.origin || active.origin || "" };
+}
+
+async function forgetThreebotDevice() {
+  config.threebotCredential = null;
+  config.threebotDeviceId = null;
+  await saveConfig();
+  const dnr = await installThreebotDnrRule();
+  broadcastState();
+  return { ok: true, dnrReady: dnr.ready };
 }
 
 // ---------------------------------------------------------------- debugger attach / idle detach
@@ -1127,10 +1273,19 @@ function ensureWsConnection(force = false) {
     let msg;
     try { msg = JSON.parse(String(ev.data)); } catch { return; }
     await ready;
-    if (msg.type === "welcome") {
+    if (msg.type === "task.sharedCreated" && msg.id && pendingWsRequests.has(msg.id)) {
+      const pending = pendingWsRequests.get(msg.id);
+      pendingWsRequests.delete(msg.id);
+      pending.resolve(msg);
+    } else if (msg.type === "device.bots") {
+      // Bridge push (mcpSeenAt signal); our own device.bots sends keep working untouched.
+      if (msg.mcpSeenAt) mcpSeenAt = sanitizeMcpSeenAt(msg.mcpSeenAt);
+      broadcastState();
+    } else if (msg.type === "welcome") {
       wsState = "connected";
       wsError = null;
       wsScopes = Array.isArray(msg.scopes) ? msg.scopes : [];
+      if (msg.mcpSeenAt) mcpSeenAt = sanitizeMcpSeenAt(msg.mcpSeenAt);
       if (typeof msg.threebotUrl === "string") {
         config.threebotUrl = msg.threebotUrl;
         await saveConfig();
@@ -1194,21 +1349,6 @@ function ensureWsConnection(force = false) {
       const known = ["bot_closed", "dispatch_failed", "stop", "stop_all", "bot_disabled", "device_revoked"];
       const reason = known.includes(msg.reason) ? msg.reason : "bot_closed";
       await endTaskLocal(msg.taskId, reason, false);
-    } else if (msg.type === "chat.res") {
-      const entry = chatReqs.get(msg.id);
-      if (entry) {
-        chatReqs.delete(msg.id);
-        if (entry.op === "subscribe" && msg.ok && msg.data?.subId) {
-          chatSubs.set(msg.data.subId, entry.port);
-        }
-        try { entry.port.postMessage({ type: "chat.res", id: entry.panelId, ok: msg.ok === true, data: msg.data, error: msg.error }); } catch { /* port gone */ }
-      }
-    } else if (msg.type === "chat.frame" || msg.type === "chat.resync" || msg.type === "chat.end") {
-      const port = chatSubs.get(msg.subId);
-      if (port) {
-        try { port.postMessage({ v: PROTOCOL_VERSION, ...msg }); } catch { /* port gone */ }
-        if (msg.type === "chat.end") chatSubs.delete(msg.subId);
-      }
     }
   });
 
@@ -1324,6 +1464,30 @@ function sendDeviceBots() {
 
 // ---------------------------------------------------------------- panel messages
 
+/** The active tab of the panel's window (last focused normal window). */
+async function getPanelActiveTab() {
+  let tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
+  if (!tabs?.length) {
+    try {
+      const win = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
+      tabs = await chrome.tabs.query({ active: true, windowId: win.id });
+    } catch { /* ignore */ }
+  }
+  const tab = tabs?.[0];
+  if (!tab || typeof tab.id !== "number") return null;
+  const check = checkUrl(tab.url || "", config.blockedDomains);
+  return {
+    tabId: tab.id,
+    url: tab.url || "",
+    origin: check.origin || originOf(tab.url || "") || "",
+    host: check.host || hostOf(tab.url || "") || "",
+    titleUntrusted: sanitizeUntrustedTitle(tab.title || ""),
+    faviconUrl: tab.favIconUrl || "",
+    blocked: check.blocked,
+    sensitive: isSensitiveDomain(tab.url || "", config.sensitiveDomains),
+  };
+}
+
 async function handlePanelMessage(msg) {
   switch (msg?.type) {
     case "getState":
@@ -1365,12 +1529,22 @@ async function handlePanelMessage(msg) {
       if (typeof msg.theme === "string") config.theme = msg.theme;
       if (Array.isArray(msg.blockedDomains)) config.blockedDomains = msg.blockedDomains.filter((d) => typeof d === "string").slice(0, 200);
       if (Array.isArray(msg.sensitiveDomains)) config.sensitiveDomains = msg.sensitiveDomains.filter((d) => typeof d === "string").slice(0, 200);
-      if (typeof msg.bridgeWssUrl === "string" && msg.bridgeWssUrl.startsWith("wss://")) {
+      if (typeof msg.bridgeWssUrl === "string" && (msg.bridgeWssUrl.startsWith("wss://") || msg.bridgeWssUrl.startsWith("ws://"))) {
         const changed = msg.bridgeWssUrl !== config.bridgeWssUrl;
         config.bridgeWssUrl = msg.bridgeWssUrl;
         if (changed) { disconnectWsPolicy(); }
       }
+      let dnrAffected = false;
+      if (typeof msg.threebotUrl === "string" && /^https?:\/\//.test(msg.threebotUrl) && msg.threebotUrl !== config.threebotUrl) {
+        config.threebotUrl = msg.threebotUrl;
+        dnrAffected = true;
+      }
+      if (typeof msg.compatAllTabs === "boolean" && msg.compatAllTabs !== config.compatAllTabs) {
+        config.compatAllTabs = msg.compatAllTabs;
+        dnrAffected = true;
+      }
       await saveConfig();
+      if (dnrAffected) await installThreebotDnrRule();
       broadcastState();
       return { ok: true };
     }
@@ -1391,47 +1565,52 @@ async function handlePanelMessage(msg) {
     case "handBack":
       return setTaskControl(String(msg.taskId || ""), "standby");
     case "getActiveTab": {
-      let tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
-      if (!tabs?.length) {
-        try {
-          const win = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
-          tabs = await chrome.tabs.query({ active: true, windowId: win.id });
-        } catch { /* ignore */ }
+      const active = await getPanelActiveTab();
+      if (!active) return { ok: false, error: "Sin pestaña activa" };
+      return { ok: true, ...active };
+    }
+    case "shareTab":
+      return shareTabFromPanel(msg.request || msg);
+    case "shareCancel": {
+      const done = await endTaskLocal(String(msg.taskId || ""), "dispatch_failed", true);
+      return { ok: Boolean(done) };
+    }
+    case "registerPanelSurface": {
+      panelSurface = msg.surface === "tab" ? "tab" : "sidePanel";
+      panelTabId = null;
+      if (panelSurface === "tab" && typeof msg.tabId === "number") {
+        const tab = await chrome.tabs.get(msg.tabId).catch(() => null);
+        const ownPrefix = `chrome-extension://${chrome.runtime.id}/`;
+        if (tab && typeof tab.url === "string" && tab.url.startsWith(ownPrefix)) panelTabId = msg.tabId;
       }
-      const tab = tabs?.[0];
-      if (!tab || typeof tab.id !== "number") return { ok: false, error: "Sin pestaña activa" };
-      const check = checkUrl(tab.url || "", config.blockedDomains);
+      const dnr = await installThreebotDnrRule();
+      broadcastState();
+      return { ok: true, panelSurface, panelTabId, dnrReady: dnr.ready };
+    }
+    case "beginThreebotPairing": {
+      pendingPairNonce = typeof msg.nonce === "string" ? msg.nonce : "";
+      try { await chrome.storage.session.set({ tbPendingPairNonce: pendingPairNonce }); } catch { /* memory copy still applies */ }
+      return { ok: true };
+    }
+    case "forgetThreebotDevice":
+      return forgetThreebotDevice();
+    case "getEmbedStatus": {
+      const dnr = await installThreebotDnrRule();
+      let rules = [];
+      try {
+        rules = (await chrome.declarativeNetRequest.getSessionRules()).map((r) => ({
+          id: r.id,
+          tabIds: r.condition && "tabIds" in r.condition ? r.condition.tabIds : null,
+        }));
+      } catch { /* older Chromium */ }
       return {
-        ok: true,
-        tabId: tab.id,
-        url: tab.url || "",
-        origin: check.origin || originOf(tab.url || "") || "",
-        host: check.host || hostOf(tab.url || "") || "",
-        titleUntrusted: sanitizeUntrustedTitle(tab.title || ""),
-        faviconUrl: tab.favIconUrl || "",
-        blocked: check.blocked,
-        sensitive: isSensitiveDomain(tab.url || "", config.sensitiveDomains),
+        ok: true, dnrReady: dnr.ready, dnrReason: dnr.reason || null, rules,
+        threebotPaired: Boolean(config.threebotCredential),
+        panelTabId, panelSurface, compatAllTabs: Boolean(config.compatAllTabs), mcpSeenAt: { ...mcpSeenAt },
       };
     }
     default:
       return { ok: false, error: "unknown_message" };
-  }
-}
-
-let chatCounter = 0;
-function forwardChatReq(port, msg) {
-  chatCounter += 1;
-  const bridgeId = `sw${chatCounter}_${String(msg.id ?? chatCounter)}`;
-  chatReqs.set(bridgeId, { port, panelId: msg.id, op: String(msg.op || "") });
-  const sent = wsSend({ type: "chat.req", id: bridgeId, op: msg.op, args: msg.args || {} });
-  if (!sent) {
-    chatReqs.delete(bridgeId);
-    try {
-      port.postMessage({
-        type: "chat.res", id: msg.id, ok: false,
-        error: { code: "device_offline", retryable: true, message: "Sin conexión con el bridge." },
-      });
-    } catch { /* port gone */ }
   }
 }
 
@@ -1520,6 +1699,12 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   await ready;
+  if (tabId === panelTabId) {
+    // D5: the panel tab is gone; retract its exact-tab DNR allowance.
+    panelTabId = null;
+    await installThreebotDnrRule();
+    broadcastState();
+  }
   attachedTabs.delete(tabId);
   snapshotsByTab.delete(tabId);
   recentTabs.delete(tabId);
@@ -1590,10 +1775,6 @@ chrome.runtime.onConnect.addListener((port) => {
   });
   port.onMessage.addListener((msg) => {
     void ready.then(async () => {
-      if (msg?.type === "chat.req") {
-        forwardChatReq(port, msg);
-        return;
-      }
       try {
         const res = await handlePanelMessage(msg);
         try { port.postMessage({ type: "panel.res", ...(res || {}) }); } catch { /* ignore */ }
@@ -1604,16 +1785,6 @@ chrome.runtime.onConnect.addListener((port) => {
   });
   port.onDisconnect.addListener(() => {
     panelPorts.delete(port);
-    // ARGUS-09b: tell the bridge to drop every subscription this port owned.
-    for (const [subId, subPort] of chatSubs) {
-      if (subPort === port) {
-        chatSubs.delete(subId);
-        wsSend({ type: "chat.req", id: `unsub_${subId}`, op: "unsubscribe", args: { subId } });
-      }
-    }
-    for (const [reqId, entry] of chatReqs) {
-      if (entry.port === port) chatReqs.delete(reqId);
-    }
     if (!shouldKeepWsConnected()) disconnectWsPolicy();
   });
 });
@@ -1623,6 +1794,45 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     .then(() => handlePanelMessage(msg))
     .then(sendResponse)
     .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+  return true;
+});
+
+// Embed v3 credential delivery from the Threebot approval tab (externally_connectable).
+chrome.runtime.onMessageExternal.addListener((msg, sender, sendResponse) => {
+  void (async () => {
+    await ready;
+    const expectedOrigin = originOfUrl(config.threebotUrl);
+    const senderOrigin = sender.origin || originOfUrl(sender.url || "");
+    if (!expectedOrigin || senderOrigin !== expectedOrigin) {
+      sendResponse({ ok: false, error: "bad_sender" });
+      return;
+    }
+    if (!msg || msg.type !== "threebot:device-credential" || msg.v !== 1) {
+      sendResponse({ ok: false, error: "bad_message" });
+      return;
+    }
+    const stored = await chrome.storage.session.get("tbPendingPairNonce").catch(() => ({}));
+    const expectedNonce = pendingPairNonce || stored.tbPendingPairNonce || null;
+    if (!expectedNonce || msg.nonce !== expectedNonce) {
+      sendResponse({ ok: false, error: "bad_nonce" });
+      return;
+    }
+    const credential = typeof msg.credential === "string" ? msg.credential : "";
+    const match = /^tbd1\.([0-9a-f]{16})\.[A-Za-z0-9_-]{43}$/.exec(credential);
+    if (!match || match[1] !== msg.deviceId) {
+      sendResponse({ ok: false, error: "bad_credential" });
+      return;
+    }
+    config.threebotCredential = credential;
+    config.threebotDeviceId = msg.deviceId;
+    pendingPairNonce = null;
+    try { await chrome.storage.session.remove("tbPendingPairNonce"); } catch { /* ignore */ }
+    await saveConfig();
+    const dnr = await installThreebotDnrRule();
+    broadcastState();
+    logEvent("embed", "Credencial de Threebot instalada (regla DNR lista).");
+    sendResponse({ ok: true, dnrReady: dnr.ready });
+  })();
   return true;
 });
 
@@ -1637,16 +1847,20 @@ chrome.runtime.onInstalled.addListener(async () => {
   await ready;
   try { chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }); } catch { /* ignore */ }
   ensureWatchdogAlarm();
+  await installThreebotDnrRule();
 });
 
 chrome.runtime.onStartup.addListener(async () => {
   await ready;
   ensureWatchdogAlarm();
+  await installThreebotDnrRule();
   if (shouldKeepWsConnected()) ensureWsConnection(true);
 });
 
 try { chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }); } catch { /* ignore */ }
 ensureWatchdogAlarm();
-void ready.then(() => {
+void ready.then(async () => {
+  // Session DNR rules do not survive SW restarts either: reinstall on every wake.
+  await installThreebotDnrRule();
   if (shouldKeepWsConnected()) ensureWsConnection(true);
 });
