@@ -6,15 +6,18 @@ import path from "node:path";
 import { WebSocket } from "../bridge/node_modules/ws/wrapper.mjs";
 import {
   CLOSE_CODES,
-  isBlockedUrl,
   PROTOCOL_VERSION,
+  isBlockedUrl,
   sanitizeUntrustedTitle,
 } from "../shared/browser-protocol.mts";
 import { DeviceManager, PAIRING_MAX_ATTEMPTS } from "../bridge/core/devices.mts";
-import { LeaseManager } from "../bridge/core/leases.mts";
+import { TaskManager } from "../bridge/core/tasks.mts";
+import { ToolExecutor } from "../bridge/core/tools.mts";
 import { JsonFileStore } from "../bridge/adapters/store-json.mts";
 import { ExtensionWsServer } from "../bridge/adapters/ws-server.mts";
 import { LoopbackMcpServer } from "../bridge/adapters/mcp-http.mts";
+import { AdminSocketServer, InMemoryBotRegistry } from "../bridge/adapters/admin-socket.mts";
+import http from "node:http";
 
 const TEST_ORIGIN = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const OTHER_ORIGIN = "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -29,41 +32,6 @@ test("protocol helpers enforce denylist and title sanitization", () => {
   assert.equal(sanitizeUntrustedTitle("Hello\nWorld\t" + "x".repeat(100)).length, 80);
 });
 
-test("LeaseManager enforces read/act, approvedOrigins gate, epoch monotonicity, and revocation supremacy", () => {
-  let now = 1_000_000;
-  const mgr = new LeaseManager({ now: () => now });
-
-  const l = mgr.grant({
-    deviceId: "dev_1",
-    botSlug: "bolt",
-    groupId: 7,
-    mode: "act",
-    tabs: [{ tabId: 10, origin: "https://example.com", title: "Example" }],
-  });
-
-  // Approved origin passes; unapproved origin requires approval even in act mode
-  assert.equal(mgr.canExecute({ botSlug: "bolt", operation: "act", targetOrigin: "https://example.com" }).ok, true);
-  assert.deepEqual(mgr.canExecute({ botSlug: "bolt", operation: "act", targetOrigin: "https://mail.google.com" }), {
-    ok: false,
-    code: "origin_approval_required",
-  });
-  // Read still works on unapproved origin inside the leased group
-  assert.equal(mgr.canExecute({ botSlug: "bolt", operation: "read", targetOrigin: "https://mail.google.com" }).ok, true);
-
-  // Human takeover blocks execution
-  mgr.updateFromExtension({ deviceId: "dev_1", leaseId: l.leaseId, state: "human_control", epoch: 2 });
-  assert.deepEqual(mgr.canExecute({ botSlug: "bolt", operation: "read" }), { ok: false, code: "human_in_control" });
-
-  // Offline pause + reconnect reconciliation where extension revocation ALWAYS wins
-  mgr.markDeviceOffline("dev_1");
-  assert.deepEqual(mgr.canExecute({ botSlug: "bolt", operation: "read" }), { ok: false, code: "device_offline" });
-  const reconciled = mgr.reconcileOnReconnect("dev_1", [
-    { leaseId: l.leaseId, state: "revoked", mode: "act", epoch: 3 },
-  ]);
-  assert.equal(reconciled.length, 0);
-  assert.deepEqual(mgr.canExecute({ botSlug: "bolt", operation: "read" }), { ok: false, code: "no_lease" });
-});
-
 test("DeviceManager burns pairing code after 5 failed attempts and binds origin", () => {
   const dm = new DeviceManager();
   const { code } = dm.createPairingCode();
@@ -75,11 +43,9 @@ test("DeviceManager burns pairing code after 5 failed attempts and binds origin"
   const burned = dm.redeemPairingCode({ code: "WRONG00000", origin: TEST_ORIGIN, deviceName: "Brave" });
   assert.deepEqual(burned, { ok: false, reason: "burned" });
 
-  // Original code is now burned
   const afterBurn = dm.redeemPairingCode({ code, origin: TEST_ORIGIN, deviceName: "Brave" });
   assert.equal(afterBurn.ok, false);
 
-  // Fresh code succeeds and binds origin
   const fresh = dm.createPairingCode();
   const paired = dm.redeemPairingCode({ code: fresh.code, origin: TEST_ORIGIN, deviceName: "Brave" });
   assert.equal(paired.ok, true);
@@ -92,37 +58,80 @@ test("DeviceManager burns pairing code after 5 failed attempts and binds origin"
   }
 });
 
-test("E2E bridge WS auth, origin rejection, MCP loopback isolation, and browser_status", async (t) => {
+function adminRequest(socketPath: string, method: string, route: string, body?: unknown): Promise<{ status: number; data: any }> {
+  return new Promise((resolve, reject) => {
+    const payload = body === undefined ? "" : JSON.stringify(body);
+    const req = http.request(
+      { socketPath, path: route, method, headers: payload ? { "content-type": "application/json" } : {} },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          let data: any = null;
+          try { data = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* null */ }
+          resolve({ status: res.statusCode ?? 0, data });
+        });
+      },
+    );
+    req.on("error", reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+test("E2E bridge v2: WS auth, admin unix socket, MCP guards, mybrowser_status without handles", async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "threebot-browser-test-"));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
   const store = new JsonFileStore(tmpDir);
   const devices = new DeviceManager({ onChange: () => store.saveDevices(devices.listDevices()) });
-  const leases = new LeaseManager();
+  const tasks = new TaskManager();
+  const bots = new InMemoryBotRegistry([], (list) => store.saveBots(list));
   const wsServer = new ExtensionWsServer({
     port: 0,
     threebotUrl: "https://example.ts.net:10005/",
     devices,
-    leases,
+    tasks,
     store,
     helloTimeoutMs: 250,
   });
-  const mcpServer = new LoopbackMcpServer({
-    port: 0,
+  const tools = new ToolExecutor({ tasks, wsServer, store });
+  const mcpServer = new LoopbackMcpServer({ port: 0, bots, tools, store });
+  const adminServer = new AdminSocketServer({
+    socketPath: path.join(tmpDir, "admin.sock"),
     devices,
-    leases,
+    tasks,
     wsServer,
+    bots,
     store,
   });
 
   const { port: wsPort } = await wsServer.listen();
   const { port: mcpPort } = await mcpServer.listen();
+  const { socketPath } = await adminServer.listen();
   t.after(async () => {
     await wsServer.close();
     await mcpServer.close();
+    await adminServer.close();
   });
+  assert.equal(fs.statSync(socketPath).mode & 0o777, 0o600);
 
-  // 1. Non-extension origin is rejected with 403 on upgrade
+  // Admin over the Unix socket: pair with both scopes, enable a bot, grant/revoke chat.
+  const pairRes = await adminRequest(socketPath, "POST", "/pair", { scopes: ["browser", "chat"] });
+  assert.equal(pairRes.status, 200);
+  assert.deepEqual(pairRes.data.scopes, ["browser", "chat"]);
+  const enableRes = await adminRequest(socketPath, "POST", "/bots/enable", { botSlug: "max" });
+  assert.equal(enableRes.status, 200);
+  const botToken = enableRes.data.token as string;
+  assert.ok(botToken);
+
+  // HTTP /admin/* on the MCP listener is gone.
+  const httpAdmin = await fetch(`http://127.0.0.1:${mcpPort}/admin/status`);
+  assert.equal(httpAdmin.status, 404);
+  const httpAdminPair = await fetch(`http://127.0.0.1:${mcpPort}/admin/pair`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+  assert.equal(httpAdminPair.status, 404);
+
+  // Non-extension origin rejected on upgrade.
   await assert.rejects(
     () =>
       new Promise<void>((resolve, reject) => {
@@ -132,43 +141,93 @@ test("E2E bridge WS auth, origin rejection, MCP loopback isolation, and browser_
       }),
   );
 
-  // 2. Missing hello times out with 4401
+  // Missing hello times out with 4401.
   const closeCode = await new Promise<number>((resolve) => {
     const ws = new WebSocket(`ws://127.0.0.1:${wsPort}/ws`, { headers: { Origin: TEST_ORIGIN } });
     ws.on("close", (code) => resolve(code));
   });
   assert.equal(closeCode, CLOSE_CODES.AUTH_FAILED);
 
-  // 3. Pair + grant lease + query MCP browser_status
-  const { code } = devices.createPairingCode();
+  // Pair over WS with the admin-issued code, then hello with device.bots.
   const extWs = new WebSocket(`ws://127.0.0.1:${wsPort}/ws`, { headers: { Origin: TEST_ORIGIN } });
-  const nextMsg = () =>
-    new Promise<any>((resolve) => {
-      extWs.once("message", (buf) => resolve(JSON.parse(buf.toString("utf8"))));
-    });
+  const queue: any[] = [];
+  const waiters: Array<(m: any) => void> = [];
+  extWs.on("message", (buf) => {
+    const msg = JSON.parse(buf.toString("utf8"));
+    const waiter = waiters.shift();
+    if (waiter) waiter(msg);
+    else queue.push(msg);
+  });
+  const nextMsg = () => new Promise<any>((resolve) => {
+    const queued = queue.shift();
+    if (queued) resolve(queued);
+    else waiters.push(resolve);
+  });
   await new Promise<void>((resolve) => extWs.once("open", () => resolve()));
 
-  extWs.send(JSON.stringify({ v: PROTOCOL_VERSION, type: "pair", code, deviceName: "Brave-Win", extVersion: "0.1.0" }));
+  extWs.send(JSON.stringify({ v: PROTOCOL_VERSION, type: "pair", code: pairRes.data.code, deviceName: "Brave-Win", extVersion: "0.2.0" }));
   const paired = await nextMsg();
   assert.equal(paired.type, "paired");
+  assert.deepEqual(paired.scopes, ["browser", "chat"]);
   assert.ok(paired.deviceId && paired.token);
 
-  extWs.send(
-    JSON.stringify({
-      v: PROTOCOL_VERSION,
-      type: "lease.grant",
-      botSlug: "bolt",
-      groupId: 42,
-      mode: "read",
-      tabs: [{ tabId: 9, origin: "https://github.com", title: "Issue #497" }],
-    }),
-  );
-  const granted = await nextMsg();
-  assert.equal(granted.type, "lease");
-  assert.equal(granted.lease.botSlug, "bolt");
+  // Real extensions pair on a throwaway socket, then hello on a fresh one.
+  extWs.close();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const helloWs = new WebSocket(`ws://127.0.0.1:${wsPort}/ws`, { headers: { Origin: TEST_ORIGIN } });
+  const helloQueue: any[] = [];
+  const helloWaiters: Array<(m: any) => void> = [];
+  helloWs.on("message", (buf) => {
+    const msg = JSON.parse(buf.toString("utf8"));
+    const waiter = helloWaiters.shift();
+    if (waiter) waiter(msg);
+    else helloQueue.push(msg);
+  });
+  const nextHello = () => new Promise<any>((resolve) => {
+    const queued = helloQueue.shift();
+    if (queued) resolve(queued);
+    else helloWaiters.push(resolve);
+  });
+  await new Promise<void>((resolve) => helloWs.once("open", () => resolve()));
 
-  // 4. MCP rejects proxy headers and unauthorized tokens, accepts valid Bot Bearer
-  const { token: botToken } = mcpServer.enableBot("bolt");
+  helloWs.send(JSON.stringify({
+    v: PROTOCOL_VERSION, type: "hello", protocol: PROTOCOL_VERSION,
+    deviceId: paired.deviceId, token: paired.token, extVersion: "0.2.0",
+    botsEnabled: ["max"], tasks: [],
+  }));
+  const welcome = await nextHello();
+  assert.equal(welcome.type, "welcome");
+  assert.deepEqual(welcome.scopes, ["browser", "chat"]);
+  assert.deepEqual(welcome.botsEnabled, ["max"]);
+
+  // MCP guards: bad Host, Origin present, wrong content-type, proxy header all 403.
+  const badHostStatus = await new Promise<number>((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1", port: mcpPort, path: "/mcp", method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${botToken}`, host: "evil.example" },
+      },
+      (res) => { res.resume(); res.on("end", () => resolve(res.statusCode ?? 0)); },
+    );
+    req.on("error", reject);
+    req.end(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }));
+  });
+  assert.equal(badHostStatus, 403);
+
+  const withOrigin = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${botToken}`, origin: "https://evil.example" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+  assert.equal(withOrigin.status, 403);
+
+  const wrongCt = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "text/plain", authorization: `Bearer ${botToken}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+  assert.equal(wrongCt.status, 403);
+
   const proxyRes = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${botToken}`, "x-forwarded-for": "10.0.0.1" },
@@ -183,17 +242,24 @@ test("E2E bridge WS auth, origin rejection, MCP loopback isolation, and browser_
   });
   assert.equal(unauthRes.status, 401);
 
+  // Valid mybrowser_status: enabledHere true, count only, no handles.
   const statusRes = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${botToken}` },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "browser_status", arguments: {} } }),
+    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "mybrowser_status", arguments: {} } }),
   });
   assert.equal(statusRes.status, 200);
   const statusJson = await statusRes.json();
   const statusPayload = JSON.parse(statusJson.result.content[0].text);
   assert.equal(statusPayload.device, "online");
-  assert.equal(statusPayload.leases.length, 1);
-  assert.equal(statusPayload.leases[0].mode, "read");
+  assert.equal(statusPayload.enabledHere, true);
+  assert.equal(statusPayload.activeTasks, 0);
+  assert.equal(JSON.stringify(statusPayload).includes("tsk_"), false);
 
-  extWs.close();
+  // Revoking chat scope over admin is reflected in device records.
+  const revokeRes = await adminRequest(socketPath, "POST", "/devices/revoke", { deviceId: paired.deviceId, scope: "chat" });
+  assert.equal(revokeRes.status, 200);
+  assert.deepEqual(revokeRes.data.scopes, ["browser"]);
+
+  helloWs.close();
 });

@@ -1,0 +1,213 @@
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { generateOpaqueToken, normalizeScopes, sha256Hex, type DeviceManager } from "../core/devices.mts";
+import { deviceScopesOf } from "../core/devices.mts";
+import type { BotTokenRecord, JsonFileStore } from "./store-json.mts";
+import type { TaskManager } from "../core/tasks.mts";
+import type { ExtensionWsServer } from "./ws-server.mts";
+import { PROTOCOL_VERSION } from "../../shared/browser-protocol.mts";
+
+export interface BotRegistry {
+  list(): BotTokenRecord[];
+  enable(botSlug: string): { botSlug: string; token: string };
+  disable(botSlug: string): boolean;
+}
+
+export class InMemoryBotRegistry implements BotRegistry {
+  private bots = new Map<string, BotTokenRecord>();
+  private onChange?: (bots: BotTokenRecord[]) => void;
+  constructor(initial: BotTokenRecord[] = [], onChange?: (bots: BotTokenRecord[]) => void) {
+    this.onChange = onChange;
+    for (const b of initial) this.bots.set(b.botSlug, { ...b });
+  }
+  list(): BotTokenRecord[] {
+    return [...this.bots.values()].map((b) => ({ ...b }));
+  }
+  enable(botSlug: string): { botSlug: string; token: string } {
+    const token = generateOpaqueToken();
+    const rec: BotTokenRecord = { botSlug, tokenHash: sha256Hex(token), createdAt: Date.now() };
+    this.bots.set(botSlug, rec);
+    this.onChange?.(this.list());
+    return { botSlug, token };
+  }
+  disable(botSlug: string): boolean {
+    const had = this.bots.delete(botSlug);
+    if (had) this.onChange?.(this.list());
+    return had;
+  }
+  findByTokenHash(hash: string): BotTokenRecord | null {
+    for (const rec of this.bots.values()) {
+      if (rec.tokenHash === hash) return rec;
+    }
+    return null;
+  }
+}
+
+export interface AdminSocketOptions {
+  socketPath: string;
+  devices: DeviceManager;
+  tasks: TaskManager;
+  wsServer: ExtensionWsServer;
+  bots: BotRegistry;
+  store?: JsonFileStore;
+  extraStatus?: () => Record<string, unknown>;
+}
+
+const SLUG_RE = /^[a-z0-9._-]+$/i;
+
+/**
+ * Administration over a 0600 Unix socket only (ADA-01). The MCP HTTP listener never
+ * serves admin routes; anything reaching it for /admin/* gets a 404.
+ */
+export class AdminSocketServer {
+  private server: http.Server;
+  private opts: AdminSocketOptions;
+
+  constructor(opts: AdminSocketOptions) {
+    this.opts = opts;
+    this.server = http.createServer(async (req, res) => {
+      try {
+        await this.handle(req, res);
+      } catch (err) {
+        this.sendJson(res, 500, { error: err instanceof Error ? err.message : "internal error" });
+      }
+    });
+  }
+
+  async listen(): Promise<{ socketPath: string }> {
+    const dir = path.dirname(this.opts.socketPath);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try { fs.unlinkSync(this.opts.socketPath); } catch { /* stale socket from a previous run */ }
+    await new Promise<void>((resolve, reject) => {
+      this.server.once("error", reject);
+      this.server.listen(this.opts.socketPath, () => {
+        this.server.off("error", reject);
+        resolve();
+      });
+    });
+    fs.chmodSync(this.opts.socketPath, 0o600);
+    return { socketPath: this.opts.socketPath };
+  }
+
+  async close(): Promise<void> {
+    await new Promise<void>((resolve) => this.server.close(() => resolve()));
+    try { fs.unlinkSync(this.opts.socketPath); } catch { /* already gone */ }
+  }
+
+  private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const url = new URL(req.url ?? "/", "http://unix");
+    const route = `${req.method} ${url.pathname}`;
+
+    if (route === "GET /status") {
+      this.sendJson(res, 200, {
+        ok: true,
+        protocol: PROTOCOL_VERSION,
+        connectedDevices: this.opts.wsServer.listConnectedDeviceIds(),
+        devices: this.opts.devices.listDevices().map((d) => ({
+          deviceId: d.deviceId,
+          name: d.name,
+          origin: d.origin,
+          scopes: deviceScopesOf(d),
+          revokedAt: d.revokedAt ?? null,
+        })),
+        enabledBots: this.opts.bots.list().map((b) => b.botSlug),
+        ...(this.opts.extraStatus?.() ?? {}),
+      });
+      return;
+    }
+
+    if (route === "POST /pair") {
+      const body = (await this.readJson(req)) ?? {};
+      const scopes = normalizeScopes(body.scopes ?? ["browser"]);
+      if (!scopes || scopes.length === 0) {
+        this.sendJson(res, 400, { error: "invalid scopes (expected subset of browser,chat)" });
+        return;
+      }
+      const pair = this.opts.devices.createPairingCode(undefined, scopes);
+      this.sendJson(res, 200, { ...pair, scopes });
+      return;
+    }
+
+    if (route === "POST /devices/grant" || route === "POST /devices/revoke") {
+      const body = (await this.readJson(req)) ?? {};
+      const deviceId = typeof body.deviceId === "string" ? body.deviceId : "";
+      const scope = body.scope === "chat" || body.scope === "browser" ? body.scope : null;
+      if (!deviceId || !scope) {
+        this.sendJson(res, 400, { error: "deviceId and scope (browser|chat) are required" });
+        return;
+      }
+      const ok = route === "POST /devices/grant"
+        ? this.opts.devices.grantScope(deviceId, scope)
+        : this.opts.devices.revokeScope(deviceId, scope);
+      if (!ok) {
+        this.sendJson(res, 404, { error: "device not found" });
+        return;
+      }
+      this.opts.store?.appendAudit({ event: `devices.${route.endsWith("grant") ? "grant" : "revoke"}`, deviceId, outcome: "ok", detail: scope });
+      this.sendJson(res, 200, { ok: true, deviceId, scope, scopes: deviceScopesOf(this.opts.devices.getDevice(deviceId)!) });
+      return;
+    }
+
+    if (route === "POST /devices/revoke-all") {
+      const body = (await this.readJson(req)) ?? {};
+      const deviceId = typeof body.deviceId === "string" ? body.deviceId : "";
+      if (!deviceId || !this.opts.devices.revokeDevice(deviceId)) {
+        this.sendJson(res, 404, { error: "device not found" });
+        return;
+      }
+      this.opts.wsServer.disconnectDevice(deviceId);
+      this.sendJson(res, 200, { ok: true, deviceId });
+      return;
+    }
+
+    if (route === "POST /bots/enable") {
+      const body = (await this.readJson(req)) ?? {};
+      const botSlug = typeof body.botSlug === "string" ? body.botSlug.trim() : "";
+      if (!botSlug || !SLUG_RE.test(botSlug)) {
+        this.sendJson(res, 400, { error: "invalid botSlug" });
+        return;
+      }
+      const enabled = this.opts.bots.enable(botSlug);
+      this.opts.store?.appendAudit({ event: "bots.enable", botSlug, outcome: "ok" });
+      this.sendJson(res, 200, enabled);
+      return;
+    }
+
+    if (route === "POST /bots/disable") {
+      const body = (await this.readJson(req)) ?? {};
+      const botSlug = typeof body.botSlug === "string" ? body.botSlug.trim() : "";
+      if (!botSlug || !this.opts.bots.disable(botSlug)) {
+        this.sendJson(res, 404, { error: "bot not enabled" });
+        return;
+      }
+      this.opts.tasks.endAllForBot(botSlug, "bot_disabled");
+      this.opts.store?.appendAudit({ event: "bots.disable", botSlug, outcome: "ok" });
+      this.sendJson(res, 200, { ok: true, botSlug });
+      return;
+    }
+
+    this.sendJson(res, 404, { error: "not found" });
+  }
+
+  private readJson(req: http.IncomingMessage): Promise<any> {
+    return new Promise((resolve) => {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      req.on("data", (chunk: Buffer) => {
+        total += chunk.length;
+        if (total <= 64 * 1024) chunks.push(chunk);
+      });
+      req.on("end", () => {
+        try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}")); }
+        catch { resolve(null); }
+      });
+      req.on("error", () => resolve(null));
+    });
+  }
+
+  private sendJson(res: http.ServerResponse, status: number, data: unknown): void {
+    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+    res.end(JSON.stringify(data));
+  }
+}

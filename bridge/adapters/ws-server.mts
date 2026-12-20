@@ -1,19 +1,23 @@
 import http from "node:http";
+import { randomUUID } from "node:crypto";
 import { WebSocketServer, type WebSocket } from "ws";
 import {
   CLOSE_CODES,
   HELLO_TIMEOUT_MS,
-  isExtensionOrigin,
-  isValidEnvelope,
   MAX_WS_PAYLOAD_BYTES,
   PROTOCOL_VERSION,
   SERVER_PING_INTERVAL_MS,
   SERVER_PONG_TIMEOUT_MS,
-  type LeaseMode,
-  type LeaseState,
+  bridgeError,
+  isExtensionOrigin,
+  isPlainObject,
+  isValidEnvelope,
+  type BridgeError,
+  type TaskState,
+  type TaskSummary,
 } from "../../shared/browser-protocol.mts";
-import type { DeviceManager } from "../core/devices.mts";
-import type { LeaseManager } from "../core/leases.mts";
+import { deviceScopesOf, type DeviceManager } from "../core/devices.mts";
+import type { TaskManager } from "../core/tasks.mts";
 import type { JsonFileStore } from "./store-json.mts";
 
 export interface ConnectedDevice {
@@ -25,23 +29,43 @@ export interface ConnectedDevice {
   extVersion: string;
 }
 
+/** Chat relay hookup (implemented by adapters/t3-chat.mts, wired in main). */
+export interface ChatRelay {
+  handleChatRequest(device: { deviceId: string; scopes: string[] }, msg: Record<string, unknown>, send: (payload: Record<string, unknown>) => void): void;
+  handleDeviceDisconnect(deviceId: string): void;
+}
+
 export interface WsServerOptions {
   host?: string;
   port: number;
   threebotUrl: string;
   devices: DeviceManager;
-  leases: LeaseManager;
+  tasks: TaskManager;
   store?: JsonFileStore;
+  chat?: ChatRelay;
   helloTimeoutMs?: number;
   pingIntervalMs?: number;
   pongTimeoutMs?: number;
   allowTestOrigin?: boolean;
 }
 
+export type ExtensionResult =
+  | { ok: true; data: any }
+  | { ok: false; error: BridgeError };
+
+interface PendingRequest {
+  resolve: (result: ExtensionResult) => void;
+  timer: NodeJS.Timeout;
+}
+
+const SLUG_RE = /^[a-z0-9._-]+$/i;
+
 export class ExtensionWsServer {
   private server: http.Server;
   private wss: WebSocketServer;
   private connected = new Map<string, ConnectedDevice>();
+  private deviceBots = new Map<string, Set<string>>();
+  private pending = new Map<string, PendingRequest>();
   private opts: WsServerOptions;
   private pingTimer: NodeJS.Timeout | null = null;
   private sweepTimer: NodeJS.Timeout | null = null;
@@ -52,13 +76,7 @@ export class ExtensionWsServer {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       if (req.method === "GET" && url.pathname === "/health") {
         res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-        res.end(
-          JSON.stringify({
-            ok: true,
-            protocol: PROTOCOL_VERSION,
-            connectedDevices: this.connected.size,
-          }),
-        );
+        res.end(JSON.stringify({ ok: true, protocol: PROTOCOL_VERSION, connectedDevices: this.connected.size }));
         return;
       }
       res.writeHead(404, { "content-type": "application/json" });
@@ -74,7 +92,6 @@ export class ExtensionWsServer {
         socket.destroy();
         return;
       }
-      // Never accept tokens in URL query parameters.
       if (url.searchParams.has("token") || url.searchParams.has("code")) {
         socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
         socket.destroy();
@@ -112,7 +129,7 @@ export class ExtensionWsServer {
         if (now - conn.lastPongAt > pongMs) {
           conn.ws.terminate();
           this.connected.delete(deviceId);
-          this.opts.leases.markDeviceOffline(deviceId);
+          this.opts.tasks.markDeviceOffline(deviceId);
           continue;
         }
         if (conn.ws.readyState === conn.ws.OPEN) {
@@ -123,16 +140,10 @@ export class ExtensionWsServer {
     this.pingTimer.unref();
 
     this.sweepTimer = setInterval(() => {
-      const expired = this.opts.leases.sweepExpired();
-      for (const rec of expired) {
+      for (const rec of this.opts.tasks.sweepIdle()) {
         const conn = this.connected.get(rec.deviceId);
-        if (conn && conn.ws.readyState === conn.ws.OPEN) {
-          this.sendJson(conn.ws, {
-            v: PROTOCOL_VERSION,
-            type: "lease.expired",
-            leaseId: rec.leaseId,
-            reason: "ttl_or_offline_grace",
-          });
+        if (conn?.ws.readyState === conn.ws.OPEN) {
+          this.sendJson(conn.ws, { v: PROTOCOL_VERSION, type: "task.update", task: this.opts.tasks.toSummary(rec) });
         }
       }
     }, 10_000);
@@ -145,9 +156,9 @@ export class ExtensionWsServer {
   async close(): Promise<void> {
     if (this.pingTimer) clearInterval(this.pingTimer);
     if (this.sweepTimer) clearInterval(this.sweepTimer);
-    for (const conn of this.connected.values()) {
-      conn.ws.close(1001, "server_shutdown");
-    }
+    for (const pending of this.pending.values()) clearTimeout(pending.timer);
+    this.pending.clear();
+    for (const conn of this.connected.values()) conn.ws.close(1001, "server_shutdown");
     this.connected.clear();
     await new Promise<void>((resolve) => this.wss.close(() => resolve()));
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
@@ -161,19 +172,75 @@ export class ExtensionWsServer {
     return [...this.connected.keys()];
   }
 
+  enabledBotsForDevice(deviceId: string): string[] {
+    return [...(this.deviceBots.get(deviceId) ?? [])];
+  }
+
+  isBotEnabledHere(botSlug: string): boolean {
+    for (const deviceId of this.connected.keys()) {
+      if (this.deviceBots.get(deviceId)?.has(botSlug)) return true;
+    }
+    return false;
+  }
+
+  findDeviceForBot(botSlug: string): string | null {
+    for (const deviceId of this.connected.keys()) {
+      if (this.deviceBots.get(deviceId)?.has(botSlug)) return deviceId;
+    }
+    return null;
+  }
+
+  /** Correlated bridge -> extension request (task.create / task.createShared / cmd). */
+  async request(deviceId: string, type: string, payload: Record<string, unknown>, timeoutMs = 30_000): Promise<ExtensionResult> {
+    const conn = this.connected.get(deviceId);
+    if (!conn || conn.ws.readyState !== conn.ws.OPEN) {
+      return { ok: false, error: bridgeError("device_offline", "Extension device is offline.") };
+    }
+    const id = randomUUID();
+    return new Promise<ExtensionResult>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        resolve({ ok: false, error: bridgeError("timeout", `Extension did not answer ${type} within ${timeoutMs} ms.`) });
+      }, timeoutMs);
+      timer.unref();
+      this.pending.set(id, { resolve, timer });
+      this.sendJson(conn.ws, { v: PROTOCOL_VERSION, type, id, ...payload });
+    });
+  }
+
+  sendToDevice(deviceId: string, payload: Record<string, unknown>): boolean {
+    const conn = this.connected.get(deviceId);
+    if (!conn || conn.ws.readyState !== conn.ws.OPEN) return false;
+    this.sendJson(conn.ws, { v: PROTOCOL_VERSION, ...payload });
+    return true;
+  }
+
   disconnectDevice(deviceId: string): void {
     const conn = this.connected.get(deviceId);
     if (conn) {
       conn.ws.close(CLOSE_CODES.FORBIDDEN_ORIGIN_OR_REVOKED, "device_revoked");
       this.connected.delete(deviceId);
+      this.deviceBots.delete(deviceId);
     }
-    this.opts.leases.revokeAllForDevice(deviceId);
+    this.opts.tasks.revokeAllForDevice(deviceId);
+    this.opts.chat?.handleDeviceDisconnect(deviceId);
   }
 
   private sendJson(ws: WebSocket, payload: Record<string, unknown>): void {
     if (ws.readyState === ws.OPEN) {
       ws.send(JSON.stringify(payload));
     }
+  }
+
+  private applyDeviceBots(deviceId: string, enabled: string[]): void {
+    const prev = this.deviceBots.get(deviceId) ?? new Set<string>();
+    const next = new Set(enabled);
+    this.deviceBots.set(deviceId, next);
+    // Bots the human disabled in the extension end here even if a task.update races behind.
+    for (const slug of prev) {
+      if (!next.has(slug)) this.opts.tasks.endAllForBot(slug, "bot_disabled");
+    }
+    this.opts.store?.appendAudit({ event: "device.bots", deviceId, outcome: "ok", detail: [...next].join(",") });
   }
 
   private handleConnection(ws: WebSocket, origin: string): void {
@@ -207,20 +274,20 @@ export class ExtensionWsServer {
           const res = this.opts.devices.redeemPairingCode({ code, origin, deviceName });
           if (!res.ok) {
             this.opts.store?.appendAudit({ event: "pair.redeem", outcome: "denied", detail: res.reason });
-            const closeCode = res.reason === "burned" ? CLOSE_CODES.RATE_LIMITED : CLOSE_CODES.AUTH_FAILED;
-            ws.close(closeCode, res.reason);
+            ws.close(res.reason === "burned" ? CLOSE_CODES.RATE_LIMITED : CLOSE_CODES.AUTH_FAILED, res.reason);
             return;
           }
           this.opts.store?.appendAudit({ event: "pair.redeem", deviceId: res.device.deviceId, outcome: "ok" });
+          authedDeviceId = res.device.deviceId;
+          this.registerConnected(authedDeviceId, origin, ws, String(msg.extVersion ?? "0.0.0"));
           this.sendJson(ws, {
             v: PROTOCOL_VERSION,
             type: "paired",
             deviceId: res.device.deviceId,
             token: res.token,
+            scopes: deviceScopesOf(res.device),
             threebotUrl: this.opts.threebotUrl,
           });
-          authedDeviceId = res.device.deviceId;
-          this.registerConnected(authedDeviceId, origin, ws, String(msg.extVersion ?? "0.0.0"));
           return;
         }
 
@@ -234,29 +301,32 @@ export class ExtensionWsServer {
           const check = this.opts.devices.verifyHello({ deviceId, token, origin });
           if (!check.ok) {
             this.opts.store?.appendAudit({ event: "ws.hello", deviceId: deviceId || undefined, outcome: "denied", detail: check.reason });
-            const code =
-              check.reason === "origin_mismatch" || check.reason === "revoked"
-                ? CLOSE_CODES.FORBIDDEN_ORIGIN_OR_REVOKED
-                : CLOSE_CODES.AUTH_FAILED;
+            const code = check.reason === "origin_mismatch" || check.reason === "revoked"
+              ? CLOSE_CODES.FORBIDDEN_ORIGIN_OR_REVOKED
+              : CLOSE_CODES.AUTH_FAILED;
             ws.close(code, check.reason);
             return;
           }
           authedDeviceId = check.device.deviceId;
           this.registerConnected(authedDeviceId, origin, ws, String(msg.extVersion ?? "0.0.0"));
-          const extLeases = Array.isArray(msg.leases)
-            ? msg.leases.filter(
-                (l): l is { leaseId: string; state: LeaseState; mode: LeaseMode; epoch: number } =>
-                  typeof l === "object" && l !== null && typeof (l as any).leaseId === "string",
-              )
+          const extTasks = Array.isArray(msg.tasks)
+            ? msg.tasks.filter((t): t is { taskId: string; state: TaskState; epoch: number } =>
+                isPlainObject(t) && typeof t.taskId === "string")
             : [];
-          const reconciled = this.opts.leases.reconcileOnReconnect(authedDeviceId, extLeases);
+          const reconciled = this.opts.tasks.reconcileOnReconnect(authedDeviceId, extTasks);
+          const enabled = Array.isArray(msg.botsEnabled)
+            ? msg.botsEnabled.filter((s): s is string => typeof s === "string" && SLUG_RE.test(s))
+            : [];
+          this.applyDeviceBots(authedDeviceId, enabled);
           this.opts.store?.appendAudit({ event: "ws.hello", deviceId: authedDeviceId, outcome: "ok" });
           this.sendJson(ws, {
             v: PROTOCOL_VERSION,
             type: "welcome",
             serverTime: Date.now(),
             threebotUrl: this.opts.threebotUrl,
-            leases: reconciled,
+            scopes: deviceScopesOf(check.device),
+            botsEnabled: enabled,
+            tasks: reconciled,
           });
           return;
         }
@@ -268,65 +338,79 @@ export class ExtensionWsServer {
       // Authenticated messages
       const conn = this.connected.get(authedDeviceId);
       if (conn) conn.lastPongAt = Date.now();
+      const deviceId = authedDeviceId;
 
       if (msg.type === "ping") {
         this.sendJson(ws, { v: PROTOCOL_VERSION, type: "pong", t: msg.t ?? Date.now(), serverTime: Date.now() });
         return;
       }
-      if (msg.type === "pong") {
+      if (msg.type === "pong") return;
+
+      if (msg.type === "device.bots") {
+        const enabled = Array.isArray(msg.enabled)
+          ? msg.enabled.filter((s): s is string => typeof s === "string" && SLUG_RE.test(s) && s.length <= 64)
+          : [];
+        this.applyDeviceBots(deviceId, enabled);
         return;
       }
-      if (msg.type === "lease.grant") {
-        const botSlug = typeof msg.botSlug === "string" ? msg.botSlug.trim() : "";
-        const groupId = typeof msg.groupId === "number" ? msg.groupId : -1;
-        const mode: LeaseMode = msg.mode === "act" ? "act" : "read";
-        const tabs = Array.isArray(msg.tabs) ? (msg.tabs as any[]) : [];
-        if (!botSlug || groupId < 0) return;
-        const rec = this.opts.leases.grant({ deviceId: authedDeviceId, botSlug, groupId, mode, tabs });
-        this.opts.store?.appendAudit({
-          event: "lease.grant",
-          deviceId: authedDeviceId,
-          botSlug,
-          outcome: "ok",
-          detail: mode,
-        });
-        this.sendJson(ws, {
-          v: PROTOCOL_VERSION,
-          type: "lease",
-          lease: this.opts.leases.toSummary(rec),
-        });
-        return;
-      }
-      if (msg.type === "lease.update") {
-        const leaseId = typeof msg.leaseId === "string" ? msg.leaseId : "";
-        const state = msg.state as LeaseState;
-        const epoch = typeof msg.epoch === "number" ? msg.epoch : 0;
-        const mode = msg.mode === "act" || msg.mode === "read" ? msg.mode : undefined;
-        const approvedOrigins = Array.isArray(msg.approvedOrigins) ? (msg.approvedOrigins as string[]) : undefined;
-        const tabs = Array.isArray(msg.tabs) ? (msg.tabs as any[]) : undefined;
-        const updated = this.opts.leases.updateFromExtension({
-          deviceId: authedDeviceId,
-          leaseId,
+
+      if (msg.type === "task.update") {
+        const task = isPlainObject(msg.task) ? msg.task : msg;
+        const taskId = typeof task.taskId === "string" ? task.taskId : "";
+        const state = task.state as TaskState;
+        const epoch = typeof task.epoch === "number" ? task.epoch : 0;
+        if (!taskId || !state) return;
+        const updated = this.opts.tasks.updateFromExtension({
+          deviceId,
+          taskId,
           state,
-          mode,
           epoch,
-          approvedOrigins,
-          tabs,
+          reason: task.reason as never,
+          tabs: Array.isArray(task.tabs) ? (task.tabs as never) : undefined,
+          groupId: typeof task.groupId === "number" ? task.groupId : undefined,
         });
         if (updated) {
           this.opts.store?.appendAudit({
-            event: "lease.update",
-            deviceId: authedDeviceId,
-            botSlug: updated.botSlug,
-            outcome: "ok",
-            detail: `${updated.state}:${updated.mode}:e${updated.epoch}`,
-          });
-          this.sendJson(ws, {
-            v: PROTOCOL_VERSION,
-            type: "lease",
-            lease: this.opts.leases.toSummary(updated),
+            event: "task.update", deviceId, botSlug: updated.botSlug, outcome: "ok",
+            detail: `${updated.state}:e${updated.epoch}`,
           });
         }
+        return;
+      }
+
+      if (msg.type === "result") {
+        const id = typeof msg.id === "string" ? msg.id : "";
+        const pending = this.pending.get(id);
+        if (pending) {
+          this.pending.delete(id);
+          clearTimeout(pending.timer);
+          if (msg.ok === true) {
+            pending.resolve({ ok: true, data: msg.data ?? null });
+          } else {
+            const err = isPlainObject(msg.error) ? msg.error : {};
+            pending.resolve({
+              ok: false,
+              error: bridgeError(
+                (typeof err.code === "string" ? err.code : "invalid_arguments") as BridgeError["code"],
+                typeof err.message === "string" ? err.message : "Extension rejected the request.",
+                typeof err.currentOrigin === "string" ? { currentOrigin: err.currentOrigin } : undefined,
+              ),
+            });
+          }
+        }
+        return;
+      }
+
+      if (msg.type === "chat.req") {
+        const scopes = deviceScopesOf(this.opts.devices.getDevice(deviceId) ?? { scopes: [] as never });
+        if (!this.opts.chat) {
+          this.sendJson(ws, {
+            v: PROTOCOL_VERSION, type: "chat.res", id: msg.id, ok: false,
+            error: bridgeError("operation_not_allowed", "Chat relay is not configured on this bridge."),
+          });
+          return;
+        }
+        this.opts.chat.handleChatRequest({ deviceId, scopes: [...scopes] }, msg, (payload) => this.sendJson(ws, { v: PROTOCOL_VERSION, ...payload }));
         return;
       }
     });
@@ -335,7 +419,9 @@ export class ExtensionWsServer {
       clearTimeout(helloTimer);
       if (authedDeviceId && this.connected.get(authedDeviceId)?.ws === ws) {
         this.connected.delete(authedDeviceId);
-        this.opts.leases.markDeviceOffline(authedDeviceId);
+        this.deviceBots.delete(authedDeviceId);
+        this.opts.tasks.markDeviceOffline(authedDeviceId);
+        this.opts.chat?.handleDeviceDisconnect(authedDeviceId);
         this.opts.store?.appendAudit({ event: "ws.closed", deviceId: authedDeviceId, outcome: "ok" });
       }
     });
@@ -347,13 +433,6 @@ export class ExtensionWsServer {
       prev.ws.close(1000, "replaced_by_new_connection");
     }
     const now = Date.now();
-    this.connected.set(deviceId, {
-      deviceId,
-      origin,
-      ws,
-      connectedAt: now,
-      lastPongAt: now,
-      extVersion,
-    });
+    this.connected.set(deviceId, { deviceId, origin, ws, connectedAt: now, lastPongAt: now, extVersion });
   }
 }

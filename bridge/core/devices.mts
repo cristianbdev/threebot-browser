@@ -1,4 +1,20 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { DEVICE_SCOPES, type DeviceScope } from "../../shared/browser-protocol.mts";
+
+export function normalizeScopes(raw: unknown): DeviceScope[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out = new Set<DeviceScope>();
+  for (const value of raw) {
+    if (value !== "browser" && value !== "chat") return null;
+    out.add(value);
+  }
+  return DEVICE_SCOPES.filter((s) => out.has(s));
+}
+
+/** Scopes for a stored record; legacy records written before scopes read as browser-only. */
+export function deviceScopesOf(device: Pick<DeviceRecord, "scopes">): DeviceScope[] {
+  return device.scopes ?? ["browser"];
+}
 
 const BASE32_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // unambiguous Crockford-like 32 chars
 export const PAIRING_CODE_TTL_MS = 10 * 60 * 1000;
@@ -9,6 +25,8 @@ export interface DeviceRecord {
   name: string;
   origin: string;
   tokenHash: string;
+  /** Granted scopes; absent on legacy records (read as ["browser"]). */
+  scopes?: DeviceScope[];
   createdAt: number;
   lastSeenAt: number;
   revokedAt?: number;
@@ -16,6 +34,7 @@ export interface DeviceRecord {
 
 export interface PendingPairing {
   codeHash: string;
+  scopes: DeviceScope[];
   createdAt: number;
   expiresAt: number;
   attempts: number;
@@ -66,13 +85,23 @@ export class DeviceManager {
     return [...this.devices.values()].map((d) => ({ ...d }));
   }
 
-  createPairingCode(ttlMs = PAIRING_CODE_TTL_MS): { code: string; expiresAt: number } {
+  getDevice(deviceId: string): DeviceRecord | null {
+    const device = this.devices.get(deviceId);
+    return device ? { ...device } : null;
+  }
+
+  createPairingCode(ttlMs = PAIRING_CODE_TTL_MS, scopes: readonly string[] = ["browser"]): { code: string; expiresAt: number } {
+    const normalized = normalizeScopes(scopes);
+    if (!normalized || normalized.length === 0) {
+      throw new Error(`Invalid pairing scopes: ${JSON.stringify(scopes)}`);
+    }
     this.prunePairings();
     const code = generatePairingCode(10);
     const createdAt = this.now();
     const expiresAt = createdAt + ttlMs;
     this.pairings.push({
       codeHash: sha256Hex(code),
+      scopes: normalized,
       createdAt,
       expiresAt,
       attempts: 0,
@@ -114,6 +143,7 @@ export class DeviceManager {
           name: (args.deviceName || "Browser").trim().slice(0, 60) || "Browser",
           origin: args.origin,
           tokenHash: sha256Hex(token),
+          scopes: [...p.scopes],
           createdAt: t,
           lastSeenAt: t,
         };
@@ -145,6 +175,28 @@ export class DeviceManager {
     device.lastSeenAt = this.now();
     this.onChange?.();
     return { ok: true, device: { ...device } };
+  }
+
+  hasScope(deviceId: string, scope: DeviceScope): boolean {
+    const device = this.devices.get(deviceId);
+    if (!device || device.revokedAt) return false;
+    return deviceScopesOf(device).includes(scope);
+  }
+
+  grantScope(deviceId: string, scope: DeviceScope): boolean {
+    const device = this.devices.get(deviceId);
+    if (!device || device.revokedAt) return false;
+    device.scopes = DEVICE_SCOPES.filter((s) => s === scope || deviceScopesOf(device).includes(s));
+    this.onChange?.();
+    return true;
+  }
+
+  revokeScope(deviceId: string, scope: DeviceScope): boolean {
+    const device = this.devices.get(deviceId);
+    if (!device || device.revokedAt) return false;
+    device.scopes = deviceScopesOf(device).filter((s) => s !== scope);
+    this.onChange?.();
+    return true;
   }
 
   revokeDevice(deviceId: string): boolean {

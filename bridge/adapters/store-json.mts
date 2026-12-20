@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { DeviceRecord } from "../core/devices.mts";
 
@@ -14,8 +15,27 @@ export interface AuditEntry {
   botSlug?: string;
   deviceId?: string;
   host?: string;
+  tool?: string;
+  action?: string;
   outcome: "ok" | "denied" | "error";
   detail?: string;
+}
+
+const AUDIT_MAX_BYTES = 10 * 1024 * 1024;
+const AUDIT_GENERATIONS = 3;
+
+/** $XDG_STATE_HOME/threebot-browser (fallback ~/.local/state/threebot-browser); test override wins. */
+export function resolveStateDir(env: NodeJS.ProcessEnv = process.env): string {
+  if (env.THREEBOT_BROWSER_DATA_DIR) return path.resolve(env.THREEBOT_BROWSER_DATA_DIR);
+  const base = env.XDG_STATE_HOME ? path.resolve(env.XDG_STATE_HOME) : path.join(os.homedir(), ".local", "state");
+  return path.join(base, "threebot-browser");
+}
+
+/** Admin unix socket: env override, else $XDG_RUNTIME_DIR/threebot-browser/admin.sock. */
+export function resolveAdminSocketPath(env: NodeJS.ProcessEnv = process.env): string {
+  if (env.THREEBOT_BROWSER_ADMIN_SOCK) return path.resolve(env.THREEBOT_BROWSER_ADMIN_SOCK);
+  const runtime = env.XDG_RUNTIME_DIR ? path.resolve(env.XDG_RUNTIME_DIR) : os.tmpdir();
+  return path.join(runtime, "threebot-browser", "admin.sock");
 }
 
 export class JsonFileStore {
@@ -24,6 +44,11 @@ export class JsonFileStore {
   constructor(dir: string) {
     this.dir = dir;
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(dir, 0o700); } catch { /* best effort on exotic filesystems */ }
+  }
+
+  getDir(): string {
+    return this.dir;
   }
 
   private atomicWriteJson(filePath: string, data: unknown): void {
@@ -33,31 +58,65 @@ export class JsonFileStore {
     fs.renameSync(tmp, filePath);
   }
 
+  private readJson<T>(fileName: string, empty: T, pick: (parsed: any) => T): T {
+    const p = path.join(this.dir, fileName);
+    if (!fs.existsSync(p)) return empty;
+    try {
+      return pick(JSON.parse(fs.readFileSync(p, "utf8")));
+    } catch {
+      return empty;
+    }
+  }
+
   loadDevices(): DeviceRecord[] {
-    const p = path.join(this.dir, "devices.json");
-    if (!fs.existsSync(p)) return [];
-    const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
-    return Array.isArray(parsed?.devices) ? parsed.devices : [];
+    return this.readJson("devices.json", [] as DeviceRecord[], (parsed) =>
+      Array.isArray(parsed?.devices) ? parsed.devices : []);
   }
 
   saveDevices(devices: DeviceRecord[]): void {
-    this.atomicWriteJson(path.join(this.dir, "devices.json"), { version: 1, devices });
+    this.atomicWriteJson(path.join(this.dir, "devices.json"), { version: 2, devices });
   }
 
   loadBots(): BotTokenRecord[] {
-    const p = path.join(this.dir, "bots.json");
-    if (!fs.existsSync(p)) return [];
-    const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
-    return Array.isArray(parsed?.bots) ? parsed.bots : [];
+    return this.readJson("bots.json", [] as BotTokenRecord[], (parsed) =>
+      Array.isArray(parsed?.bots) ? parsed.bots : []);
   }
 
   saveBots(bots: BotTokenRecord[]): void {
-    this.atomicWriteJson(path.join(this.dir, "bots.json"), { version: 1, bots });
+    this.atomicWriteJson(path.join(this.dir, "bots.json"), { version: 2, bots });
+  }
+
+  loadT3Token(): string | null {
+    const p = path.join(this.dir, "t3-token");
+    if (!fs.existsSync(p)) return null;
+    const token = fs.readFileSync(p, "utf8").trim();
+    return token || null;
+  }
+
+  saveT3Token(token: string): void {
+    const p = path.join(this.dir, "t3-token");
+    const tmp = `${p}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, token.trim() + "\n", { mode: 0o600 });
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, p);
   }
 
   appendAudit(entry: Omit<AuditEntry, "ts">): void {
     const line = JSON.stringify({ ts: new Date().toISOString(), ...entry }) + "\n";
     const p = path.join(this.dir, "audit.jsonl");
+    this.rotateAuditIfNeeded(p, Buffer.byteLength(line));
     fs.appendFileSync(p, line, { mode: 0o600 });
+  }
+
+  private rotateAuditIfNeeded(filePath: string, incomingBytes: number): void {
+    let size = 0;
+    try { size = fs.statSync(filePath).size; } catch { return; }
+    if (size + incomingBytes <= AUDIT_MAX_BYTES) return;
+    // High to low so each source is intact until its own move: .2 -> .3, .1 -> .2, current -> .1.
+    for (let gen = AUDIT_GENERATIONS; gen >= 1; gen--) {
+      const from = gen === 1 ? filePath : `${filePath}.${gen - 1}`;
+      const to = `${filePath}.${gen}`;
+      if (fs.existsSync(from)) fs.renameSync(from, to);
+    }
   }
 }
