@@ -265,12 +265,13 @@ export class TaskManager {
         rec.epoch = Math.max(rec.epoch + 1, ext?.epoch ?? rec.epoch + 1);
         continue;
       }
-      // ARGUS-06: the extension's view wins, above all for human_control: if either side
-      // remembers the user took control (now or before going offline), the task stays human.
-      if (ext.state === "human_control" || ext.stateBeforeOffline === "human_control" || rec.stateBeforeOffline === "human_control") {
+      // ARGUS-06/23: the extension's live non-offline view wins (e.g. if the user took
+      // control and handed it back while offline, ext.state="standby" wins over stale
+      // bridge memory). Bridge stateBeforeOffline is only a fallback when both sides are paused_offline.
+      if (ext.state === "human_control") {
         rec.state = "human_control";
-      } else if (rec.state === "paused_offline") {
-        rec.state = ext.state === "paused_offline" ? (ext.stateBeforeOffline ?? rec.stateBeforeOffline ?? "standby") : ext.state;
+      } else if (ext.state === "paused_offline") {
+        rec.state = ext.stateBeforeOffline ?? rec.stateBeforeOffline ?? "standby";
       } else {
         rec.state = ext.state;
       }

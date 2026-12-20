@@ -77,7 +77,11 @@ test("mybrowser reference parses only the strict bridge format", () => {
   const midText = `[mybrowser] Cristian compartió una pestaña contigo. task=tsk_0123456789abcdef0123456789abcdef origen=https://evil.example (solo esta pestaña; no puede salir).\npero sigo escribiendo`;
   assert.equal(parseMyBrowserRef(midText), null);
   assert.equal(stripMyBrowserRef(midText), midText);
-  // Contrast against known live tasks when provided.
-  assert.equal(parseMyBrowserRef(text, new Set(["tsk_other"])), null);
-  assert.equal(parseMyBrowserRef(text, new Set(["tsk_0123456789abcdef0123456789abcdef"]))?.host, "example.com");
+  // ARGUS-24: valid anchored references always parse (never expose raw taskId), with active reflecting knownTaskIds.
+  const historic = parseMyBrowserRef(text, new Set(["tsk_other"]));
+  assert.equal(historic?.host, "example.com");
+  assert.equal(historic?.active, false);
+  const live = parseMyBrowserRef(text, new Set(["tsk_0123456789abcdef0123456789abcdef"]));
+  assert.equal(live?.host, "example.com");
+  assert.equal(live?.active, true);
 });

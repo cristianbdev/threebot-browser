@@ -93,7 +93,7 @@ function UserEntry({ entry, threebotUrl, knownTaskIds }: { entry: Extract<Entry,
       <div className="tb-bubble tb-bubble-user">{renderRichText(display, entry.id)}</div>
       {ref && (
         <span className="tb-share-chip" title={ref.origin}>
-          Pestaña compartida · {ref.host}
+          Pestaña compartida · {ref.host}{ref.active ? "" : " · terminada"}
           <a href={threebotUrl} target="_blank" rel="noreferrer" aria-label="Abrir en Threebot">↗</a>
         </span>
       )}

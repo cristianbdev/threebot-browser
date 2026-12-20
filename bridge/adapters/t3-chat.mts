@@ -144,7 +144,10 @@ function sleepUnref(ms: number): Promise<void> {
 export function isAmbiguousDispatchError(err: unknown): boolean {
   if (isT3Timeout(err)) return true;
   const message = err instanceof Error ? err.message : String(err);
-  return /socket not open|ECONNREFUSED|socket closed|T3SocketError|timed out|TimeoutError|token not configured/i.test(message);
+  // ARGUS-26: pre-send errors ("token not configured", "socket not open", "ECONNREFUSED")
+  // guarantee T3 never received the message, so they are definitive rejections, not ambiguous.
+  if (/token not configured|socket not open|ECONNREFUSED/i.test(message)) return false;
+  return /socket closed|T3SocketError|timed out|TimeoutError/i.test(message);
 }
 
 interface Subscription {
@@ -415,10 +418,9 @@ export class T3ChatAdapter {
   private async onStreamEnded(sub: Subscription, _client: T3ClientLike, reason: string): Promise<void> {
     if (sub.cancelled || !this.subscriptions.has(sub.subId)) return;
     sub.send({ type: "chat.resync", subId: sub.subId });
-    // ARGUS-10: bounded retries with backoff against a FRESH client only.
-    // A stream on a closed socket never settles in the vendor client, so a
-    // dead client must never be reused; exhausting attempts ends honestly.
-    const delays = this.opts.reconnectDelaysMs ?? [40, 80, 120];
+    // ARGUS-10/22: bounded exponential backoff (~30 s total) against a FRESH client only,
+    // so brief T3 restarts recover automatically with afterSequence instead of ending early.
+    const delays = this.opts.reconnectDelaysMs ?? [100, 250, 500, 1000, 2000, 4000, 5000, 5000, 5000, 5000];
     for (const delay of delays) {
       await sleepUnref(delay);
       if (sub.cancelled || !this.subscriptions.has(sub.subId)) return;

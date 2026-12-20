@@ -200,7 +200,7 @@ export class ExtensionWsServer {
     return null;
   }
 
-  /** ARGUS-01/12: side effects of an admin scope revocation on live state. */
+  /** ARGUS-01/12/21: side effects of an admin scope revocation on live state. */
   onScopeRevoked(deviceId: string, scope: "browser" | "chat"): void {
     if (scope === "chat") {
       this.opts.chat?.handleDeviceDisconnect(deviceId);
@@ -209,22 +209,24 @@ export class ExtensionWsServer {
     const affected = this.opts.tasks.listForDevice(deviceId);
     for (const summary of affected) {
       this.sendToDevice(deviceId, {
-        type: "task.update",
-        task: { ...summary, state: "ended", endReason: "device_revoked", epoch: summary.epoch + 1 },
+        type: "task.end",
+        taskId: summary.taskId,
+        reason: "device_revoked",
       });
     }
     this.opts.tasks.revokeAllForDevice(deviceId);
     this.deviceBots.delete(deviceId);
   }
 
-  /** ARGUS-12: end a bot's tasks everywhere and tell each owning extension. */
+  /** ARGUS-12/21: end a bot's tasks everywhere and tell each owning extension. */
   notifyBotTasksEnded(botSlug: string, reason: "bot_disabled" = "bot_disabled"): void {
     const records = this.opts.tasks.recordsForBot(botSlug);
     this.opts.tasks.endAllForBot(botSlug, reason);
     for (const rec of records) {
       this.sendToDevice(rec.deviceId, {
-        type: "task.update",
-        task: { ...this.opts.tasks.toSummary(rec), state: "ended", endReason: reason },
+        type: "task.end",
+        taskId: rec.taskId,
+        reason,
       });
     }
   }

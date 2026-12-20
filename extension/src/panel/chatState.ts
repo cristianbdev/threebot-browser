@@ -113,6 +113,7 @@ export interface MyBrowserRef {
   taskId: string;
   origin: string;
   host: string;
+  active: boolean;
 }
 
 // ARGUS-18: the bridge appends the reference as the FINAL block of the message.
@@ -132,9 +133,10 @@ export function parseMyBrowserRef(text: unknown, knownTaskIds?: ReadonlySet<stri
     return null;
   }
   if (!host) return null;
-  // When the panel knows live tasks, the referenced one must be among them (Iris I1).
-  if (knownTaskIds && knownTaskIds.size > 0 && !knownTaskIds.has(match[1]!)) return null;
-  return { taskId: match[1]!, origin: match[2]!, host };
+  // ARGUS-24: always strip/render valid anchored bridge references (never expose raw taskId
+  // in history when another live task exists); knownTaskIds indicates whether the task is active.
+  const active = knownTaskIds ? knownTaskIds.has(match[1]!) : true;
+  return { taskId: match[1]!, origin: match[2]!, host, active };
 }
 
 /** Removes the trailing bridge reference block so the chat shows the user's own words. */

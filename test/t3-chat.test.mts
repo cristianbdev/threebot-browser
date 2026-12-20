@@ -185,8 +185,8 @@ test("dispatch failure after share creation ends the bridge task (definitive rej
     share: { tabId: 3, expectedOrigin: "https://example.com" },
   });
   assert.equal(result.ok, false);
-  // "socket not open" is ambiguous (ARGUS-07): the task must survive for idempotent retry.
-  assert.equal(tasks.get("tsk_0123456789abcdef0123456789abcdef")?.state, "standby");
+  // ARGUS-26: "socket not open" is a pre-send error (T3 never saw it) -> task ends cleanly.
+  assert.equal(tasks.get("tsk_0123456789abcdef0123456789abcdef")?.state, "ended");
 });
 
 test("definitive dispatch rejection cleans up share task via hook with pre-end epoch", async (t) => {

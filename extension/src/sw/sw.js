@@ -1174,8 +1174,13 @@ function ensureWsConnection(force = false) {
     } else if (msg.type === "task.update" && msg.task) {
       // Bridge mirror (e.g. idle sweep): adopt newer epoch/state locally —
       // but NEVER a transition out of human_control (ARGUS-06), nor a resurrection.
+      // ARGUS-21 defense-in-depth: if bridge sends state:"ended", terminate locally too.
       const local = tasks[msg.task.taskId];
-      if (local && local.state !== "ended" && typeof msg.task.epoch === "number" && msg.task.epoch >= local.epoch) {
+      if (local && local.state !== "ended" && msg.task.state === "ended") {
+        const known = ["bot_closed", "dispatch_failed", "stop", "stop_all", "bot_disabled", "device_revoked"];
+        const reason = known.includes(msg.task.endReason) ? msg.task.endReason : "bot_closed";
+        await endTaskLocal(msg.task.taskId, reason, false);
+      } else if (local && local.state !== "ended" && typeof msg.task.epoch === "number" && msg.task.epoch >= local.epoch) {
         const humanHeld = local.state === "human_control" || local.stateBeforeOffline === "human_control";
         if (!(humanHeld && msg.task.state && msg.task.state !== "human_control")) {
           local.epoch = msg.task.epoch;
