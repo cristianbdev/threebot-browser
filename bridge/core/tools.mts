@@ -1,6 +1,7 @@
 // mybrowser_* tool contract (Ada §5.2): pure validation + dispatch over the WS task channel.
 // The bridge only ever sends high-level ops; CDP method names never leave the extension.
 import {
+  CONFIRM_TIMEOUT_MS,
   UNTRUSTED_PAGE_NOTICE,
   WAIT_MAX_MS,
   bridgeError,
@@ -8,6 +9,7 @@ import {
   originOf,
   type BridgeError,
 } from "../../shared/browser-protocol.mts";
+import type { DeviceManager } from "./devices.mts";
 import type { TaskManager } from "./tasks.mts";
 import type { ExtensionResult, ExtensionWsServer } from "../adapters/ws-server.mts";
 import type { JsonFileStore } from "../adapters/store-json.mts";
@@ -106,10 +108,17 @@ export type ToolOutcome =
   | { ok: true; payload: Record<string, unknown>; imagePngBase64?: string }
   | { ok: false; error: BridgeError };
 
+/** ARGUS-03: an `act` may wait out the 120 s user confirmation plus a wait/navigate margin. */
+export const ACT_CMD_TIMEOUT_MS = CONFIRM_TIMEOUT_MS + 30_000;
+export const DEFAULT_CMD_TIMEOUT_MS = 30_000;
+
 export interface ToolDeps {
   tasks: TaskManager;
   wsServer: ExtensionWsServer;
+  devices?: DeviceManager;
   store?: JsonFileStore;
+  /** Test seam: scale every cmd timeout down. */
+  cmdTimeoutMs?: number;
 }
 
 function fail(code: BridgeError["code"], message: string): ToolOutcome {
@@ -173,18 +182,29 @@ export class ToolExecutor {
   private requireEnabledTask(botSlug: string, args: Record<string, any>) {
     const taskId = typeof args.task === "string" ? args.task : "";
     if (!taskId) return { error: fail("invalid_arguments", "task is required.") };
-    const deviceId = this.deviceForBot(botSlug);
-    if (!deviceId) return { error: fail("device_offline", "No extension device has this bot enabled.") };
-    // Epoch is stamped by the bridge from its own record; the extension re-checks it per sub-step.
     const recPreview = this.deps.tasks.get(taskId);
+    // Epoch is stamped by the bridge from its own record; the extension re-checks it per sub-step.
     const epoch = recPreview?.epoch ?? 0;
     const validation = this.deps.tasks.validateCommand({ taskId, botSlug, epoch });
     if (!validation.ok) return { error: fail(validation.code, validation.message) };
+    // ARGUS-14: route to the device that owns the task, and re-check it live.
+    const deviceId = validation.task.deviceId;
+    if (!this.deps.wsServer.isConnected(deviceId)) {
+      return { error: fail("device_offline", "The device that owns this task is offline.") };
+    }
+    if (this.deps.devices && !this.deps.devices.hasScope(deviceId, "browser")) {
+      return { error: fail("scope_missing", "The owning device no longer has the browser scope.") };
+    }
+    if (!this.deps.wsServer.enabledBotsForDevice(deviceId).includes(botSlug)) {
+      return { error: fail("bot_not_enabled", "This bot is not enabled on the device that owns the task.") };
+    }
     return { taskId, deviceId, epoch, task: validation.task };
   }
 
   private async sendCmd(deviceId: string, cmd: Record<string, unknown>): Promise<ExtensionResult> {
-    return this.deps.wsServer.request(deviceId, "cmd", { cmd });
+    const isAct = (cmd as { op?: unknown }).op === "act";
+    const timeoutMs = this.deps.cmdTimeoutMs ?? (isAct ? ACT_CMD_TIMEOUT_MS : DEFAULT_CMD_TIMEOUT_MS);
+    return this.deps.wsServer.request(deviceId, "cmd", { cmd }, timeoutMs);
   }
 
   private fromExtension(result: ExtensionResult, extra: Record<string, unknown> = {}): ToolOutcome {

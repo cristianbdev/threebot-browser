@@ -37,12 +37,14 @@ const chat = new T3ChatAdapter({
   tasks,
   createSharedTask: async (deviceId, payload) => requireWs().request(deviceId, "task.createShared", payload),
   findDeviceForBot: (slug) => requireWs().findDeviceForBot(slug),
-  onTaskDispatchFailed: (deviceId, taskId) => {
-    const rec = tasks.get(taskId);
-    if (!rec) return;
-    void requireWs().request(deviceId, "cmd", {
-      cmd: { taskId, epoch: rec.epoch, op: "close", args: {} },
+  onTaskDispatchFailed: (deviceId, taskId, epochBeforeEnd) => {
+    // ARGUS-07: the epoch captured before the bridge record was ended, plus an
+    // ungated task.end so the extension cannot keep a zombie task alive.
+    const ws = requireWs();
+    void ws.request(deviceId, "cmd", {
+      cmd: { taskId, epoch: epochBeforeEnd, op: "close", args: {} },
     }, 5_000).catch(() => {});
+    ws.sendToDevice(deviceId, { type: "task.end", taskId, reason: "dispatch_failed" });
   },
 });
 
@@ -57,7 +59,7 @@ const wsServer = new ExtensionWsServer({
 });
 wsServerRef = wsServer;
 
-const tools = new ToolExecutor({ tasks, wsServer, store });
+const tools = new ToolExecutor({ tasks, wsServer, devices, store });
 const mcpServer = new LoopbackMcpServer({ port: MCP_PORT, bots, tools, store });
 const adminServer = new AdminSocketServer({
   socketPath: ADMIN_SOCK,

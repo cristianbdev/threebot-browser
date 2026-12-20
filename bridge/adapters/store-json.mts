@@ -31,11 +31,13 @@ export function resolveStateDir(env: NodeJS.ProcessEnv = process.env): string {
   return path.join(base, "threebot-browser");
 }
 
-/** Admin unix socket: env override, else $XDG_RUNTIME_DIR/threebot-browser/admin.sock. */
+/** Admin unix socket: env override, else $XDG_RUNTIME_DIR/threebot-browser/admin.sock.
+ *  Without XDG_RUNTIME_DIR the /tmp fallback gets a per-user subdir (created 0700 at listen). */
 export function resolveAdminSocketPath(env: NodeJS.ProcessEnv = process.env): string {
   if (env.THREEBOT_BROWSER_ADMIN_SOCK) return path.resolve(env.THREEBOT_BROWSER_ADMIN_SOCK);
-  const runtime = env.XDG_RUNTIME_DIR ? path.resolve(env.XDG_RUNTIME_DIR) : os.tmpdir();
-  return path.join(runtime, "threebot-browser", "admin.sock");
+  if (env.XDG_RUNTIME_DIR) return path.join(path.resolve(env.XDG_RUNTIME_DIR), "threebot-browser", "admin.sock");
+  const uid = typeof process.getuid === "function" ? process.getuid() : "anon";
+  return path.join(os.tmpdir(), `threebot-browser-${uid}`, "admin.sock");
 }
 
 export class JsonFileStore {

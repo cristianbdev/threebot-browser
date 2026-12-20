@@ -183,7 +183,31 @@ export class TaskManager {
         transitioned.push(rec);
       }
     }
+    this.pruneEnded();
     return transitioned;
+  }
+
+  /** ARGUS-20: bound memory by forgetting the oldest ended records (and their idempotency keys). */
+  pruneEnded(maxEnded = 100): number {
+    const ended = [...this.tasks.values()]
+      .filter((rec) => rec.state === "ended")
+      .sort((a, b) => a.createdAt - b.createdAt);
+    let pruned = 0;
+    for (const rec of ended.slice(0, Math.max(0, ended.length - maxEnded))) {
+      this.tasks.delete(rec.taskId);
+      pruned += 1;
+    }
+    if (pruned > 0) {
+      for (const [key, taskId] of this.byClientMessage) {
+        if (!this.tasks.has(taskId)) this.byClientMessage.delete(key);
+      }
+    }
+    return pruned;
+  }
+
+  /** Live records for a bot (internal routing/notification use; handles stay out of MCP status). */
+  recordsForBot(botSlug: string): TaskRecord[] {
+    return [...this.tasks.values()].filter((t) => t.botSlug === botSlug && t.state !== "ended");
   }
 
   updateFromExtension(args: {
@@ -228,7 +252,7 @@ export class TaskManager {
 
   reconcileOnReconnect(
     deviceId: string,
-    extTasks: Array<{ taskId: string; state: TaskState; epoch: number }>,
+    extTasks: Array<{ taskId: string; state: TaskState; epoch: number; stateBeforeOffline?: TaskState }>,
   ): TaskSummary[] {
     const extById = new Map(extTasks.map((t) => [t.taskId, t]));
     const active: TaskSummary[] = [];
@@ -241,7 +265,15 @@ export class TaskManager {
         rec.epoch = Math.max(rec.epoch + 1, ext?.epoch ?? rec.epoch + 1);
         continue;
       }
-      rec.state = rec.state === "paused_offline" ? (ext.state === "paused_offline" ? (rec.stateBeforeOffline ?? "standby") : ext.state) : ext.state;
+      // ARGUS-06: the extension's view wins, above all for human_control: if either side
+      // remembers the user took control (now or before going offline), the task stays human.
+      if (ext.state === "human_control" || ext.stateBeforeOffline === "human_control" || rec.stateBeforeOffline === "human_control") {
+        rec.state = "human_control";
+      } else if (rec.state === "paused_offline") {
+        rec.state = ext.state === "paused_offline" ? (ext.stateBeforeOffline ?? rec.stateBeforeOffline ?? "standby") : ext.state;
+      } else {
+        rec.state = ext.state;
+      }
       rec.stateBeforeOffline = undefined;
       rec.epoch = Math.max(rec.epoch, ext.epoch);
       active.push(this.toSummary(rec));

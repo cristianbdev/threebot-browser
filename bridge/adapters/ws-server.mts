@@ -128,8 +128,8 @@ export class ExtensionWsServer {
       for (const [deviceId, conn] of this.connected.entries()) {
         if (now - conn.lastPongAt > pongMs) {
           conn.ws.terminate();
-          this.connected.delete(deviceId);
-          this.opts.tasks.markDeviceOffline(deviceId);
+          // ARGUS-09a: same common cleanup as a normal close (subs, bots, offline pause).
+          this.cleanupConnection(deviceId);
           continue;
         }
         if (conn.ws.readyState === conn.ws.OPEN) {
@@ -176,22 +176,64 @@ export class ExtensionWsServer {
     return [...(this.deviceBots.get(deviceId) ?? [])];
   }
 
+  isConnected(deviceId: string): boolean {
+    return this.connected.has(deviceId);
+  }
+
+  /** ARGUS-01: browser control requires the browser scope, checked fresh from the registry. */
+  private hasBrowserScope(deviceId: string): boolean {
+    const device = this.opts.devices.getDevice(deviceId);
+    return Boolean(device && deviceScopesOf(device).includes("browser"));
+  }
+
   isBotEnabledHere(botSlug: string): boolean {
     for (const deviceId of this.connected.keys()) {
-      if (this.deviceBots.get(deviceId)?.has(botSlug)) return true;
+      if (this.hasBrowserScope(deviceId) && this.deviceBots.get(deviceId)?.has(botSlug)) return true;
     }
     return false;
   }
 
   findDeviceForBot(botSlug: string): string | null {
     for (const deviceId of this.connected.keys()) {
-      if (this.deviceBots.get(deviceId)?.has(botSlug)) return deviceId;
+      if (this.hasBrowserScope(deviceId) && this.deviceBots.get(deviceId)?.has(botSlug)) return deviceId;
     }
     return null;
   }
 
+  /** ARGUS-01/12: side effects of an admin scope revocation on live state. */
+  onScopeRevoked(deviceId: string, scope: "browser" | "chat"): void {
+    if (scope === "chat") {
+      this.opts.chat?.handleDeviceDisconnect(deviceId);
+      return;
+    }
+    const affected = this.opts.tasks.listForDevice(deviceId);
+    for (const summary of affected) {
+      this.sendToDevice(deviceId, {
+        type: "task.update",
+        task: { ...summary, state: "ended", endReason: "device_revoked", epoch: summary.epoch + 1 },
+      });
+    }
+    this.opts.tasks.revokeAllForDevice(deviceId);
+    this.deviceBots.delete(deviceId);
+  }
+
+  /** ARGUS-12: end a bot's tasks everywhere and tell each owning extension. */
+  notifyBotTasksEnded(botSlug: string, reason: "bot_disabled" = "bot_disabled"): void {
+    const records = this.opts.tasks.recordsForBot(botSlug);
+    this.opts.tasks.endAllForBot(botSlug, reason);
+    for (const rec of records) {
+      this.sendToDevice(rec.deviceId, {
+        type: "task.update",
+        task: { ...this.opts.tasks.toSummary(rec), state: "ended", endReason: reason },
+      });
+    }
+  }
+
   /** Correlated bridge -> extension request (task.create / task.createShared / cmd). */
   async request(deviceId: string, type: string, payload: Record<string, unknown>, timeoutMs = 30_000): Promise<ExtensionResult> {
+    if ((type === "task.create" || type === "task.createShared" || type === "cmd") && !this.hasBrowserScope(deviceId)) {
+      return { ok: false, error: bridgeError("scope_missing", "This device does not have the browser scope.") };
+    }
     const conn = this.connected.get(deviceId);
     if (!conn || conn.ws.readyState !== conn.ws.OPEN) {
       return { ok: false, error: bridgeError("device_offline", "Extension device is offline.") };
@@ -232,9 +274,22 @@ export class ExtensionWsServer {
     }
   }
 
+  /** Common teardown for every disconnect path (terminate, close, replaced socket). */
+  private cleanupConnection(deviceId: string): void {
+    this.connected.delete(deviceId);
+    this.deviceBots.delete(deviceId);
+    this.opts.tasks.markDeviceOffline(deviceId);
+    this.opts.chat?.handleDeviceDisconnect(deviceId);
+  }
+
   private applyDeviceBots(deviceId: string, enabled: string[]): void {
+    // ARGUS-01: a device without the browser scope cannot register enabled bots at all.
+    const scoped = this.hasBrowserScope(deviceId);
     const prev = this.deviceBots.get(deviceId) ?? new Set<string>();
-    const next = new Set(enabled);
+    const next = scoped ? new Set(enabled) : new Set<string>();
+    if (!scoped && enabled.length > 0) {
+      this.opts.store?.appendAudit({ event: "device.bots", deviceId, outcome: "denied", detail: "scope_missing:browser" });
+    }
     this.deviceBots.set(deviceId, next);
     // Bots the human disabled in the extension end here even if a task.update races behind.
     for (const slug of prev) {
@@ -310,7 +365,7 @@ export class ExtensionWsServer {
           authedDeviceId = check.device.deviceId;
           this.registerConnected(authedDeviceId, origin, ws, String(msg.extVersion ?? "0.0.0"));
           const extTasks = Array.isArray(msg.tasks)
-            ? msg.tasks.filter((t): t is { taskId: string; state: TaskState; epoch: number } =>
+            ? msg.tasks.filter((t): t is { taskId: string; state: TaskState; epoch: number; stateBeforeOffline?: TaskState } =>
                 isPlainObject(t) && typeof t.taskId === "string")
             : [];
           const reconciled = this.opts.tasks.reconcileOnReconnect(authedDeviceId, extTasks);
@@ -418,10 +473,7 @@ export class ExtensionWsServer {
     ws.on("close", () => {
       clearTimeout(helloTimer);
       if (authedDeviceId && this.connected.get(authedDeviceId)?.ws === ws) {
-        this.connected.delete(authedDeviceId);
-        this.deviceBots.delete(authedDeviceId);
-        this.opts.tasks.markDeviceOffline(authedDeviceId);
-        this.opts.chat?.handleDeviceDisconnect(authedDeviceId);
+        this.cleanupConnection(authedDeviceId);
         this.opts.store?.appendAudit({ event: "ws.closed", deviceId: authedDeviceId, outcome: "ok" });
       }
     });

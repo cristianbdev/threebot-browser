@@ -78,14 +78,27 @@ export class AdminSocketServer {
   async listen(): Promise<{ socketPath: string }> {
     const dir = path.dirname(this.opts.socketPath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // ARGUS-17: verify the socket directory is ours and private before binding.
+    const st = fs.lstatSync(dir);
+    if (!st.isDirectory()) throw new Error(`admin socket dir is not a directory: ${dir}`);
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    if (uid !== null && st.uid !== uid) {
+      throw new Error(`admin socket dir ${dir} is owned by uid ${st.uid}, expected ${uid}`);
+    }
+    if ((st.mode & 0o777) !== 0o700) fs.chmodSync(dir, 0o700);
     try { fs.unlinkSync(this.opts.socketPath); } catch { /* stale socket from a previous run */ }
-    await new Promise<void>((resolve, reject) => {
-      this.server.once("error", reject);
-      this.server.listen(this.opts.socketPath, () => {
-        this.server.off("error", reject);
-        resolve();
+    const prevUmask = process.umask(0o177);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        this.server.once("error", reject);
+        this.server.listen(this.opts.socketPath, () => {
+          this.server.off("error", reject);
+          resolve();
+        });
       });
-    });
+    } finally {
+      process.umask(prevUmask);
+    }
     fs.chmodSync(this.opts.socketPath, 0o600);
     return { socketPath: this.opts.socketPath };
   }
@@ -144,6 +157,10 @@ export class AdminSocketServer {
         this.sendJson(res, 404, { error: "device not found" });
         return;
       }
+      // ARGUS-01: revocation cuts live control immediately, in both directions.
+      if (route === "POST /devices/revoke") {
+        this.opts.wsServer.onScopeRevoked(deviceId, scope);
+      }
       this.opts.store?.appendAudit({ event: `devices.${route.endsWith("grant") ? "grant" : "revoke"}`, deviceId, outcome: "ok", detail: scope });
       this.sendJson(res, 200, { ok: true, deviceId, scope, scopes: deviceScopesOf(this.opts.devices.getDevice(deviceId)!) });
       return;
@@ -181,7 +198,8 @@ export class AdminSocketServer {
         this.sendJson(res, 404, { error: "bot not enabled" });
         return;
       }
-      this.opts.tasks.endAllForBot(botSlug, "bot_disabled");
+      // ARGUS-12: tell the owning extensions, do not just end bridge records.
+      this.opts.wsServer.notifyBotTasksEnded(botSlug, "bot_disabled");
       this.opts.store?.appendAudit({ event: "bots.disable", botSlug, outcome: "ok" });
       this.sendJson(res, 200, { ok: true, botSlug });
       return;
