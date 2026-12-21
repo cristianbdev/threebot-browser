@@ -569,6 +569,39 @@ export class PwExecutor implements BrowserHands {
     throw new HandsError("cdp_error", "playwright-core aún no identifica la pestaña solicitada en el relay.");
   }
 
+  private notifyOverlay(
+    gated: GatedTask,
+    tabId: number,
+    payload: { label: string; kind?: string; x?: number; y?: number; rect?: { x: number; y: number; width: number; height: number } },
+  ): void {
+    this.wsServer.sendToDevice(gated.deviceId, {
+      type: "overlay.action",
+      taskId: gated.taskId,
+      tabId,
+      ...payload,
+    });
+  }
+
+  private async revealTarget(gated: GatedTask, tabId: number, loc: Locator, label: string, kind: string): Promise<void> {
+    try {
+      await loc.evaluate((el: Element) => {
+        const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+        if (typeof (el as HTMLElement).scrollIntoView === "function") {
+          (el as HTMLElement).scrollIntoView({ behavior: reduced ? "instant" : "smooth", block: "center", inline: "nearest" });
+        }
+      }, { timeout: 600 });
+    } catch { /* non-fatal */ }
+    let box: { x: number; y: number; width: number; height: number } | null = null;
+    try {
+      box = await loc.boundingBox({ timeout: 500 });
+    } catch { /* non-fatal */ }
+    this.notifyOverlay(gated, tabId, {
+      label,
+      kind,
+      ...(box ? { x: box.x + box.width / 2, y: box.y + box.height / 2, rect: box } : {}),
+    });
+  }
+
   private async confirmViaExtension(gated: GatedTask, tabId: number, args: Record<string, unknown>): Promise<void> {
     const result = await this.wsServer.request(
       gated.deviceId,
@@ -775,12 +808,15 @@ export class PwExecutor implements BrowserHands {
       return { ok: true, payload };
     }
 
+    this.notifyOverlay(gated, tabId, { label: "Leyendo página…", kind: "snapshot" });
     let fullTree: string;
     try {
       fullTree = await page.ariaSnapshot({ mode: "ai", timeout: this.opts.snapshotTimeoutMs ?? DEFAULT_SNAPSHOT_TIMEOUT_MS });
     } catch (err) {
       throw this.mapPlaywrightError(err, gated.taskId);
     }
+    // Defensive filter (Vera P1): strip any overlay region block if CDP ever includes it.
+    fullTree = fullTree.replace(/^[ \t]*- region "Estado de Threebot Browser"[^\n]*(?:\n(?:[ \t]{2,}[^\n]*))*/gm, "").trim();
     const { text: boundedText, truncated } = truncateUtf8(fullTree, MAX_SNAPSHOT_BYTES);
     const refs = parseAriaRefs(boundedText);
     const sensitiveRefs = await this.findSensitiveRefs(page, refs);
@@ -986,15 +1022,24 @@ export class PwExecutor implements BrowserHands {
         });
         const text = String(args.text ?? "");
         const clear = args.clear !== false; // default true
+        const inputType = String(attrs.type ?? "").toLowerCase();
+        const visibleTypeEligible = text.length > 0 && text.length <= 120
+          && (inputType === "" || inputType === "text" || inputType === "search" || inputType === "email" || inputType === "url" || inputType === "tel");
+        await this.revealTarget(gated, tabId, loc, "Escribiendo…", "type");
         let raced;
         try {
           const doType = async () => {
             if (clear) {
-              await loc.fill(text, { timeout: timeoutMs });
+              if (visibleTypeEligible) {
+                await loc.fill("", { timeout: timeoutMs });
+                await loc.pressSequentially(text, { delay: 18, timeout: timeoutMs });
+              } else {
+                await loc.fill(text, { timeout: timeoutMs });
+              }
             } else {
               await loc.focus({ timeout: timeoutMs });
               await loc.press("End", { timeout: timeoutMs }).catch(() => {});
-              await loc.pressSequentially(text, { timeout: timeoutMs });
+              await loc.pressSequentially(text, { delay: visibleTypeEligible ? 18 : 0, timeout: timeoutMs });
             }
           };
           raced = await this.runWithDialogRace(state, page, doType());
@@ -1017,6 +1062,7 @@ export class PwExecutor implements BrowserHands {
           accessibleName,
           consequential: args.consequential === true,
         });
+        await this.revealTarget(gated, tabId, loc, "Seleccionando…", "select");
         let raced;
         try {
           raced = await this.runWithDialogRace(state, page, loc.selectOption(values, { timeout: timeoutMs }));
@@ -1037,6 +1083,7 @@ export class PwExecutor implements BrowserHands {
           accessibleName,
           consequential: args.consequential === true,
         });
+        await this.revealTarget(gated, tabId, loc, "Señalando…", "hover");
         try {
           await loc.hover({ timeout: timeoutMs });
         } catch (err) {
@@ -1084,6 +1131,7 @@ export class PwExecutor implements BrowserHands {
             isFileInput,
             consequential: args.consequential === true,
           });
+          await this.revealTarget(gated, tabId, loc, "Haciendo clic…", "click");
           try {
             raced = await this.runWithDialogRace(state, page, loc.click({ timeout: timeoutMs }));
           } catch (err) {
@@ -1513,14 +1561,16 @@ export class PwExecutor implements BrowserHands {
       throw new HandsError("sensitive_domain", "Evaluación de JavaScript denegada en un dominio sensible.");
     }
     const scriptSha256 = createHash("sha256").update(expression, "utf8").digest("hex");
-    // ARGUS-24/26: EVERY evaluate (both own and shared, isolated and main) requires explicit
-    // 1-to-1 confirmation displaying the full script (never a 72-char snippet that can hide code).
+    // ARGUS-24/26: EVERY evaluate requires confirmation unless user explicitly saved a grant
+    // (task/origin/all) in the extension; sensitive domains NEVER skip confirmation.
     await this.confirmViaExtension(gated, tabId, {
       actionLabel: `ejecutar script (${world === "main" ? "mundo principal" : "mundo aislado"}, ${exprBytes} B, sha256:${scriptSha256.slice(0, 10)})`,
       accessibleName: `evaluate ${world}`,
       detail: expression,
+      grantAction: "evaluate",
       consequential: true,
     });
+    this.notifyOverlay(gated, tabId, { label: "Ejecutando código…", kind: "evaluate" });
 
     let rawResult: unknown;
     try {
@@ -1610,13 +1660,15 @@ export class PwExecutor implements BrowserHands {
     const host = hostOf(page.url()) || (task.tabs.find((tb) => tb.tabId === tabId)?.host ?? "");
     const summaryFiles = staged.map((f) => `${f.name} (${formatBytesHuman(f.bytes)}, sha256:${f.sha256.slice(0, 10)})`).join(", ");
 
-    // 2. Mandatory 1-to-1 user confirmation (NEVER bypassed, always shows filename, size, hash & host).
+    // 2. User confirmation (honors explicit saved grants on non-sensitive domains; NEVER skips sensitive domains).
     await this.confirmViaExtension(gated, tabId, {
       actionLabel: `subir ${staged.length === 1 ? "el archivo" : `${staged.length} archivos`}: ${summaryFiles}`,
       accessibleName: staged[0]!.name,
       isFileInput: true,
+      grantAction: "upload",
       consequential: true,
     });
+    await this.revealTarget(gated, tabId, loc, "Subiendo archivo…", "upload");
 
     const pwPayloads = staged.map((f) => ({ name: f.name, mimeType: f.mimeType, buffer: f.buffer }));
     const dropPayloads = staged.map((f) => ({ name: f.name, mimeType: f.mimeType, base64: f.buffer.toString("base64") }));

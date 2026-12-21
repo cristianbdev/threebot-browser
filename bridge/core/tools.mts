@@ -397,8 +397,8 @@ export class ToolExecutor {
     if (this.deps.devices && !this.deps.devices.hasScope(deviceId, "browser")) {
       return { ok: false, error: fail("scope_missing", "The owning device no longer has the browser scope.") };
     }
-    if (!this.deps.wsServer.enabledBotsForDevice(deviceId).includes(botSlug)) {
-      return { ok: false, error: fail("bot_not_enabled", "This bot is not enabled on the device that owns the task.") };
+    if (!this.deps.wsServer.isBotAllowedOnDevice(deviceId, botSlug)) {
+      return { ok: false, error: fail("bot_not_enabled", "This bot is blocked on the device that owns the task.") };
     }
     return { ok: true, gated: { taskId, deviceId, epoch, task: validation.task, botSlug } };
   }
@@ -417,7 +417,7 @@ export class ToolExecutor {
     const deviceId = this.deviceForBot(botSlug);
     if (!deviceId) {
       return this.deps.wsServer.isAnyDeviceOnline()
-        ? fail("bot_not_enabled", "This bot is not enabled in Cristian's browser.")
+        ? fail("bot_not_enabled", "This bot is blocked in the browser extension.")
         : fail("device_offline", "Browser extension is offline.");
     }
 

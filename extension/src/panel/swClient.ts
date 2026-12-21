@@ -25,15 +25,40 @@ export interface SwTask {
   recording?: SwTaskRecording | null;
 }
 
+export interface SavedGrant {
+  id: string;
+  botSlug: string;
+  action: "evaluate" | "upload";
+  scope: "origin" | "all";
+  origin?: string;
+  createdAt: number;
+}
+
+export interface PendingConfirmation {
+  id: string;
+  botSlug: string;
+  actionLabel: string;
+  host: string;
+  expiresAt: number;
+  detail?: string;
+  grantAction?: "evaluate" | "upload";
+  origin?: string;
+  sensitive?: boolean;
+}
+
 export interface SwState {
   paired: boolean;
   deviceId: string | null;
   deviceName: string;
   bridgeWssUrl: string;
   threebotUrl: string;
+  allowAllBots: boolean;
   enabledBots: string[];
+  blockedBots: string[];
   blockedDomains: string[];
   sensitiveDomains: string[];
+  savedGrants: SavedGrant[];
+  hostPermissionMissing: boolean;
   theme: string;
   scopes: string[];
   threebotPaired: boolean;
@@ -46,19 +71,23 @@ export interface SwState {
   wsError: string | null;
   tasks: SwTask[];
   attachedTabIds: number[];
-  pendingConfirmations: Array<{ id: string; botSlug: string; actionLabel: string; host: string; expiresAt: number; detail?: string }>;
+  pendingConfirmations: PendingConfirmation[];
   recentEvents: Array<{ ts: string; kind: string; message: string }>;
 }
 
 export const INITIAL_STATE: SwState = {
   paired: false,
   deviceId: null,
-  deviceName: "Brave-Lenovo",
-  bridgeWssUrl: "wss://cristianbdev-hp.tail3c914c.ts.net:10007/ws",
-  threebotUrl: "https://cristianbdev-hp.tail3c914c.ts.net:10005/",
+  deviceName: "Threebot Browser",
+  bridgeWssUrl: "ws://127.0.0.1:3791/ws",
+  threebotUrl: "http://127.0.0.1:3780/",
+  allowAllBots: true,
   enabledBots: [],
+  blockedBots: [],
   blockedDomains: [],
   sensitiveDomains: [],
+  savedGrants: [],
+  hostPermissionMissing: false,
   theme: "auto",
   scopes: [],
   threebotPaired: false,

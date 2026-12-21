@@ -34,4 +34,8 @@ declare namespace chrome {
       set(items: Record<string, unknown>): Promise<void>;
     };
   }
+  namespace permissions {
+    function request(permissions: { origins?: string[] }): Promise<boolean>;
+    function contains(permissions: { origins?: string[] }): Promise<boolean>;
+  }
 }

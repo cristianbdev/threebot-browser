@@ -1,199 +1,142 @@
-# threebot-browser
+# Threebot Browser (`v0.7.0`)
 
-Supervised browser collaboration for Threebot Bots (Chromium MV3 extension + local HP bridge).
-Designed as a standalone private repository with a clean integration path into `swk-tools/threebot` (`#497`).
+Supervised browser automation and embedded Threebot Side Panel for Chromium browsers (Chrome, Brave, Edge).
 
-Embed v3 (ADR-0003) replaces the old native panel chat: the Side Panel now embeds the **real
-Threebot UI** in an iframe and authenticates it with a revocable per-browser device credential
-that the extension injects via `declarativeNetRequest` (never visible to page JavaScript).
-The panel keeps only the trust-anchoring pieces outside the iframe: bot enablement, the
-active-tab authority, one-shot confirmations, Stop/Stop all, and a 3+1-part diagnosis.
+- **Real Threebot UI inside the Side Panel** (no duplicated chat frontend) synchronized with Threebot's live theme.
+- **Supervised per-task browser hands** powered by a loopback `playwright-core` + task-scoped CDP relay (`12` MCP tools: open, snapshot, act, screenshot, close, status, record start/stop, console, network, inspect, evaluate, upload).
+- **Live in-page activity overlay** (closed Shadow DOM injected into an isolated CDP world — zero extra `<all_urls>` or `content_scripts` permissions): top notch + translucent accent glow while a bot acts, detached floating pill with **Done (`✓ Listo`)** when you take over, subtle virtual cursor, smooth scroll, and visible short typing.
+- **Security by construction:** fail-closed 1-to-1 confirmations (with revocable per-task / per-site / global grants that **never** skip sensitive domains), epoch-fenced human takeover (`human_control` survives disconnects and SW restarts), sensitive field redaction, SHA-256 script and upload auditing, and `mybrowser_upload` scoped strictly to each bot's `library/` and `recordings/` directories.
 
-## Layout
+---
 
-- `shared/browser-protocol.mts` — zero-dependency v2 protocol (tasks, the single `browser` scope, typed errors), hard scheme denylist, and sanitization helpers. There is no chat relay anymore.
-- `bridge/core/` — pure logic (`devices.mts` pairing with TTL flags, `tasks.mts`, `tools.mts` for `mybrowser_*`).
-- `bridge/adapters/` — standalone adapters (`ws-server.mts`, `cdp-relay.mts`, `pw-executor.mts` powered by `playwright-core@1.66.1`, loopback-only `mcp-http.mts`, Unix-socket `admin-socket.mts`, 0600 `store-json.mts`).
-- `extension/` — MV3 extension: service worker under `src/sw/` (strict task-scoped CDP relay `cdp-policy.js`, DNR rule, shared-tab authority) and the lightweight React panel under `src/panel/` (iframe + pure `embedBridge.ts`). Build with `npm --prefix extension run build` → `extension/dist/` (load that folder unpacked).
-- `test/` — Node native test suite (`npm test`) and real Chromium headless E2E smoke suite (`npm run test:e2e`).
+## Architecture
 
-## Run
-
-- Install deps once: `npm --prefix bridge install && npm --prefix extension install`
-- Start bridge: `node bridge/main.mts` (WS `127.0.0.1:3791`, MCP loopback-only `127.0.0.1:3792`, admin on the Unix socket below)
-- Expose WS on tailnet only: `tailscale serve --bg --https=10007 http://127.0.0.1:3791`
-- Pair a browser: `node bridge/cli.mts pair --ttl 24h` (choices: `1h`, `24h`, `7d`; default `24h`)
-- Enable a bot for MCP: `node bridge/cli.mts bots enable <slug>`
-- Check health & security invariants: `node bridge/cli.mts doctor`
-- Build the extension: `npm --prefix extension run build`, then load `extension/dist/` unpacked
-- Run tests: `npm test` (unit/policy/bridge) and `npm run test:e2e` (real Chromium headless hands smoke suite)
-
-State lives in `$XDG_STATE_HOME/threebot-browser` (fallback `~/.local/state/threebot-browser`, dir `0700`, files `0600`); the admin socket is `$XDG_RUNTIME_DIR/threebot-browser/admin.sock` (`0600`). Override both with `THREEBOT_BROWSER_DATA_DIR` / `THREEBOT_BROWSER_ADMIN_SOCK` (tests do).
-
-## Two one-time pairings (read this before assuming anything expired)
-
-Pairing happens **twice, once each**, with two different credentials:
-
-1. **Threebot approval (browser → Threebot).** From the panel, “Aprobar en Threebot” opens a
-   normal tab where you approve this extension (with a 4-character code cross-check). Threebot
-   stores only a hash of the device secret (0600, outside node-sync) and hands the secret to
-   the extension once. Changing your Threebot password revokes all paired browsers.
-2. **Bridge code (extension → bridge).** `pair --ttl 1h|24h|7d` (default `24h`, single-use,
-   max 5 attempts, never indefinite) prints a one-time code. **The TTL is only the window to
-   redeem that code once.** After redemption the browser stays paired indefinitely until the
-   device is revoked — the TTL does **not** expire a paired device, and there is no periodic
-   re-pairing.
-
-Revoke either side independently: Settings → Remote access → *Paired browsers* in Threebot
-(row 0 of the diagnosis), or `devices revoke <id> browser` / revoke-all on the bridge (row 1).
-
-## Extension ↔ MCP are separate (diagnosis rows 0–3)
-
-The extension **never registers MCP automatically**. The `···` menu diagnoses four distinct
-halves, each with its own owner:
-
-| # | Half | Who knows | Fix |
-|---|---|---|---|
-| 0 | Threebot approved this browser | Extension (stored credential) | “Aprobar en Threebot” |
-| 1 | Extension ↔ bridge | Extension (WSS) | Pair with a code / reconnect |
-| 2 | Bot enabled in this browser | Extension (local allowlist) | Toggle in the panel |
-| 3 | MCP `mybrowser` registered for that Bot | Threebot (`/api/mcp/projects/:id/effective`) + bridge signal (`mcpSeenAt`, last authenticated MCP call) | Register manually (below); if registered but unseen, start a fresh session |
-
-### Register `mybrowser` manually for a Bot (step by step)
-
-1. On the HP: `node bridge/cli.mts bots enable <bot-slug>` — save the token it prints (shown once).
-2. In Threebot, open that Bot → **Settings → Apps** (MCP servers) → add a server:
-   - Name: exactly `mybrowser`
-   - Type: HTTP (streamable), URL: `http://127.0.0.1:3792/mcp`
-   - Header: `Authorization: Bearer <token from step 1>`
-3. Save, then start a **fresh session** (“Start fresh”) so the new session loads the server.
-4. Verify: panel `···` row 3 turns ✓ (registered + seen), and ask the Bot to run `mybrowser_status`.
-
-The bridge MCP listener is loopback-only, so this works when the Bot's T3 sessions run on the
-same machine as the bridge (the HP). Row 3's “seen” half is a heuristic: the bridge knows some
-session of that Bot called MCP, not that your current session has it loaded — hence
-“start a fresh session if the Bot doesn't see the tools”, never a stronger claim.
-
-## How the device credential is scoped (D5)
-
-The session DNR rule always carries `requestDomains` + `initiatorDomains` + a `urlFilter`
-for Threebot's origin, so other sites never receive the header. On top of that:
-
-- **Side Panel (normal case):** `tabIds: [chrome.tabs.TAB_ID_NONE]` — only non-tab contexts
-  (the panel and Threebot's own service worker) get the header; normal tabs keep using
-  their cookie session.
-- **Panel running inside a tab** (Opera/Vivaldi/fallback surfaces, or a pinned panel tab):
-  the panel self-identifies with `chrome.tabs.getCurrent()`, the SW validates that it is
-  this extension's own page, and the rule becomes `[TAB_ID_NONE, <that exact tabId>]`
-  while the tab exists; closing the tab retracts it. The panel never loads the iframe
-  until the SW confirms the rule is installed.
-- **Compatibility mode (opt-in, off by default):** a settings toggle in the panel drops
-  `tabIds` entirely. Consequence, stated in the UI: *every* Threebot tab in this browser
-  profile is then authenticated by the device credential. We never enable this silently;
-  only turn it on if your browser genuinely cannot scope by tab. `frame-ancestors 'self'
-  chrome-extension:` on Threebot's HTML still stops other origins from framing it.
-
-## Browser compatibility (honest matrix)
-
-| Browser | Surface | Status |
-|---|---|---|
-| Chrome | Side Panel | **Primary target.** DNR `TAB_ID_NONE` path; verified in the headless spike (Chrome for Testing 160) with a tab-hosted panel standing in for the Side Panel. |
-| Edge | Side Panel | **Primary target** (same Chromium APIs); not yet exercised end-to-end. |
-| Brave | Side Panel | **Primary target, pending real-device checks L1–L4:** panel `tabId` behaviour, Shields vs. the embedded SW/storage, `externally_connectable`, and file/paste/mic inside the iframe. The pre-embed G1 failure (no cookie in the iframe) is what the device credential fixes. |
-| Opera, Vivaldi, Arc | Sidebar / tab or window fallback | **Best-effort** until someone tests them: the panel self-identifies its surface (D5) and degrades to exact-tab scoping, but we make no promises yet. |
-
-## Spike/test builds
-
-Point a build at a throwaway gateway/bridge with env vars (the spike does exactly this):
-
-```sh
-TB_SPIKE_THREEBOT_ORIGIN=http://localhost:4310 TB_SPIKE_BRIDGE_WS_ORIGIN=ws://localhost:4391 \
-  npm --prefix extension run build
+```
+Chromium Browser (Side Panel + MV3 Extension)
+  ├── Embedded Threebot UI (device credential injected via session DNR rules)
+  ├── Isolated-world in-page overlay (notch / halo / floating pill / cursor)
+  └── Service Worker (authority for tabs, debugger, confirmations, grants)
+          │
+          │  ws://127.0.0.1:3791/ws (local) or wss://<your-host>/ws (remote)
+          ▼
+Threebot Browser Bridge (Node.js >= 22.18)
+  ├── Task-scoped CDP Relay + playwright-core executor
+  ├── Screen Recorder (CDP screencast → video-only WebM via ffmpeg)
+  ├── Loopback MCP Server (http://127.0.0.1:3792/mcp)
+  └── 0600 Unix Admin Socket (CLI pairing, status, doctor, tokens)
 ```
 
-This appends those origins to `host_permissions` and `externally_connectable.matches` in
-`dist/manifest.json`. Never point a production build at a spike origin.
+---
 
-## Hybrid automation engine (Option B1 — `playwright-core` over scoped CDP relay)
+## Quick Start
 
-Browser actions (`mybrowser_snapshot`, `mybrowser_act`, `mybrowser_screenshot`) run via
-**`playwright-core@1.66.1`** (`Apache-2.0`, zero transitive npm dependencies, zero bundled
-browser binaries) on the HP bridge, connected over an isolated per-task loopback CDP WebSocket
-relay (`cdp-relay.mts`) tunneled through the authenticated WSS link to the extension's
-`chrome.debugger` session (`sw.js` + `cdp-policy.js`):
+### Prerequisites
+- **Node.js >= 22.18**
+- **Chromium-based browser** (Chrome, Brave, or Edge — v120+)
+- **ffmpeg** (optional, required only for `mybrowser_record_start` / `mybrowser_record_stop`)
 
-- **Why hybrid instead of hand-rolled CDP:** Playwright's `page.ariaSnapshot({ mode: 'ai' })`
-  and `page.getByRef('eN' | 'f1eN')` provide battle-tested actionability (visibility, scroll,
-  fixed-header occlusion checks, hover menus, multi-line inline links, React/Vue/`contenteditable`
-  inputs, Shadow DOM, same-origin/OOPIF iframes, and non-hanging JS dialog handling via
-  `mybrowser_act { action: "dialog", accept, promptText? }`).
-- **No `eval` exposed to the LLM:** MCP exposes only structured ref-based actions (`click`,
-  `type` with `clear: true|false`, `press`, `hover`, `select`, `scroll`, `navigate`, `dialog`).
-  Playwright's internal locator/actionability checks run exclusively in its isolated utility world.
-- **Strict per-task CDP boundary (three-layer enforcement):** both the bridge relay and the
-  extension (`cdp-policy.js` + `cdp-engine.js`) use an explicit **allowlist** for both root
-  synthetic commands and per-session CDP domains/methods (`Page.*`, `Runtime.*`, `DOM.*`,
-  `Input.*`, `Accessibility.*`, `Emulation.*`, `CSS.*`, `Overlay.*`, `Log.*`, `Target.setAutoAttach`,
-  and a minimal read-only subset of `Network.*` — never `Storage.*`, `Fetch.*`, cookie methods,
-  `Network.setExtraHTTPHeaders`, `Browser.*`, or cross-tab target discovery) and reject any
-  `sessionId` not owned by the task. The service worker also strips `cookie`/`set-cookie` headers
-  and `associatedCookies` from `Network.*ExtraInfo` events before emitting them to the bridge,
-  and enforces a 6 MiB UTF-8 byte cap on both `cdp.result` and `cdp.event` frames. Residual risk:
-  the bridge process on the HP still needs `Runtime.evaluate` internally inside Playwright's
-  isolated utility world for actionability and aria snapshots; this capability is never exposed
-  over MCP.
+### 1. Install & build
+```bash
+npm --prefix bridge install
+npm --prefix extension install
+npm --prefix extension run build
+```
 
-## Screen recording (`mybrowser_record` — video-only CDP screencast)
+### 2. Choose your setup: Local vs. Remote Server
 
-- Uses `Page.startScreencast` / `Page.screencastFrameAck` / `Page.stopScreencast` over the task's
-  existing `chrome.debugger` session (no `tabCapture` or `desktopCapture` permissions).
-- Video only (`audio: false`), clearly indicated in the Side Panel («Grabando · sin audio · MM:SS»)
-  and in the extension badge (`REC`) with a dedicated «Detener grabación» button.
-- Refused on sensitive domains; stops immediately on «Detener grabación», «Tomar control»,
-  «Detener tarea» / `Alt+Shift+X`, tab close, debugger detach, or navigation into a sensitive domain.
-- Encoded on the HP into VP9 WebM (`0600`) under `~/.local/state/threebot-browser/recordings/<bot>/`
-  with caps (1–8 fps, max 180 s, 900 frames, 25 MiB) and automatic retention (last 20 clips / 7 days).
+#### Option A — Threebot runs on the **same computer** as your browser
+1. Start the bridge:
+   ```bash
+   node bridge/main.mts
+   ```
+   Defaults: `THREEBOT_URL=http://127.0.0.1:3780/`, WebSocket `ws://127.0.0.1:3791/ws`, MCP `http://127.0.0.1:3792/mcp`.
+2. Load `extension/dist` as an unpacked extension in `chrome://extensions` (or `brave://extensions`) with **Developer mode** enabled.
+3. Open the **Threebot Browser** Side Panel → select **En este equipo / Local** (`http://127.0.0.1:3780`) → click **Authorize** and approve the 4-character verification code in the Threebot tab.
+4. Generate a one-time bridge pairing code:
+   ```bash
+   node bridge/cli.mts pair --ttl 24h
+   ```
+   Paste the code into the Side Panel (bridge URL: `ws://127.0.0.1:3791/ws`).
+   > **Note:** `--ttl` (`1h`, `24h`, or `7d`) only sets how long the one-time pairing code stays valid to redeem. Once paired, the browser remains linked indefinitely until revoked.
 
-## Developer tools (`mybrowser_console`, `mybrowser_network`, `mybrowser_inspect`, `mybrowser_evaluate`)
+#### Option B — Threebot runs on a **remote server** (e.g. Tailscale Serve or HTTPS reverse proxy)
+1. Expose the bridge WebSocket over HTTPS/WSS (for example, private tailnet-only via Tailscale Serve):
+   ```bash
+   tailscale serve --bg --https=10007 http://127.0.0.1:3791
+   ```
+   Start the bridge pointing to your remote Threebot URL:
+   ```bash
+   THREEBOT_URL=https://your-server.example:10005/ \
+   THREEBOT_BROWSER_PUBLIC_WSS_URL=wss://your-server.example:10007/ws \
+   node bridge/main.mts
+   ```
+2. Load `extension/dist` in your browser and open the Side Panel.
+3. Choose **Otro servidor / Remote**, enter your Threebot HTTPS URL and bridge `wss://` URL, and grant the browser's one-time host permission prompt for that origin.
+4. Complete Step 1 (approve in Threebot — custom domains outside `*.ts.net` automatically offer a one-time `tbpair1.…` manual token copy/paste fallback) and Step 2 (paste the one-time code from `node bridge/cli.mts pair --ttl 24h`).
 
-- **`mybrowser_console`** and **`mybrowser_network`**: bounded per-tab ring buffers (200 entries)
-  for console/pageerror messages and network metadata (no response bodies; cookies, auth headers,
-  tokens, JWTs, API keys, and sensitive query parameters are always redacted). Refused on sensitive domains.
-- **`mybrowser_inspect`**: read-only DOM/layout/computed-CSS inspector by `ref` or CSS `selector`
-  (sensitive input values redacted; zero arbitrary JS execution).
-- **`mybrowser_evaluate`**: runs in a genuine V8 isolated world (`world: "isolated"`, default) via
-  `Page.createIsolatedWorld` or in `world: "main"` on request (both enforced by native V8 CDP `timeout`).
-  Refused on sensitive domains and in `human_control`; **always** requires explicit 1-to-1 user
-  confirmation displaying the full script; capped at 16 KiB input/output and 10 s; secret-redacted
-  (including live sensitive page inputs collected from an isolated world); every call (including
-  denied/failed) audited by script SHA-256.
-- **Intentionally kept out:** bulk cookie/HttpOnly dumps (`Storage.*`, `Network.getAllCookies`) and
-  raw response body extraction remain outside the tool surface.
+---
 
-## File upload (`mybrowser_upload`)
+## Connecting Bots via MCP
 
-- Stages 1–5 files (<= 4 MiB total) from the calling bot's allowed server roots only (realpath
-  verified against symlink escapes; blocks `.env`, SSH/TLS keys, Vault, and `.bot/` metadata).
-- Always requires explicit 1-to-1 user confirmation showing filename, size, SHA-256 prefix, and host.
-- Supports `direct` (`<input type=file>`), `associated_input`, `chooser` (`Page.setInterceptFileChooserDialog`),
-  and `drop` (`DataTransfer` drag-and-drop), transferring bytes over the authenticated WSS bridge
-  into Playwright's isolated world without needing local paths on the browser machine.
+All bots are **allowed by default** in the extension (you can block specific bot slugs in `··· → Bots bloqueados`). The MCP configuration in Threebot is the single control point for which bots get browser tools.
 
-## Security invariants (unchanged by Embed v3 / B1 / v0.5 / v0.6)
+Generate the shared loopback MCP token (only its SHA-256 hash is stored on disk):
+```bash
+node bridge/cli.mts mcp-token
+```
 
-- Engine stays audited: `tasks.mts`/`tools.mts`, the twelve `mybrowser_*` tools, Unix-socket
-  admin (0600, Host/content-type checked), strict task-scoped CDP policy (`cdp-policy.js`),
-  1-to-1 confirmations with deny-on-timeout, 120 s idle detach, Stop/Stop all.
-- Human control (`human_control`) survives server disconnects and reconnects without reverting
-  to the bot; handing control back forces a fresh `mybrowser_snapshot` (`snapshot_required`).
-  Mutating actions support optional `opId` deduplication and return non-retryable
-  `ambiguous_outcome` (forcing a fresh snapshot) if the transport drops mid-action.
-- `sensitiveDomains: []` and `blockedDomains: []` by default — empty means no extra
-  per-domain rules; the hard scheme denylist (`chrome:`, `brave:`, `edge:`, `file:`, …)
-  always applies.
-- Sharing a tab from the embedded composer requires a real user gesture
-  (`navigator.userActivation.isActive` checked in the panel), the active tab of the panel's
-  window, a matching origin, and an enabled bot — re-validated in the SW before the bridge
-  is told (`task.sharedCreated`, ack-gated, idempotent by `clientMessageId`). `postMessage`
-  is exact-origin in both directions with a closed type list and a 16 KiB ceiling; there is
-  no wildcard target anywhere in the embed code (static-tested).
+Configure `mybrowser` in Threebot Settings → MCP Servers:
+- **URL:** `http://127.0.0.1:3792/mcp?bot=<botSlug>` (or `http://127.0.0.1:3792/mcp` with header `X-Threebot-Bot: <botSlug>`)
+- **Header:** `Authorization: Bearer <token>`
+
+*(Per-bot isolated tokens remain supported via `node bridge/cli.mts bots enable <botSlug>`.)*
+
+---
+
+## Threebot Server Compatibility (Embed v3)
+
+This companion repository is self-contained for the **extension + bridge + MCP hands**:
+- **Against upstream `swk-tools/threebot` (without Embed v3 hooks):** the bridge, MCP tools, in-page overlay, screen recording, DevTools, and file upload work directly when any bot calls `mybrowser_*`.
+- **With Embed v3 server hooks (optional Threebot PR/branch):** unlocks the full embedded Threebot chat inside the Side Panel with per-device DNR authentication, the in-composer **Share active tab** bar, clean shared-tab chips in chat bubbles, and desktop Enter-to-send.
+
+---
+
+## Available MCP Tools (`mybrowser_*`)
+
+| Tool | Purpose |
+|---|---|
+| `mybrowser_status` | Connection, bot eligibility, and active task count |
+| `mybrowser_open` | Open a new task (or tab in an own task) in an isolated tab group |
+| `mybrowser_snapshot` | Redacted accessibility snapshot (`ariaTree`) + interactive refs |
+| `mybrowser_act` | `click`, `type`, `select`, `hover`, `press`, `scroll`, `navigate`, `dialog` |
+| `mybrowser_screenshot` | Viewport capture (blocked on sensitive domains) |
+| `mybrowser_close` | End a task and detach the debugger cleanly |
+| `mybrowser_record_start` / `mybrowser_record_stop` | Video-only WebM screen recording via CDP screencast + ffmpeg |
+| `mybrowser_console` | Recent console logs & page exceptions (cleared on cross-origin nav) |
+| `mybrowser_network` | Recent HTTP requests/responses (no bodies, auth/cookie headers redacted) |
+| `mybrowser_inspect` | Read-only DOM, rect, attributes, and computed styles |
+| `mybrowser_evaluate` | Execute JS in isolated (default) or main world with V8 timeout, SHA-256 audit, and 1-to-1 confirmation |
+| `mybrowser_upload` | Stage files from `<bot>/library/` or `recordings/` (max 5 files / 4 MiB) and deliver via direct input, chooser, or drag-and-drop |
+
+---
+
+## Browser Compatibility Matrix
+
+| Browser | Status | Notes |
+|---|---|---|
+| Chrome / Brave / Edge (v120+) | **Primary (tested)** | Native `sidePanel` surface (`TAB_ID_NONE` DNR scoping) |
+| Opera / Vivaldi / Arc | **Best effort** | Runtime surface detection falls back to exact panel `tabId` DNR scoping; optional explicit compatibility mode in `···` |
+
+---
+
+## Verification & Diagnostics
+
+```bash
+npm test                                    # Unit & bridge/SW regression tests
+npm run test:e2e                            # Full real Chromium headless E2E suite (23 cases)
+node bridge/cli.mts doctor                  # Local permissions, socket mode, and health checks
+```
+
+## License
+
+[MIT](./LICENSE)

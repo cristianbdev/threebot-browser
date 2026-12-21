@@ -73,11 +73,17 @@ export interface RecordBridgeHandlers {
   onDeviceOffline?: (deviceId: string) => void;
 }
 
+interface DeviceBotPolicy {
+  allowAll: boolean;
+  enabled: Set<string>;
+  blocked: Set<string>;
+}
+
 export class ExtensionWsServer {
   private server: http.Server;
   private wss: WebSocketServer;
   private connected = new Map<string, ConnectedDevice>();
-  private deviceBots = new Map<string, Set<string>>();
+  private deviceBots = new Map<string, DeviceBotPolicy>();
   private pending = new Map<string, PendingRequest>();
   private opts: WsServerOptions;
   private pingTimer: NodeJS.Timeout | null = null;
@@ -198,7 +204,23 @@ export class ExtensionWsServer {
   }
 
   enabledBotsForDevice(deviceId: string): string[] {
-    return [...(this.deviceBots.get(deviceId) ?? [])];
+    const p = this.deviceBots.get(deviceId);
+    if (!p) return [];
+    return [...p.enabled];
+  }
+
+  blockedBotsForDevice(deviceId: string): string[] {
+    const p = this.deviceBots.get(deviceId);
+    if (!p) return [];
+    return [...p.blocked];
+  }
+
+  isBotAllowedOnDevice(deviceId: string, botSlug: string): boolean {
+    if (!this.hasBrowserScope(deviceId)) return false;
+    const p = this.deviceBots.get(deviceId);
+    if (!p) return false;
+    if (p.allowAll) return !p.blocked.has(botSlug);
+    return p.enabled.has(botSlug);
   }
 
   isConnected(deviceId: string): boolean {
@@ -213,14 +235,14 @@ export class ExtensionWsServer {
 
   isBotEnabledHere(botSlug: string): boolean {
     for (const deviceId of this.connected.keys()) {
-      if (this.hasBrowserScope(deviceId) && this.deviceBots.get(deviceId)?.has(botSlug)) return true;
+      if (this.isBotAllowedOnDevice(deviceId, botSlug)) return true;
     }
     return false;
   }
 
   findDeviceForBot(botSlug: string): string | null {
     for (const deviceId of this.connected.keys()) {
-      if (this.hasBrowserScope(deviceId) && this.deviceBots.get(deviceId)?.has(botSlug)) return deviceId;
+      if (this.isBotAllowedOnDevice(deviceId, botSlug)) return deviceId;
     }
     return null;
   }
@@ -228,12 +250,11 @@ export class ExtensionWsServer {
   private lastMcpPushAt = 0;
   private mcpPushTimer: NodeJS.Timeout | null = null;
 
-  /** ARGUS-15: each device only learns the mcpSeenAt of bots enabled on it. */
+  /** ARGUS-15: each device only learns the mcpSeenAt of bots allowed on it. */
   mcpSeenSnapshot(forDeviceId?: string): Record<string, number> {
     const all = this.opts.mcpSeenAt ?? new Map<string, number>();
     if (!forDeviceId) return Object.fromEntries(all);
-    const enabled = this.deviceBots.get(forDeviceId) ?? new Set<string>();
-    return Object.fromEntries([...all].filter(([slug]) => enabled.has(slug)));
+    return Object.fromEntries([...all].filter(([slug]) => this.isBotAllowedOnDevice(forDeviceId, slug)));
   }
 
   /** Push the mcpSeenAt signal (diagnosis row 3), throttled: at most one broadcast
@@ -359,24 +380,41 @@ export class ExtensionWsServer {
     this.recordHandlers.onDeviceOffline?.(deviceId);
   }
 
-  private applyDeviceBots(deviceId: string, enabled: string[]): void {
-    // ARGUS-01: a device without the browser scope cannot register enabled bots at all.
+  private applyDeviceBots(deviceId: string, enabled: string[], opts: { allowAll?: boolean; blocked?: string[] } = {}): void {
+    // ARGUS-01: a device without the browser scope cannot register allowed bots at all.
     const scoped = this.hasBrowserScope(deviceId);
-    const prev = this.deviceBots.get(deviceId) ?? new Set<string>();
-    const next = scoped ? new Set(enabled) : new Set<string>();
-    if (!scoped && enabled.length > 0) {
+    const prev = this.deviceBots.get(deviceId);
+    const next: DeviceBotPolicy = scoped
+      ? {
+          allowAll: opts.allowAll === true,
+          enabled: new Set(enabled),
+          blocked: new Set(opts.blocked ?? []),
+        }
+      : { allowAll: false, enabled: new Set(), blocked: new Set() };
+    if (!scoped && (enabled.length > 0 || opts.allowAll === true)) {
       this.opts.store?.appendAudit({ event: "device.bots", deviceId, outcome: "denied", detail: "scope_missing:browser" });
     }
     this.deviceBots.set(deviceId, next);
-    // Bots the human disabled in the extension end here even if a task.update races behind.
-    for (const slug of prev) {
-      if (!next.has(slug)) {
-        const records = this.opts.tasks.recordsForBot(slug);
+    // End tasks of any bot that transitioned from allowed to disallowed on this device.
+    const activeForDevice = this.opts.tasks.listForDevice(deviceId);
+    const seenSlugs = new Set<string>([
+      ...(prev ? prev.enabled : []),
+      ...activeForDevice.map((t) => t.botSlug),
+      ...next.blocked,
+    ]);
+    for (const slug of seenSlugs) {
+      const wasAllowed = prev ? (prev.allowAll ? !prev.blocked.has(slug) : prev.enabled.has(slug)) : false;
+      const nowAllowed = next.allowAll ? !next.blocked.has(slug) : next.enabled.has(slug);
+      if (wasAllowed && !nowAllowed) {
+        const records = this.opts.tasks.recordsForBot(slug).filter((r) => r.deviceId === deviceId);
         this.opts.tasks.endAllForBot(slug, "bot_disabled");
         for (const rec of records) this.cdpHandlers.onTaskEnded?.(rec.deviceId, rec.taskId, "bot_disabled");
       }
     }
-    this.opts.store?.appendAudit({ event: "device.bots", deviceId, outcome: "ok", detail: [...next].join(",") });
+    const detail = next.allowAll
+      ? `allowAll:blocked=[${[...next.blocked].join(",")}]`
+      : [...next.enabled].join(",");
+    this.opts.store?.appendAudit({ event: "device.bots", deviceId, outcome: "ok", detail });
   }
 
   private handleConnection(ws: WebSocket, origin: string): void {
@@ -462,7 +500,11 @@ export class ExtensionWsServer {
           const enabled = Array.isArray(msg.botsEnabled)
             ? msg.botsEnabled.filter((s): s is string => typeof s === "string" && SLUG_RE.test(s))
             : [];
-          this.applyDeviceBots(authedDeviceId, enabled);
+          const blocked = Array.isArray(msg.botsBlocked)
+            ? msg.botsBlocked.filter((s): s is string => typeof s === "string" && SLUG_RE.test(s))
+            : [];
+          const allowAll = msg.allowAllBots === true;
+          this.applyDeviceBots(authedDeviceId, enabled, { allowAll, blocked });
           this.opts.store?.appendAudit({ event: "ws.hello", deviceId: authedDeviceId, outcome: "ok" });
           this.sendJson(ws, {
             v: PROTOCOL_VERSION,
@@ -470,7 +512,9 @@ export class ExtensionWsServer {
             serverTime: Date.now(),
             threebotUrl: this.opts.threebotUrl,
             scopes: deviceScopesOf(check.device),
+            allowAllBots: allowAll,
             botsEnabled: enabled,
+            botsBlocked: blocked,
             mcpSeenAt: this.mcpSeenSnapshot(authedDeviceId),
             tasks: reconciled,
           });
@@ -517,11 +561,17 @@ export class ExtensionWsServer {
         const enabled = Array.isArray(msg.enabled)
           ? msg.enabled.filter((s): s is string => typeof s === "string" && SLUG_RE.test(s) && s.length <= 64)
           : [];
-        this.applyDeviceBots(deviceId, enabled);
+        const blocked = Array.isArray(msg.blocked)
+          ? msg.blocked.filter((s): s is string => typeof s === "string" && SLUG_RE.test(s) && s.length <= 64)
+          : [];
+        const allowAll = msg.allowAll === true;
+        this.applyDeviceBots(deviceId, enabled, { allowAll, blocked });
         // Answer with the same type so the extension learns the mcpSeenAt signal (row 3).
         this.sendJson(ws, {
           v: PROTOCOL_VERSION, type: "device.bots",
+          allowAll,
           enabled: this.enabledBotsForDevice(deviceId),
+          blocked: this.blockedBotsForDevice(deviceId),
           mcpSeenAt: this.mcpSeenSnapshot(deviceId),
         });
         return;
@@ -615,9 +665,9 @@ export class ExtensionWsServer {
           reply({ id: msg.id, ok: false, error: bridgeError("invalid_arguments", "task.sharedCreated origin must be a bare http(s) origin.") });
           return;
         }
-        if (!this.deviceBots.get(deviceId)?.has(bot)) {
+        if (!this.isBotAllowedOnDevice(deviceId, bot)) {
           this.opts.store?.appendAudit({ event: "task.sharedCreated", deviceId, botSlug: bot, outcome: "denied", detail: "bot_not_enabled" });
-          reply({ id: msg.id, ok: false, error: bridgeError("bot_not_enabled", `${bot} is not enabled on this browser.`) });
+          reply({ id: msg.id, ok: false, error: bridgeError("bot_not_enabled", `${bot} is blocked in this browser.`) });
           return;
         }
         const created = this.opts.tasks.createShared({

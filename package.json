@@ -1,13 +1,13 @@
 {
   "name": "threebot-browser",
-  "version": "0.1.0-phase0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "engines": {
     "node": ">=22.18.0"
   },
   "scripts": {
-    "test": "node --test test/argus-bridge.test.mts test/bridge.test.mts test/devtools-upload.test.mts test/e2e-vertical-slice.test.mts test/embed-bridge.test.mts test/extension-policy.test.mts test/protocol.test.mts test/sw-regressions.test.mts bridge/core/*.test.mts",
+    "test": "node --test test/argus-bridge.test.mts test/bridge.test.mts test/devtools-upload.test.mts test/e2e-vertical-slice.test.mts test/embed-bridge.test.mts test/extension-policy.test.mts test/protocol.test.mts test/sw-regressions.test.mts test/v07-ux-grants.test.mts bridge/core/*.test.mts",
     "test:e2e": "node --test test/e2e-chromium-hands.test.mts",
     "test:all": "npm test && npm run test:e2e",
     "start:phase0": "node bridge/main.mts"

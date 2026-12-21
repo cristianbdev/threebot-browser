@@ -12,14 +12,35 @@ export interface BotRegistry {
   list(): BotTokenRecord[];
   enable(botSlug: string): { botSlug: string; token: string };
   disable(botSlug: string): boolean;
+  getSharedTokenHash?(): string | null;
+  rotateSharedToken?(): { token: string; tokenHash: string };
 }
 
 export class InMemoryBotRegistry implements BotRegistry {
   private bots = new Map<string, BotTokenRecord>();
+  private sharedTokenHash: string | null = null;
   private onChange?: (bots: BotTokenRecord[]) => void;
-  constructor(initial: BotTokenRecord[] = [], onChange?: (bots: BotTokenRecord[]) => void) {
+  private onSharedChange?: (hash: string) => void;
+  constructor(
+    initial: BotTokenRecord[] = [],
+    onChange?: (bots: BotTokenRecord[]) => void,
+    initialSharedHash: string | null = null,
+    onSharedChange?: (hash: string) => void,
+  ) {
     this.onChange = onChange;
+    this.sharedTokenHash = initialSharedHash;
+    this.onSharedChange = onSharedChange;
     for (const b of initial) this.bots.set(b.botSlug, { ...b });
+  }
+  getSharedTokenHash(): string | null {
+    return this.sharedTokenHash;
+  }
+  rotateSharedToken(): { token: string; tokenHash: string } {
+    const token = generateOpaqueToken();
+    const tokenHash = sha256Hex(token);
+    this.sharedTokenHash = tokenHash;
+    this.onSharedChange?.(tokenHash);
+    return { token, tokenHash };
   }
   list(): BotTokenRecord[] {
     return [...this.bots.values()].map((b) => ({ ...b }));
@@ -191,6 +212,17 @@ export class AdminSocketServer {
       }
       this.opts.wsServer.disconnectDevice(deviceId);
       this.sendJson(res, 200, { ok: true, deviceId });
+      return;
+    }
+
+    if (route === "POST /mcp-token/rotate") {
+      if (!this.opts.bots.rotateSharedToken) {
+        this.sendJson(res, 501, { error: "shared token unsupported" });
+        return;
+      }
+      const issued = this.opts.bots.rotateSharedToken();
+      this.opts.store?.appendAudit({ event: "mcp.shared_token_rotated", outcome: "ok" });
+      this.sendJson(res, 200, { ok: true, token: issued.token });
       return;
     }
 

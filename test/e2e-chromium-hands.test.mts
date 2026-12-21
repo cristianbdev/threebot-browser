@@ -1400,6 +1400,109 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     console.log("CASE 20 PASS upload direct + chooser + drop + 1-to-1 confirm + root check");
   });
 
+  // ---------------------------------------------------------------- Case 21: v0.7.0 in-page overlay, isolated world, snapshot exclusion & cleanup
+  await t.test("21. v0.7.0 overlay: isolated Shadow DOM notch/pill mounted on active task, excluded from snapshot, removed on close", async () => {
+    const { task } = await openOwnTask("/forms.html?case=21");
+    const snap = await snapshot(task);
+    assert.equal(snap.ariaTree.includes("Estado de Threebot Browser"), false, "overlay must not pollute mybrowser_snapshot");
+
+    const mounted = await waitFor("overlay host mounted in page", async () => {
+      return await evalInPage("/forms.html?case=21", `Boolean(document.querySelector('[data-threebot-overlay="1"]'))`);
+    }, 3000);
+    assert.equal(mounted, true);
+
+    // Page main world must NOT see isolated-world overlay globals or binding.
+    const mainWorldLeaks = await evalInPage("/forms.html?case=21", `({ hasOverlay: "__tbOverlay" in window, hasAct: "__tbOverlayAct" in window })`);
+    assert.deepEqual(mainWorldLeaks, { hasOverlay: false, hasAct: false });
+
+    // Visible typing on short normal input works cleanly.
+    const nameRef = refFor(snap.ariaTree, "Controlled Name");
+    okPayload(await act({ task, action: "type", ref: nameRef, text: "Ada Lovelace" }), "visible short type");
+    const typed = await evalInPage("/forms.html?case=21", `document.getElementById('controlled-input').value`);
+    assert.equal(typed, "Ada Lovelace");
+
+    // takeOver keeps overlay host alive for "✓ Listo" while closing Playwright CDP session.
+    await evalPanel(`chrome.runtime.sendMessage({type:"takeOver", taskId:${JSON.stringify(task)}})`);
+    await waitFor("human_control active", () => tasks.get(task)?.state === "human_control", 3000);
+    const stillThereOnPause = await evalInPage("/forms.html?case=21", `Boolean(document.querySelector('[data-threebot-overlay="1"]'))`);
+    assert.equal(stillThereOnPause, true);
+
+    // Stopping/closing task removes overlay cleanly and detaches debugger.
+    await evalPanel(`chrome.runtime.sendMessage({type:"stopTask", taskId:${JSON.stringify(task)}})`);
+    await waitFor("overlay removed after stop", async () => {
+      return (await evalInPage("/forms.html?case=21", `Boolean(document.querySelector('[data-threebot-overlay="1"]'))`)) === false;
+    }, 3000);
+    console.log("CASE 21 PASS overlay isolated world + snapshot exclusion + visible typing + cleanup");
+  });
+
+  // ---------------------------------------------------------------- Case 22: v0.7.0 Allow always (origin) + sensitive-domain override + revocation
+  await t.test("22. v0.7.0 saved grants: always_origin skips repeat prompt, sensitive domain still denies, revoke restores prompt", async () => {
+    const { task } = await openOwnTask("/devtools.html");
+    await snapshot(task);
+
+    // First evaluate prompts 1-to-1 with grantAction="evaluate"; approve with always_origin.
+    const firstP = callTool("mybrowser_evaluate", { task, expression: "1 + 1" });
+    const conf1 = await waitFor("pending confirm for evaluate", async () => (await swState()).pendingConfirmations?.[0] ?? null, 5000);
+    assert.equal(conf1.grantAction, "evaluate");
+    assert.equal(conf1.sensitive, false);
+    await evalPanel(`chrome.runtime.sendMessage({type:"confirmResult", id:${JSON.stringify(conf1.id)}, decision:"always_origin", approved:true})`);
+    assert.equal(okPayload(await firstP, "first evaluate").value, 2);
+
+    // Second evaluate on same origin succeeds WITHOUT any confirmation prompt.
+    const secondRes = okPayload(await callTool("mybrowser_evaluate", { task, expression: "2 + 3" }), "second evaluate auto-allowed");
+    assert.equal(secondRes.value, 5);
+
+    // Verify grant appears in state and revoke it.
+    const stateWithGrant = await swState();
+    assert.ok(Array.isArray(stateWithGrant.savedGrants) && stateWithGrant.savedGrants.length >= 1);
+    const grantId = stateWithGrant.savedGrants[0].id;
+    await evalPanel(`chrome.runtime.sendMessage({type:"revokeGrant", id:${JSON.stringify(grantId)}})`);
+
+    // Third evaluate after revoke MUST prompt again (deny it to prove prompt is back).
+    const thirdP = callTool("mybrowser_evaluate", { task, expression: "9 + 9" });
+    const conf3 = await waitFor("pending confirm after revoke", async () => (await swState()).pendingConfirmations?.[0] ?? null, 5000);
+    await evalPanel(`chrome.runtime.sendMessage({type:"confirmResult", id:${JSON.stringify(conf3.id)}, decision:"denied", approved:false})`);
+    assert.equal(errPayload(await thirdP, "denied after revoke").code, "confirmation_denied");
+
+    await closeTask(task);
+    console.log("CASE 22 PASS always_origin grant + auto-allow + revoke restores 1-to-1 confirm");
+  });
+
+  // ---------------------------------------------------------------- Case 23: v0.7.0 allow-all-bots-by-default + optional blocklist
+  await t.test("23. v0.7.0 allow-all-bots-by-default: unconfigured bot works automatically; blocklist denies & unblock restores", async () => {
+    const { token: sharedToken } = bots.rotateSharedToken();
+    const callAsBot = async (slug: string, name: string, args: Record<string, unknown> = {}) => {
+      return await new Promise<any>((resolve, reject) => {
+        const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
+        const req = http.request({
+          host: "127.0.0.1", port: mcpPort, path: `/mcp?bot=${encodeURIComponent(slug)}`, method: "POST",
+          headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body), authorization: `Bearer ${sharedToken}` },
+        }, (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("end", () => resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")).result));
+        });
+        req.on("error", reject);
+        req.write(body);
+        req.end();
+      });
+    };
+
+    const st1 = okPayload(await callAsBot("tester", "mybrowser_status"), "tester allowed by default");
+    assert.equal(st1.enabledHere, true);
+
+    await evalPanel(`chrome.runtime.sendMessage({type:"disableBot", botSlug:"tester"})`);
+    await waitFor("tester blocked on bridge", () => !wsServer.isBotEnabledHere("tester"), 3000);
+    const st2 = okPayload(await callAsBot("tester", "mybrowser_status"), "tester blocked");
+    assert.equal(st2.enabledHere, false);
+
+    await evalPanel(`chrome.runtime.sendMessage({type:"enableBot", botSlug:"tester"})`);
+    await waitFor("tester unblocked on bridge", () => wsServer.isBotEnabledHere("tester"), 3000);
+    const st3 = okPayload(await callAsBot("tester", "mybrowser_status"), "tester restored");
+    assert.equal(st3.enabledHere, true);
+    console.log("CASE 23 PASS allow-all-bots-by-default + blocklist + shared MCP token");
+  });
+
   // ---------------------------------------------------------------- timing summary (p50)
   const summary: Record<string, { n: number; min: number; p50: number; max: number }> = {};
   for (const [label, values] of Object.entries(timings)) {

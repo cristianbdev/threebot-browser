@@ -88,6 +88,15 @@ export class JsonFileStore {
     this.atomicWriteJson(path.join(this.dir, "bots.json"), { version: 2, bots });
   }
 
+  loadSharedMcpTokenHash(): string | null {
+    return this.readJson("mcp-token.json", null as string | null, (parsed) =>
+      typeof parsed?.tokenHash === "string" && /^[0-9a-f]{64}$/.test(parsed.tokenHash) ? parsed.tokenHash : null);
+  }
+
+  saveSharedMcpTokenHash(tokenHash: string): void {
+    this.atomicWriteJson(path.join(this.dir, "mcp-token.json"), { version: 1, tokenHash, updatedAt: Date.now() });
+  }
+
   appendAudit(entry: Omit<AuditEntry, "ts">): void {
     const line = JSON.stringify({ ts: new Date().toISOString(), ...entry }) + "\n";
     const p = path.join(this.dir, "audit.jsonl");

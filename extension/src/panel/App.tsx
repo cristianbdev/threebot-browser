@@ -15,7 +15,9 @@ import {
 // and dedicated WCAG 2.2 status-message live region without stealing focus.
 
 interface EmbedStatus {
+  ok?: boolean;
   dnrReady: boolean;
+  dnrReason?: string | null;
   threebotPaired: boolean;
   panelTabId: number | null;
   compatAllTabs: boolean;
@@ -190,6 +192,15 @@ export function App() {
   const [pairError, setPairError] = useState<string | null>(null);
   const [botInput, setBotInput] = useState("");
   const [approvingCode, setApprovingCode] = useState<string | null>(null);
+  const [setupMode, setSetupMode] = useState<"local" | "remote">("local");
+  const [localProbe, setLocalProbe] = useState<"checking" | "found" | "missing">("checking");
+  const [remoteThreebotInput, setRemoteThreebotInput] = useState("");
+  const [remoteBridgeInput, setRemoteBridgeInput] = useState("");
+  const [setupError, setSetupError] = useState<string | null>(null);
+  const [manualPairOpen, setManualPairOpen] = useState(false);
+  const [manualPairToken, setManualPairToken] = useState("");
+  const [alwaysOpenForId, setAlwaysOpenForId] = useState<string | null>(null);
+  const [alwaysScope, setAlwaysScope] = useState<"origin" | "all" | "">("");
   const [blockedText, setBlockedText] = useState("");
   const [sensitiveText, setSensitiveText] = useState("");
   const [compatText, setCompatText] = useState(false);
@@ -227,8 +238,49 @@ export function App() {
   }, [context?.theme]);
 
   useEffect(() => {
-    if (sw.threebotPaired) setApprovingCode(null);
+    if (sw.threebotPaired) {
+      setApprovingCode(null);
+      setManualPairOpen(false);
+      setManualPairToken("");
+    }
   }, [sw.threebotPaired]);
+
+  // Keep remote URL inputs aligned with saved config when switching modes or reloading.
+  useEffect(() => {
+    if (!remoteThreebotInput && sw.threebotUrl && !sw.threebotUrl.includes("127.0.0.1") && !sw.threebotUrl.includes("localhost")) {
+      setRemoteThreebotInput(sw.threebotUrl);
+      setSetupMode("remote");
+    }
+    if (!remoteBridgeInput && sw.bridgeWssUrl && !sw.bridgeWssUrl.includes("127.0.0.1") && !sw.bridgeWssUrl.includes("localhost")) {
+      setRemoteBridgeInput(sw.bridgeWssUrl);
+    }
+  }, [sw.threebotUrl, sw.bridgeWssUrl]);
+
+  // First-run local detection (non-blocking: remote mode stays immediately selectable).
+  const probeLocalThreebot = useCallback(async () => {
+    setLocalProbe("checking");
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 900);
+    try {
+      const res = await fetch("http://127.0.0.1:3780/api/health", { signal: ctrl.signal, cache: "no-store" });
+      setLocalProbe(res.ok ? "found" : "missing");
+    } catch {
+      setLocalProbe("missing");
+    } finally {
+      clearTimeout(timer);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!sw.threebotPaired) void probeLocalThreebot();
+  }, [sw.threebotPaired, probeLocalThreebot]);
+
+  // Sync live bot name/color/avatar to SW so the in-page overlay matches the active Bot.
+  useEffect(() => {
+    if (context?.bot) {
+      void client.request({ type: "syncBotMeta", bot: context.bot }).catch(() => {});
+    }
+  }, [client, context?.bot?.slug, context?.bot?.name, context?.bot?.color, context?.bot?.avatarUrl]);
 
   useEffect(() => {
     if (sw.paired && sw.wsState === "connected") setPairFormOpen(false);
@@ -338,7 +390,9 @@ export function App() {
     const ctx = contextRef.current;
     const active = await client.request<any>({ type: "getActiveTab" }).catch(() => null);
     const botSlug = ctx?.bot?.slug ?? "";
-    const botEnabled = Boolean(botSlug && swRef.current.enabledBots.includes(botSlug));
+    const botEnabled = Boolean(
+      botSlug && (swRef.current.allowAllBots ? !swRef.current.blockedBots.includes(botSlug) : swRef.current.enabledBots.includes(botSlug)),
+    );
     const bridgeUp = swRef.current.wsState === "connected";
     let shareable = false;
     let reason: string | undefined;
@@ -413,7 +467,7 @@ export function App() {
   useEffect(() => {
     if (!sw.threebotPaired && !embedStatus) return;
     void postActiveTab();
-  }, [context, sw.enabledBots.join(","), sw.wsState, embedStatus, postActiveTab]);
+  }, [context, sw.allowAllBots, sw.enabledBots.join(","), sw.blockedBots.join(","), sw.wsState, embedStatus, postActiveTab]);
 
   useEffect(() => {
     const timer = setInterval(() => { void postActiveTab(); }, 2500);
@@ -432,23 +486,88 @@ export function App() {
     });
   }, [threebotOrigin]);
 
-  const approveInThreebot = useCallback(async () => {
+  const requestOriginAccess = async (origin: string): Promise<boolean> => {
+    if (!origin) return false;
+    if (/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin)) return true;
+    if (typeof chrome === "undefined" || !chrome.permissions?.request) return true;
+    try {
+      return await chrome.permissions.request({ origins: [`${origin}/*`] });
+    } catch {
+      return false;
+    }
+  };
+
+  const authorizeHostPermission = async () => {
+    setSetupError(null);
     if (!threebotOrigin) return;
+    const granted = await requestOriginAccess(threebotOrigin);
+    if (!granted) {
+      setSetupError(`El navegador no concedió acceso a ${threebotOrigin}.`);
+      return;
+    }
+    const res = await client.request<any>({ type: "recheckPermissions" }).catch(() => null);
+    if (res?.dnrReady) {
+      const next = await client.request<EmbedStatus>({ type: "getEmbedStatus" }).catch(() => null);
+      if (next?.ok) setEmbedStatus(next);
+      setFrameKey((k) => k + 1);
+      setStatusAnnouncement("Permiso de origen concedido.");
+    }
+  };
+
+  const approveInThreebot = useCallback(async (overrideUrl?: string, overrideBridge?: string) => {
+    setSetupError(null);
+    const targetUrl = (overrideUrl ?? sw.threebotUrl).trim();
+    const targetOrigin = originOf(targetUrl);
+    if (!targetOrigin || (!targetOrigin.startsWith("https://") && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(targetOrigin))) {
+      setSetupError("Introduce una URL válida (https:// para servidor remoto o http://127.0.0.1:3780 para local).");
+      return;
+    }
+    const targetBridge = (overrideBridge ?? sw.bridgeWssUrl).trim();
+    if (overrideBridge && targetBridge && !/^wss:\/\/.+|^ws:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(targetBridge)) {
+      setSetupError("URL del bridge inválida (usa wss://… para remoto o ws://127.0.0.1:3791/ws para local).");
+      return;
+    }
+    // Request optional host permission DIRECTLY inside the user click gesture (Vera P1).
+    const granted = await requestOriginAccess(targetOrigin);
+    if (!granted) {
+      setSetupError(`Debes conceder permiso de acceso a ${targetOrigin} para continuar.`);
+      return;
+    }
+    if (overrideUrl || overrideBridge) {
+      await client.request({
+        type: "updateSettings",
+        threebotUrl: targetUrl.endsWith("/") ? targetUrl : `${targetUrl}/`,
+        ...(targetBridge ? { bridgeWssUrl: targetBridge } : {}),
+      }).catch(() => {});
+      if (targetBridge) setPairUrl(targetBridge);
+    }
     const nonce = crypto.randomUUID();
     const code = randomVerificationCode();
     setApprovingCode(code);
     await client.request({ type: "beginThreebotPairing", nonce }).catch(() => {});
     const extId = chrome.runtime.id;
-    const url = `${threebotOrigin}/?pair-browser=1#ext=${extId}&n=${encodeURIComponent(nonce)}&c=${code}`;
+    const url = `${targetOrigin}/?pair-browser=1#ext=${extId}&n=${encodeURIComponent(nonce)}&c=${code}`;
     await chrome.tabs.create({ url }).catch(() => {});
-  }, [client, threebotOrigin]);
+  }, [client, sw.threebotUrl, sw.bridgeWssUrl]);
+
+  const submitManualPairToken = async () => {
+    setSetupError(null);
+    const res = await client.request<any>({ type: "completeManualThreebotPair", token: manualPairToken.trim() }).catch(() => null);
+    if (!res?.ok) {
+      setSetupError(res?.error || "No se pudo validar el token manual.");
+      return;
+    }
+    setManualPairToken("");
+    setManualPairOpen(false);
+    setStatusAnnouncement("Navegador autorizado en Threebot.");
+  };
 
   const doPairBridge = async () => {
     setPairError(null);
     try {
       const res = await client.request<any>({
         type: "pair", bridgeWssUrl: pairUrl.trim(), code: pairCode.trim(),
-        deviceName: sw.deviceName || "Brave-Lenovo",
+        deviceName: sw.deviceName || "Threebot Browser",
       });
       if (!res?.ok) setPairError(res?.error || "No se pudo vincular el navegador con el servidor.");
       else {
@@ -462,8 +581,8 @@ export function App() {
   };
 
   const toggleBot = async (slug: string) => {
-    const enabled = sw.enabledBots.includes(slug);
-    await client.request({ type: enabled ? "disableBot" : "enableBot", botSlug: slug }).catch(() => {});
+    const currentlyAllowed = sw.allowAllBots ? !sw.blockedBots.includes(slug) : sw.enabledBots.includes(slug);
+    await client.request({ type: currentlyAllowed ? "disableBot" : "enableBot", botSlug: slug }).catch(() => {});
   };
 
   const saveDomainSettings = async () => {
@@ -554,7 +673,9 @@ export function App() {
   const diagMcp = mcpDiagnosis(context, sw.mcpSeenAt);
   const currentBotName = context?.bot?.name ?? null;
   const currentBotSlug = context?.bot?.slug ?? "";
-  const currentBotEnabled = Boolean(currentBotSlug && sw.enabledBots.includes(currentBotSlug));
+  const currentBotEnabled = Boolean(
+    currentBotSlug && (sw.allowAllBots ? !sw.blockedBots.includes(currentBotSlug) : sw.enabledBots.includes(currentBotSlug)),
+  );
   const serverConnected = sw.paired && sw.wsState === "connected";
   const serverRevoked = sw.wsState === "revoked";
   const serverReconnecting = sw.paired && (sw.wsState === "reconnecting" || sw.wsState === "connecting");
@@ -950,22 +1071,135 @@ export function App() {
         )}
       </header>
 
-      {/* Step 1 only: Threebot browser authorization card (shown before the iframe can load). */}
-      {!sw.threebotPaired && (
-        <section className="tb-assistant" aria-label="Autorizar navegador en Threebot">
+      {/* Host permission missing recovery (e.g. after upgrade or manual permission revoke in Chrome). */}
+      {sw.threebotPaired && (sw.hostPermissionMissing || embedStatus?.dnrReason === "host_permission_missing") && (
+        <section className="tb-assistant" aria-label="Permiso de acceso requerido">
           <div className="tb-card">
-            <p className="tb-card-title"><strong>Paso 1 · Autorizar este navegador en Threebot</strong></p>
+            <p className="tb-card-title"><strong>Falta permiso del navegador para {threebotOrigin}</strong></p>
             <p className="tb-hint">
-              Aprueba este navegador una sola vez. La pestaña de Threebot mostrará un código de 4 caracteres para confirmar que coincide con este panel.
+              Tu navegador sigue emparejado, pero necesita permiso de sitio para cargar Threebot en este panel.
             </p>
-            {approvingCode && (
-              <p className="tb-code" role="status">
-                Código de verificación: <strong>{approvingCode}</strong> — comprueba que coincide antes de pulsar Permitir.
-              </p>
-            )}
-            <button type="button" className="tb-btn tb-btn-primary" onClick={() => void approveInThreebot()}>
-              Autorizar en Threebot
+            {setupError && <p className="tb-error" role="alert">{setupError}</p>}
+            <button type="button" className="tb-btn tb-btn-primary" onClick={() => void authorizeHostPermission()}>
+              Autorizar acceso a {threebotOrigin}
             </button>
+          </div>
+        </section>
+      )}
+
+      {/* Step 1 only: Threebot server selection (local vs remote) & browser authorization card. */}
+      {!sw.threebotPaired && (
+        <section className="tb-assistant" aria-label="Conectar Threebot">
+          <div className="tb-card">
+            <p className="tb-card-title"><strong>Paso 1 · Conectar con Threebot</strong></p>
+            <div className="tb-mode-tabs" role="tablist" aria-label="Ubicación de Threebot">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={setupMode === "local"}
+                className={`tb-btn${setupMode === "local" ? " tb-btn-primary" : ""}`}
+                onClick={() => { setSetupMode("local"); setSetupError(null); }}
+              >
+                En este equipo
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={setupMode === "remote"}
+                className={`tb-btn${setupMode === "remote" ? " tb-btn-primary" : ""}`}
+                onClick={() => { setSetupMode("remote"); setSetupError(null); }}
+              >
+                Otro servidor
+              </button>
+            </div>
+
+            {setupMode === "local" ? (
+              <>
+                <p className="tb-hint">
+                  {localProbe === "checking" && "Buscando Threebot en este equipo (http://127.0.0.1:3780)…"}
+                  {localProbe === "found" && "Threebot encontrado en http://127.0.0.1:3780. Autoriza este navegador una sola vez."}
+                  {localProbe === "missing" && "No se detectó Threebot en http://127.0.0.1:3780. Ábrelo localmente o cambia a «Otro servidor»."}
+                </p>
+                <div className="tb-action-row">
+                  <button
+                    type="button"
+                    className="tb-btn tb-btn-primary"
+                    onClick={() => void approveInThreebot("http://127.0.0.1:3780/", "ws://127.0.0.1:3791/ws")}
+                  >
+                    Autorizar en Threebot local
+                  </button>
+                  {localProbe === "missing" && (
+                    <button type="button" className="tb-btn" onClick={() => void probeLocalThreebot()}>
+                      Reintentar
+                    </button>
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="tb-hint">
+                  Indica las URLs de tu servidor remoto (por ejemplo Tailscale Serve o dominio HTTPS propio).
+                </p>
+                <label className="tb-field">URL de Threebot (HTTPS)
+                  <input
+                    value={remoteThreebotInput}
+                    onChange={(e) => setRemoteThreebotInput(e.target.value)}
+                    placeholder="https://my-server.ts.net:10005/"
+                  />
+                </label>
+                <label className="tb-field">URL del bridge (WSS)
+                  <input
+                    value={remoteBridgeInput}
+                    onChange={(e) => setRemoteBridgeInput(e.target.value)}
+                    placeholder="wss://my-server.ts.net:10007/ws"
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="tb-btn tb-btn-primary"
+                  disabled={!remoteThreebotInput.trim()}
+                  onClick={() => void approveInThreebot(remoteThreebotInput, remoteBridgeInput || undefined)}
+                >
+                  Autorizar en Threebot
+                </button>
+              </>
+            )}
+
+            {approvingCode && (
+              <>
+                <p className="tb-code" role="status">
+                  Código de verificación: <strong>{approvingCode}</strong> — comprueba que coincide antes de pulsar Permitir.
+                </p>
+                <button
+                  type="button"
+                  className="tb-btn-link"
+                  onClick={() => setManualPairOpen((v) => !v)}
+                >
+                  {manualPairOpen ? "Ocultar token manual" : "¿Dominio propio? Pegar token manual"}
+                </button>
+                {manualPairOpen && (
+                  <div className="tb-always-step">
+                    <label className="tb-field">Token de un solo uso (tbpair1.…)
+                      <input
+                        value={manualPairToken}
+                        onChange={(e) => setManualPairToken(e.target.value)}
+                        placeholder="tbpair1.…"
+                        autoComplete="off"
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="tb-btn tb-btn-primary"
+                      disabled={!manualPairToken.trim()}
+                      onClick={() => void submitManualPairToken()}
+                    >
+                      Completar autorización
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+            {setupError && <p className="tb-error" role="alert">{setupError}</p>}
           </div>
         </section>
       )}
@@ -1048,10 +1282,10 @@ export function App() {
               )}
             </li>
             <li>
-              <span>{context?.bot && currentBotEnabled ? "✓" : "○"} 3 · Asistente habilitado en este navegador{currentBotName ? ` — ${currentBotName}` : ""}</span>
+              <span>{context?.bot && currentBotEnabled ? "✓" : "○"} 3 · Asistente permitido en este navegador{currentBotName ? ` — ${currentBotName}` : ""}</span>
               {context?.bot && (
                 <button type="button" className="tb-btn" onClick={() => void toggleBot(context.bot!.slug)}>
-                  {currentBotEnabled ? "Deshabilitar" : "Habilitar"}
+                  {currentBotEnabled ? "Bloquear" : "Permitir"}
                 </button>
               )}
             </li>
@@ -1060,27 +1294,72 @@ export function App() {
             </li>
           </ol>
 
-          <h3>Asistentes habilitados</h3>
-          {sw.enabledBots.length === 0 && <p className="tb-hint">Ninguno. Escribe el identificador exacto del asistente.</p>}
+          <h3>Bots bloqueados</h3>
+          <p className="tb-hint">
+            Todos los bots con la herramienta mybrowser configurada pueden usar este navegador por defecto. Bloquea aquí cualquiera que quieras excluir.
+          </p>
+          {sw.blockedBots.length === 0 && <p className="tb-hint">Ningún bot bloqueado.</p>}
           <ul className="tb-bot-list">
-            {sw.enabledBots.map((slug) => (
+            {sw.blockedBots.map((slug) => (
               <li key={slug}>
                 <span>{slug}</span>
-                <button type="button" className="tb-btn" onClick={() => void toggleBot(slug)}>Deshabilitar</button>
+                <button type="button" className="tb-btn" onClick={() => void toggleBot(slug)}>Desbloquear</button>
               </li>
             ))}
           </ul>
           <div className="tb-row">
-            <input value={botInput} onChange={(e) => setBotInput(e.target.value)} placeholder="identificador-del-bot" aria-label="Identificador del asistente" />
+            <input value={botInput} onChange={(e) => setBotInput(e.target.value)} placeholder="slug-del-bot" aria-label="Identificador del bot a bloquear" />
             <button
               type="button"
               className="tb-btn"
               disabled={!/^[a-z0-9._-]+$/i.test(botInput.trim())}
-              onClick={() => { void toggleBot(botInput.trim()); setBotInput(""); }}
+              onClick={() => {
+                const slug = botInput.trim();
+                void client.request({ type: "disableBot", botSlug: slug }).catch(() => {});
+                setBotInput("");
+              }}
             >
-              Habilitar
+              Bloquear
             </button>
           </div>
+
+          <h3>Permisos guardados (JS y archivos)</h3>
+          <p className="tb-hint">Los dominios sensibles siempre piden confirmación 1 a 1 aunque exista un permiso guardado.</p>
+          {sw.savedGrants.length === 0 ? (
+            <p className="tb-hint">No hay permisos guardados.</p>
+          ) : (
+            <>
+              <ul className="tb-grant-list">
+                {sw.savedGrants.map((g) => (
+                  <li key={g.id}>
+                    <span className="tb-grant-meta">
+                      <strong>{g.botSlug}</strong> · {g.action === "evaluate" ? "Ejecutar código" : "Subir archivos"} · {g.scope === "all" ? "Todos los sitios" : (g.origin || "Sitio")}
+                    </span>
+                    <button
+                      type="button"
+                      className="tb-btn"
+                      onClick={() => {
+                        void client.request({ type: "revokeGrant", id: g.id }).catch(() => {});
+                        setStatusAnnouncement("Permiso guardado revocado.");
+                      }}
+                    >
+                      Revocar
+                    </button>
+                  </li>
+                ))}
+              </ul>
+              <button
+                type="button"
+                className="tb-btn tb-btn-danger"
+                onClick={() => {
+                  void client.request({ type: "revokeAllGrants" }).catch(() => {});
+                  setStatusAnnouncement("Todos los permisos guardados fueron revocados.");
+                }}
+              >
+                Revocar todos
+              </button>
+            </>
+          )}
 
           <h3>Dominios (vacíos por defecto)</h3>
           <p className="tb-hint">Vacío = sin bloqueos ni confirmaciones extra por dominio. Se mantiene siempre el bloqueo de esquemas internos del navegador.</p>
@@ -1124,27 +1403,100 @@ export function App() {
         )}
       </main>
 
-      {sw.pendingConfirmations.map((conf) => (
-        <div key={conf.id} className="tb-confirm" role="alertdialog" aria-modal="true" aria-label="Confirmación requerida">
-          <p>
-            <strong>{conf.botSlug}</strong> quiere: {conf.actionLabel}
-            {conf.host ? ` en ${conf.host}` : ""}
-          </p>
-          {conf.detail && (
-            <pre className="tb-confirm-detail">
-              {conf.detail.replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`)}
-            </pre>
-          )}
-          <div className="tb-action-row">
-            <button type="button" className="tb-btn tb-btn-primary" onClick={() => void client.request({ type: "confirmResult", id: conf.id, approved: true }).catch(() => {})}>
-              Permitir una vez
-            </button>
-            <button type="button" className="tb-btn" onClick={() => void client.request({ type: "confirmResult", id: conf.id, approved: false }).catch(() => {})}>
-              Denegar
-            </button>
+      {sw.pendingConfirmations.map((conf) => {
+        const canPersist = Boolean(conf.grantAction && !conf.sensitive);
+        const showingAlways = canPersist && alwaysOpenForId === conf.id;
+        const respondConfirm = (decision: "denied" | "allowed" | "task" | "always_origin" | "always_all") => {
+          setAlwaysOpenForId(null);
+          setAlwaysScope("");
+          void client.request({ type: "confirmResult", id: conf.id, decision, approved: decision !== "denied" }).catch(() => {});
+        };
+        return (
+          <div key={conf.id} className="tb-confirm" role="alertdialog" aria-modal="true" aria-label="Confirmación requerida">
+            <p>
+              <strong>{conf.botSlug}</strong> quiere: {conf.actionLabel}
+              {conf.host ? ` en ${conf.host}` : ""}
+            </p>
+            {conf.detail && (
+              <pre className="tb-confirm-detail">
+                {conf.detail.replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`)}
+              </pre>
+            )}
+            {!showingAlways ? (
+              <>
+                <div className="tb-action-row">
+                  <button type="button" className="tb-btn" onClick={() => respondConfirm("denied")}>
+                    Denegar
+                  </button>
+                  <button type="button" className="tb-btn tb-btn-primary" onClick={() => respondConfirm("allowed")}>
+                    Esta vez
+                  </button>
+                </div>
+                {canPersist && (
+                  <>
+                    <button type="button" className="tb-btn tb-btn-full" onClick={() => respondConfirm("task")}>
+                      Permitir durante esta tarea
+                    </button>
+                    <button
+                      type="button"
+                      className="tb-btn-link"
+                      onClick={() => { setAlwaysOpenForId(conf.id); setAlwaysScope(""); }}
+                    >
+                      Permitir siempre…
+                    </button>
+                  </>
+                )}
+              </>
+            ) : (
+              <div className="tb-always-step">
+                <p>
+                  <strong>
+                    Permitir siempre a {conf.botSlug} ({conf.grantAction === "evaluate" ? "ejecutar código" : "subir archivos"})
+                  </strong>
+                </p>
+                <label className="tb-radio-row">
+                  <input
+                    type="radio"
+                    name={`always-scope-${conf.id}`}
+                    checked={alwaysScope === "origin"}
+                    onChange={() => setAlwaysScope("origin")}
+                  />
+                  <span>Solo en {conf.host || conf.origin}</span>
+                </label>
+                <label className="tb-radio-row">
+                  <input
+                    type="radio"
+                    name={`always-scope-${conf.id}`}
+                    checked={alwaysScope === "all"}
+                    onChange={() => setAlwaysScope("all")}
+                  />
+                  <span>En todos los sitios (excepto dominios sensibles)</span>
+                </label>
+                <p className="tb-hint">
+                  Los dominios sensibles siempre requieren confirmación. Puedes revocar este permiso en cualquier momento en «···».
+                </p>
+                <div className="tb-action-row">
+                  <button
+                    type="button"
+                    className="tb-btn"
+                    onClick={() => { setAlwaysOpenForId(null); setAlwaysScope(""); }}
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    className="tb-btn tb-btn-primary"
+                    disabled={!alwaysScope}
+                    onClick={() => respondConfirm(alwaysScope === "origin" ? "always_origin" : "always_all")}
+                  >
+                    Guardar permiso y permitir
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }

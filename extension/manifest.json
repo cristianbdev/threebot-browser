@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Threebot Browser",
-  "version": "0.6.0",
-  "description": "Panel lateral con Threebot real embebido y control supervisado del navegador por tarea (ADR-0003).",
+  "version": "0.7.0",
+  "description": "Side panel with embedded Threebot chat and supervised per-task browser control.",
   "minimum_chrome_version": "120",
   "permissions": [
     "sidePanel",
@@ -16,14 +16,20 @@
     "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [
-    "https://cristianbdev-hp.tail3c914c.ts.net:10005/*",
-    "wss://cristianbdev-hp.tail3c914c.ts.net:10005/*",
-    "https://cristianbdev-hp.tail3c914c.ts.net:10007/*",
-    "wss://cristianbdev-hp.tail3c914c.ts.net:10007/*"
+    "http://127.0.0.1/*",
+    "ws://127.0.0.1/*",
+    "http://localhost/*",
+    "ws://localhost/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
   ],
   "externally_connectable": {
     "matches": [
-      "https://cristianbdev-hp.tail3c914c.ts.net:10005/*"
+      "http://127.0.0.1/*",
+      "http://localhost/*",
+      "https://*.ts.net/*"
     ]
   },
   "icons": {
@@ -51,7 +57,7 @@
       "suggested_key": {
         "default": "Alt+Shift+X"
       },
-      "description": "Detener todas las tareas del navegador (Stop all)"
+      "description": "Stop all active browser tasks"
     }
   },
   "content_security_policy": {

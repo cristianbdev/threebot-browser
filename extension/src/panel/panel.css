@@ -544,3 +544,83 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.tb-confirm .tb-btn {
+  min-height: 40px;
+}
+
+.tb-btn-full {
+  width: 100%;
+  justify-content: center;
+}
+
+.tb-btn-link {
+  background: transparent;
+  border: none;
+  color: var(--tb-muted);
+  text-decoration: underline;
+  font-size: 12px;
+  padding: 4px 2px;
+  cursor: pointer;
+  align-self: flex-start;
+}
+
+.tb-btn-link:hover {
+  color: var(--tb-fg);
+}
+
+.tb-always-step {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 6px;
+  border-top: 1px solid var(--tb-border);
+}
+
+.tb-radio-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.tb-radio-row input {
+  margin-top: 2px;
+}
+
+.tb-grant-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.tb-grant-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: var(--tb-card);
+  border: 1px solid var(--tb-border);
+}
+
+.tb-grant-meta {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.tb-mode-tabs {
+  display: flex;
+  gap: 6px;
+}
+
+.tb-mode-tabs .tb-btn {
+  flex: 1 1 0;
+  justify-content: center;
+}

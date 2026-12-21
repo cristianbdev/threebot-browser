@@ -37,5 +37,14 @@ for (const file of fs.readdirSync(swSrc)) {
   if (file.endsWith(".js")) fs.copyFileSync(path.join(swSrc, file), path.join(swDest, file));
 }
 
+const overlaySrc = path.join(extRoot, "src", "overlay");
+if (fs.existsSync(overlaySrc)) {
+  const overlayDest = path.join(dist, "src", "overlay");
+  fs.mkdirSync(overlayDest, { recursive: true });
+  for (const file of fs.readdirSync(overlaySrc)) {
+    if (file.endsWith(".js")) fs.copyFileSync(path.join(overlaySrc, file), path.join(overlayDest, file));
+  }
+}
+
 fs.cpSync(path.join(extRoot, "icons"), path.join(dist, "icons"), { recursive: true });
-console.log("Copied manifest.json, src/sw/*.js and icons/ into dist/");
+console.log("Copied manifest.json, src/sw/*.js, src/overlay/*.js and icons/ into dist/");

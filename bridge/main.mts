@@ -13,7 +13,7 @@ const DATA_DIR = resolveStateDir();
 const ADMIN_SOCK = resolveAdminSocketPath();
 const WS_PORT = Number(process.env.THREEBOT_BROWSER_WS_PORT ?? 3791);
 const MCP_PORT = Number(process.env.THREEBOT_BROWSER_MCP_PORT ?? 3792);
-const THREEBOT_URL = process.env.THREEBOT_URL ?? "https://cristianbdev-hp.tail3c914c.ts.net:10005/";
+const THREEBOT_URL = process.env.THREEBOT_URL ?? "http://127.0.0.1:3780/";
 
 const store = new JsonFileStore(DATA_DIR);
 const devices = new DeviceManager({
@@ -21,7 +21,12 @@ const devices = new DeviceManager({
   onChange: () => store.saveDevices(devices.listDevices()),
 });
 const tasks = new TaskManager();
-const bots = new InMemoryBotRegistry(store.loadBots(), (list) => store.saveBots(list));
+const bots = new InMemoryBotRegistry(
+  store.loadBots(),
+  (list) => store.saveBots(list),
+  store.loadSharedMcpTokenHash(),
+  (hash) => store.saveSharedMcpTokenHash(hash),
+);
 const mcpSeenAt = new Map<string, number>();
 
 const wsServer = new ExtensionWsServer({

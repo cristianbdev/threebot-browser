@@ -36,7 +36,7 @@ export interface EmbedTheme {
 }
 
 export interface ThreebotContext {
-  bot: { slug: string; name: string; color: string | null } | null;
+  bot: { slug: string; name: string; color: string | null; avatarUrl?: string | null } | null;
   threadId: string | null;
   mcp: EmbedMcpState;
   theme?: EmbedTheme;
@@ -92,7 +92,12 @@ export function parseThreebotMessage(data: unknown): ThreebotMessage | null {
       const bot = data.bot;
       const parsedBot = bot === null ? null
         : isPlainRecord(bot) && typeof bot.slug === "string" && typeof bot.name === "string"
-          ? { slug: bot.slug, name: bot.name, color: typeof bot.color === "string" ? bot.color : null }
+          ? {
+              slug: bot.slug,
+              name: bot.name,
+              color: typeof bot.color === "string" ? bot.color : null,
+              ...(typeof bot.avatarUrl === "string" ? { avatarUrl: bot.avatarUrl } : {}),
+            }
           : undefined;
       if (parsedBot === undefined) return null;
       if (!(data.threadId === null || typeof data.threadId === "string")) return null;

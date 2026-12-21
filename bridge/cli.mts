@@ -7,6 +7,8 @@ import { resolveAdminSocketPath, resolveStateDir } from "./adapters/store-json.m
 const ADMIN_SOCK = resolveAdminSocketPath();
 const DATA_DIR = resolveStateDir();
 const MCP_PORT = Number(process.env.THREEBOT_BROWSER_MCP_PORT ?? 3792);
+const WS_PORT = Number(process.env.THREEBOT_BROWSER_WS_PORT ?? 3791);
+const PUBLIC_WSS = process.env.THREEBOT_BROWSER_PUBLIC_WSS_URL ?? "";
 
 function adminRequest(method: string, route: string, body?: unknown): Promise<{ status: number; data: any }> {
   return new Promise((resolve, reject) => {
@@ -65,10 +67,20 @@ function parseTtlFlag(): string {
 if (cmd === "pair") {
   const ttl = parseTtlFlag();
   const data = await mustAdmin("POST", "/pair", { scopes: ["browser"], ttl });
-  console.log(`Bridge WSS: wss://cristianbdev-hp.tail3c914c.ts.net:10007/ws`);
+  console.log(`Bridge URL (local): ws://127.0.0.1:${WS_PORT}/ws`);
+  if (PUBLIC_WSS) console.log(`Bridge WSS (remote): ${PUBLIC_WSS}`);
   console.log(`Scopes: ${(data.scopes as string[]).join(",")}`);
   console.log(`One-time code (redeem within ${ttl}; max 5 tries): ${data.code}`);
   console.log("The TTL is only the window to redeem this code once. After pairing, the device stays paired until revoked.");
+  process.exit(0);
+}
+
+if (cmd === "mcp-token") {
+  const data = await mustAdmin("POST", "/mcp-token/rotate");
+  console.log(`Shared MCP URL: http://127.0.0.1:${MCP_PORT}/mcp`);
+  console.log(`Per-bot optional URL: http://127.0.0.1:${MCP_PORT}/mcp?bot=<botSlug>`);
+  console.log(`Authorization header: Bearer ${data.token}`);
+  console.log("Shown once (only its SHA-256 hash is stored on disk). Any bot configured with this MCP can use the browser unless blocked in the extension.");
   process.exit(0);
 }
 
@@ -139,7 +151,7 @@ if (cmd === "doctor") {
   if (fs.existsSync(DATA_DIR)) {
     const mode = fs.statSync(DATA_DIR).mode & 0o777;
     checks.push({ check: "data_dir_mode_0700", ok: mode === 0o700, mode: mode.toString(8) });
-    for (const f of ["devices.json", "bots.json", "audit.jsonl"]) {
+    for (const f of ["devices.json", "bots.json", "mcp-token.json", "audit.jsonl"]) {
       const p = path.join(DATA_DIR, f);
       if (fs.existsSync(p)) {
         const fm = fs.statSync(p).mode & 0o777;
@@ -160,4 +172,4 @@ if (cmd === "doctor") {
   process.exit(allOk ? 0 : 1);
 }
 
-console.log("Usage: node bridge/cli.mts <pair [--ttl 1h|24h|7d] | status | devices <list|grant|revoke ...> | bots <enable|disable> <slug> | doctor>");
+console.log("Usage: node bridge/cli.mts <pair [--ttl 1h|24h|7d] | mcp-token | status | devices <list|grant|revoke ...> | bots <enable|disable> <slug> | doctor>");
