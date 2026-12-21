@@ -1463,15 +1463,17 @@ export function App() {
                   />
                   <span>Solo en {conf.host || conf.origin}</span>
                 </label>
-                <label className="tb-radio-row">
-                  <input
-                    type="radio"
-                    name={`always-scope-${conf.id}`}
-                    checked={alwaysScope === "all"}
-                    onChange={() => setAlwaysScope("all")}
-                  />
-                  <span>En todos los sitios (excepto dominios sensibles)</span>
-                </label>
+                {conf.grantAction !== "upload" && (
+                  <label className="tb-radio-row">
+                    <input
+                      type="radio"
+                      name={`always-scope-${conf.id}`}
+                      checked={alwaysScope === "all"}
+                      onChange={() => setAlwaysScope("all")}
+                    />
+                    <span>En todos los sitios (excepto dominios sensibles)</span>
+                  </label>
+                )}
                 <p className="tb-hint">
                   Los dominios sensibles siempre requieren confirmación. Puedes revocar este permiso en cualquier momento en «···».
                 </p>

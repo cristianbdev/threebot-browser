@@ -1082,6 +1082,8 @@ function hasActiveGrant(task, action, tabOrigin) {
 }
 
 async function addSavedGrant({ botSlug, action, scope, origin }) {
+  // ARGUS-39: never allow global "all sites" auto-upload (prevents cross-site file exfiltration).
+  if (action === "upload" && scope === "all") return null;
   const cleanOrigin = scope === "origin" ? originOfUrl(origin || "") : null;
   if (scope === "origin" && !cleanOrigin) return null;
   const exists = config.savedGrants.find((g) =>
@@ -1165,6 +1167,11 @@ function resolveConfirmation(id, decision) {
       void addSavedGrant({ botSlug: entry.botSlug, action: entry.grantAction, scope: "origin", origin: entry.origin });
       logEvent("grant", `Permiso guardado: ${entry.botSlug} · ${entry.grantAction} en ${entry.host}`);
     } else if (decision === "always_all") {
+      // ARGUS-39: upload never accepts global "all sites" scope.
+      if (entry.grantAction === "upload") {
+        entry.resolve("denied");
+        return true;
+      }
       void addSavedGrant({ botSlug: entry.botSlug, action: entry.grantAction, scope: "all" });
       logEvent("grant", `Permiso guardado: ${entry.botSlug} · ${entry.grantAction} en todos los sitios (salvo sensibles)`);
     }

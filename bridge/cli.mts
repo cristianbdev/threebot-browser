@@ -75,12 +75,18 @@ if (cmd === "pair") {
   process.exit(0);
 }
 
-if (cmd === "mcp-token") {
-  const data = await mustAdmin("POST", "/mcp-token/rotate");
-  console.log(`Shared MCP URL: http://127.0.0.1:${MCP_PORT}/mcp`);
-  console.log(`Per-bot optional URL: http://127.0.0.1:${MCP_PORT}/mcp?bot=<botSlug>`);
+if (cmd === "bot-token" && arg) {
+  const data = await mustAdmin("POST", "/bots/token", { botSlug: arg });
+  console.log(`MCP URL: http://127.0.0.1:${MCP_PORT}/mcp`);
+  console.log(`Bot: ${data.botSlug}`);
   console.log(`Authorization header: Bearer ${data.token}`);
-  console.log("Shown once (only its SHA-256 hash is stored on disk). Any bot configured with this MCP can use the browser unless blocked in the extension.");
+  console.log("Cryptographically bound to this bot slug (cannot impersonate other bots). Works automatically unless blocked in the extension.");
+  process.exit(0);
+}
+
+if (cmd === "mcp-secret" && arg === "--rotate") {
+  await mustAdmin("POST", "/mcp-secret/rotate", {});
+  console.log("MCP master secret rotated. Previously derived tbb1.* tokens are now invalid.");
   process.exit(0);
 }
 
@@ -151,7 +157,7 @@ if (cmd === "doctor") {
   if (fs.existsSync(DATA_DIR)) {
     const mode = fs.statSync(DATA_DIR).mode & 0o777;
     checks.push({ check: "data_dir_mode_0700", ok: mode === 0o700, mode: mode.toString(8) });
-    for (const f of ["devices.json", "bots.json", "mcp-token.json", "audit.jsonl"]) {
+    for (const f of ["devices.json", "bots.json", "mcp-secret.json", "audit.jsonl"]) {
       const p = path.join(DATA_DIR, f);
       if (fs.existsSync(p)) {
         const fm = fs.statSync(p).mode & 0o777;
@@ -172,4 +178,4 @@ if (cmd === "doctor") {
   process.exit(allOk ? 0 : 1);
 }
 
-console.log("Usage: node bridge/cli.mts <pair [--ttl 1h|24h|7d] | mcp-token | status | devices <list|grant|revoke ...> | bots <enable|disable> <slug> | doctor>");
+console.log("Usage: node bridge/cli.mts <pair [--ttl 1h|24h|7d] | bot-token <slug> | mcp-secret --rotate | status | devices <list|grant|revoke ...> | bots <enable|disable> <slug> | doctor>");

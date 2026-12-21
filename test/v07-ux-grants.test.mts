@@ -47,11 +47,12 @@ function mcpPost(port: number, urlPath: string, token: string, body: unknown, ex
   });
 }
 
-test("v0.7.0 shared loopback MCP token authenticates any bot slug and rejects traversal slugs", async () => {
+test("v0.7.0 ARGUS-36 derived HMAC bot tokens bind identity cryptographically and resist spoofing", async () => {
   const devices = new DeviceManager();
   const tasks = new TaskManager();
   const bots = new InMemoryBotRegistry();
-  const { token: sharedToken } = bots.rotateSharedToken();
+  const { token: testerToken } = bots.deriveBotToken("tester");
+  const { token: blockedToken } = bots.deriveBotToken("blocked-bot");
   const wsServer = new ExtensionWsServer({ host: "127.0.0.1", port: 0, threebotUrl: "http://127.0.0.1:3780/", devices, tasks });
   const tools = new ToolExecutor({ tasks, wsServer, devices });
   const mcp = new LoopbackMcpServer({ port: 0, bots, tools });
@@ -84,8 +85,8 @@ test("v0.7.0 shared loopback MCP token authenticates any bot slug and rejects tr
   });
 
   try {
-    // 1. Brand-new bot "tester" via ?bot=tester works without bots.json registration.
-    const rTester = await mcpPost(mcpPort, "/mcp?bot=tester", sharedToken, {
+    // 1. Derived token for "tester" authenticates cleanly without bots.json registration.
+    const rTester = await mcpPost(mcpPort, "/mcp", testerToken, {
       jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "mybrowser_status", arguments: {} },
     });
     assert.equal(rTester.status, 200);
@@ -93,26 +94,31 @@ test("v0.7.0 shared loopback MCP token authenticates any bot slug and rejects tr
     assert.equal(parsedTester.device, "online");
     assert.equal(parsedTester.enabledHere, true);
 
-    // 2. X-Threebot-Bot header works too, and blocked-bot is denied.
-    const rBlocked = await mcpPost(mcpPort, "/mcp", sharedToken, {
+    // 2. Spoofing X-Threebot-Bot or ?bot= with blocked-bot's token CANNOT bypass blocklist!
+    const rSpoof = await mcpPost(mcpPort, "/mcp?bot=tester", blockedToken, {
       jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "mybrowser_status", arguments: {} },
-    }, { "x-threebot-bot": "blocked-bot" });
-    assert.equal(rBlocked.status, 200);
-    const parsedBlocked = JSON.parse(rBlocked.data.result.content[0].text);
-    assert.equal(parsedBlocked.enabledHere, false);
+    }, { "x-threebot-bot": "tester" });
+    assert.equal(rSpoof.status, 200);
+    const parsedSpoof = JSON.parse(rSpoof.data.result.content[0].text);
+    assert.equal(parsedSpoof.enabledHere, false, "caller headers/query must never override cryptographically bound slug");
 
-    // 3. Traversal slugs ("..", ".") are rejected with 401.
-    const rBad = await mcpPost(mcpPort, "/mcp?bot=..", sharedToken, {
+    // 3. Tampering with the slug segment in tbb1.<slug>.<mac> is rejected with 401.
+    const tampered = blockedToken.replace("tbb1.blocked-bot.", "tbb1.tester.");
+    const rTamper = await mcpPost(mcpPort, "/mcp", tampered, {
       jsonrpc: "2.0", id: 3, method: "tools/list",
     });
-    assert.equal(rBad.status, 401);
+    assert.equal(rTamper.status, 401);
 
-    // 4. Default slug ("threebot") when neither header nor query param is sent.
-    const rDefault = await mcpPost(mcpPort, "/mcp", sharedToken, {
-      jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "mybrowser_status", arguments: {} },
+    // 4. Invalid/traversal slugs throw at derive time.
+    assert.throws(() => bots.deriveBotToken(".."));
+    assert.throws(() => bots.deriveBotToken("."));
+
+    // 5. Rotating master secret invalidates old derived tokens immediately.
+    bots.rotateMasterSecret();
+    const rAfterRotate = await mcpPost(mcpPort, "/mcp", testerToken, {
+      jsonrpc: "2.0", id: 4, method: "tools/list",
     });
-    assert.equal(rDefault.status, 200);
-    assert.equal(JSON.parse(rDefault.data.result.content[0].text).enabledHere, true);
+    assert.equal(rAfterRotate.status, 401);
   } finally {
     ws2.close();
     await Promise.all([wsServer.close(), mcp.close()]);
@@ -130,7 +136,7 @@ test("v0.7.0 public OSS hygiene: no hardcoded personal Tailscale hostname or per
     "bridge/cli.mts",
     "bridge/core/tools.mts",
   ];
-  const forbidden = [/cristianbdev-hp/i, /tail3c914c/i, /Brave-Lenovo/i, /Cristian's browser/i];
+  const forbidden = [/\.tail[0-9a-f]{5,}\.ts\.net/i, /\/home\/[a-z0-9_-]+\/threebot/i, /Brave-Lenovo/i];
   for (const rel of filesToCheck) {
     const content = fs.readFileSync(path.join(ROOT, rel), "utf8");
     for (const pat of forbidden) {

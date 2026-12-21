@@ -1468,19 +1468,19 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     console.log("CASE 22 PASS always_origin grant + auto-allow + revoke restores 1-to-1 confirm");
   });
 
-  // ---------------------------------------------------------------- Case 23: v0.7.0 allow-all-bots-by-default + optional blocklist
-  await t.test("23. v0.7.0 allow-all-bots-by-default: unconfigured bot works automatically; blocklist denies & unblock restores", async () => {
-    const { token: sharedToken } = bots.rotateSharedToken();
-    const callAsBot = async (slug: string, name: string, args: Record<string, unknown> = {}) => {
-      return await new Promise<any>((resolve, reject) => {
+  // ---------------------------------------------------------------- Case 23: v0.7.0 allow-all-bots-by-default + derived HMAC bot token + ARGUS-36/39 guards
+  await t.test("23. v0.7.0 allow-all-bots-by-default: derived bot token works automatically; spoofing rejected; blocklist denies & unblock restores", async () => {
+    const { token: testerToken } = bots.deriveBotToken("tester");
+    const callWithToken = async (tok: string, name: string, args: Record<string, unknown> = {}, extraHeaders: Record<string, string> = {}) => {
+      return await new Promise<{ status: number; body: any }>((resolve, reject) => {
         const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
         const req = http.request({
-          host: "127.0.0.1", port: mcpPort, path: `/mcp?bot=${encodeURIComponent(slug)}`, method: "POST",
-          headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body), authorization: `Bearer ${sharedToken}` },
+          host: "127.0.0.1", port: mcpPort, path: "/mcp?bot=max", method: "POST",
+          headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body), authorization: `Bearer ${tok}`, ...extraHeaders },
         }, (res) => {
           const chunks: Buffer[] = [];
           res.on("data", (c: Buffer) => chunks.push(c));
-          res.on("end", () => resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")).result));
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) }));
         });
         req.on("error", reject);
         req.write(body);
@@ -1488,19 +1488,26 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
       });
     };
 
-    const st1 = okPayload(await callAsBot("tester", "mybrowser_status"), "tester allowed by default");
-    assert.equal(st1.enabledHere, true);
+    const r1 = await callWithToken(testerToken, "mybrowser_status");
+    assert.equal(r1.status, 200);
+    assert.equal(okPayload(r1.body.result, "tester allowed by default").enabledHere, true);
 
     await evalPanel(`chrome.runtime.sendMessage({type:"disableBot", botSlug:"tester"})`);
     await waitFor("tester blocked on bridge", () => !wsServer.isBotEnabledHere("tester"), 3000);
-    const st2 = okPayload(await callAsBot("tester", "mybrowser_status"), "tester blocked");
-    assert.equal(st2.enabledHere, false);
+    // Even if tester sends X-Threebot-Bot: max + ?bot=max, identity stays "tester" (blocked)!
+    const r2 = await callWithToken(testerToken, "mybrowser_status", {}, { "x-threebot-bot": "max" });
+    assert.equal(r2.status, 200);
+    assert.equal(okPayload(r2.body.result, "tester stays blocked despite spoof header").enabledHere, false);
+
+    // Tampered token (swapping slug to max) is rejected 401.
+    const rTamper = await callWithToken(testerToken.replace("tbb1.tester.", "tbb1.max."), "mybrowser_status");
+    assert.equal(rTamper.status, 401);
 
     await evalPanel(`chrome.runtime.sendMessage({type:"enableBot", botSlug:"tester"})`);
     await waitFor("tester unblocked on bridge", () => wsServer.isBotEnabledHere("tester"), 3000);
-    const st3 = okPayload(await callAsBot("tester", "mybrowser_status"), "tester restored");
-    assert.equal(st3.enabledHere, true);
-    console.log("CASE 23 PASS allow-all-bots-by-default + blocklist + shared MCP token");
+    const r3 = await callWithToken(testerToken, "mybrowser_status");
+    assert.equal(okPayload(r3.body.result, "tester restored").enabledHere, true);
+    console.log("CASE 23 PASS allow-all-bots-by-default + HMAC derived token + anti-spoof");
   });
 
   // ---------------------------------------------------------------- timing summary (p50)

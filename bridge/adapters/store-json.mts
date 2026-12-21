@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -88,13 +89,17 @@ export class JsonFileStore {
     this.atomicWriteJson(path.join(this.dir, "bots.json"), { version: 2, bots });
   }
 
-  loadSharedMcpTokenHash(): string | null {
-    return this.readJson("mcp-token.json", null as string | null, (parsed) =>
-      typeof parsed?.tokenHash === "string" && /^[0-9a-f]{64}$/.test(parsed.tokenHash) ? parsed.tokenHash : null);
+  loadOrCreateMcpMasterSecret(): string {
+    const existing = this.readJson("mcp-secret.json", null as string | null, (parsed) =>
+      typeof parsed?.secret === "string" && /^[0-9a-f]{64}$/.test(parsed.secret) ? parsed.secret : null);
+    if (existing) return existing;
+    const fresh = randomBytes(32).toString("hex");
+    this.saveMcpMasterSecret(fresh);
+    return fresh;
   }
 
-  saveSharedMcpTokenHash(tokenHash: string): void {
-    this.atomicWriteJson(path.join(this.dir, "mcp-token.json"), { version: 1, tokenHash, updatedAt: Date.now() });
+  saveMcpMasterSecret(secret: string): void {
+    this.atomicWriteJson(path.join(this.dir, "mcp-secret.json"), { version: 1, secret, updatedAt: Date.now() });
   }
 
   appendAudit(entry: Omit<AuditEntry, "ts">): void {

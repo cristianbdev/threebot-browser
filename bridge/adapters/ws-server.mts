@@ -407,7 +407,8 @@ export class ExtensionWsServer {
       const nowAllowed = next.allowAll ? !next.blocked.has(slug) : next.enabled.has(slug);
       if (wasAllowed && !nowAllowed) {
         const records = this.opts.tasks.recordsForBot(slug).filter((r) => r.deviceId === deviceId);
-        this.opts.tasks.endAllForBot(slug, "bot_disabled");
+        // ARGUS-37: only end this bot's tasks on the device that blocked it, keeping other devices intact.
+        this.opts.tasks.endAllForBot(slug, "bot_disabled", deviceId);
         for (const rec of records) this.cdpHandlers.onTaskEnded?.(rec.deviceId, rec.taskId, "bot_disabled");
       }
     }

@@ -381,9 +381,11 @@ export class TaskManager {
     return rec;
   }
 
-  endAllForBot(botSlug: string, reason: TaskEndReason = "bot_disabled"): void {
+  endAllForBot(botSlug: string, reason: TaskEndReason = "bot_disabled", deviceId?: string): void {
     for (const rec of this.tasks.values()) {
-      if (rec.botSlug === botSlug && rec.state !== "ended") this.endTask(rec.taskId, reason);
+      if (rec.botSlug === botSlug && rec.state !== "ended" && (!deviceId || rec.deviceId === deviceId)) {
+        this.endTask(rec.taskId, reason);
+      }
     }
   }
 

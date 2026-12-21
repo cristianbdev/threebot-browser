@@ -80,16 +80,16 @@ npm --prefix extension run build
 
 All bots are **allowed by default** in the extension (you can block specific bot slugs in `··· → Bots bloqueados`). The MCP configuration in Threebot is the single control point for which bots get browser tools.
 
-Generate the shared loopback MCP token (only its SHA-256 hash is stored on disk):
+Generate a cryptographically bound per-bot token (no bridge restart or separate allowlist needed; cannot impersonate another bot):
 ```bash
-node bridge/cli.mts mcp-token
+node bridge/cli.mts bot-token <botSlug>
 ```
 
 Configure `mybrowser` in Threebot Settings → MCP Servers:
-- **URL:** `http://127.0.0.1:3792/mcp?bot=<botSlug>` (or `http://127.0.0.1:3792/mcp` with header `X-Threebot-Bot: <botSlug>`)
+- **URL:** `http://127.0.0.1:3792/mcp`
 - **Header:** `Authorization: Bearer <token>`
 
-*(Per-bot isolated tokens remain supported via `node bridge/cli.mts bots enable <botSlug>`.)*
+*(To invalidate all derived `tbb1.*` tokens at once, run `node bridge/cli.mts mcp-secret --rotate`. Legacy per-bot `bots.json` tokens via `node bridge/cli.mts bots enable <botSlug>` also remain supported.)*
 
 ---
 

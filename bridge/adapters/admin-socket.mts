@@ -1,46 +1,67 @@
+import { createHmac, randomBytes } from "node:crypto";
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
-import { generateOpaqueToken, normalizeScopes, parsePairTtl, PAIRING_CODE_TTL_MS, sha256Hex, type DeviceManager } from "../core/devices.mts";
+import { generateOpaqueToken, normalizeScopes, parsePairTtl, PAIRING_CODE_TTL_MS, safeHexEqual, sha256Hex, type DeviceManager } from "../core/devices.mts";
 import { deviceScopesOf } from "../core/devices.mts";
 import type { BotTokenRecord, JsonFileStore } from "./store-json.mts";
 import type { TaskManager } from "../core/tasks.mts";
 import type { ExtensionWsServer } from "./ws-server.mts";
 import { PROTOCOL_VERSION } from "../../shared/browser-protocol.mts";
 
+const STRICT_BOT_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const DERIVED_TOKEN_RE = /^tbb1\.([a-z0-9][a-z0-9._-]{0,63})\.([0-9a-f]{64})$/i;
+
+function hmacBotToken(secret: string, botSlug: string): string {
+  return createHmac("sha256", secret).update(`threebot-mcp-v1:${botSlug}`).digest("hex");
+}
+
 export interface BotRegistry {
   list(): BotTokenRecord[];
   enable(botSlug: string): { botSlug: string; token: string };
   disable(botSlug: string): boolean;
-  getSharedTokenHash?(): string | null;
-  rotateSharedToken?(): { token: string; tokenHash: string };
+  deriveBotToken?(botSlug: string): { botSlug: string; token: string };
+  verifyDerivedBotToken?(token: string): string | null;
+  rotateMasterSecret?(): void;
 }
 
 export class InMemoryBotRegistry implements BotRegistry {
   private bots = new Map<string, BotTokenRecord>();
-  private sharedTokenHash: string | null = null;
+  private masterSecret: string;
   private onChange?: (bots: BotTokenRecord[]) => void;
-  private onSharedChange?: (hash: string) => void;
+  private onSecretChange?: (secret: string) => void;
   constructor(
     initial: BotTokenRecord[] = [],
     onChange?: (bots: BotTokenRecord[]) => void,
-    initialSharedHash: string | null = null,
-    onSharedChange?: (hash: string) => void,
+    initialMasterSecret?: string | null,
+    onSecretChange?: (secret: string) => void,
   ) {
     this.onChange = onChange;
-    this.sharedTokenHash = initialSharedHash;
-    this.onSharedChange = onSharedChange;
+    this.masterSecret = (initialMasterSecret && /^[0-9a-f]{64}$/.test(initialMasterSecret))
+      ? initialMasterSecret
+      : randomBytes(32).toString("hex");
+    this.onSecretChange = onSecretChange;
     for (const b of initial) this.bots.set(b.botSlug, { ...b });
   }
-  getSharedTokenHash(): string | null {
-    return this.sharedTokenHash;
+  deriveBotToken(botSlug: string): { botSlug: string; token: string } {
+    if (!STRICT_BOT_SLUG_RE.test(botSlug) || botSlug === "." || botSlug === "..") {
+      throw new Error("invalid botSlug");
+    }
+    const mac = hmacBotToken(this.masterSecret, botSlug);
+    return { botSlug, token: `tbb1.${botSlug}.${mac}` };
   }
-  rotateSharedToken(): { token: string; tokenHash: string } {
-    const token = generateOpaqueToken();
-    const tokenHash = sha256Hex(token);
-    this.sharedTokenHash = tokenHash;
-    this.onSharedChange?.(tokenHash);
-    return { token, tokenHash };
+  verifyDerivedBotToken(token: string): string | null {
+    const m = DERIVED_TOKEN_RE.exec(token);
+    if (!m) return null;
+    const slug = m[1]!;
+    const mac = m[2]!.toLowerCase();
+    if (slug === "." || slug === "..") return null;
+    const expected = hmacBotToken(this.masterSecret, slug);
+    return safeHexEqual(expected, mac) ? slug : null;
+  }
+  rotateMasterSecret(): void {
+    this.masterSecret = randomBytes(32).toString("hex");
+    this.onSecretChange?.(this.masterSecret);
   }
   list(): BotTokenRecord[] {
     return [...this.bots.values()].map((b) => ({ ...b }));
@@ -215,14 +236,31 @@ export class AdminSocketServer {
       return;
     }
 
-    if (route === "POST /mcp-token/rotate") {
-      if (!this.opts.bots.rotateSharedToken) {
-        this.sendJson(res, 501, { error: "shared token unsupported" });
+    if (route === "POST /bots/token") {
+      if (!this.opts.bots.deriveBotToken) {
+        this.sendJson(res, 501, { error: "derived tokens unsupported" });
         return;
       }
-      const issued = this.opts.bots.rotateSharedToken();
-      this.opts.store?.appendAudit({ event: "mcp.shared_token_rotated", outcome: "ok" });
-      this.sendJson(res, 200, { ok: true, token: issued.token });
+      const body = (await this.readJson(req)) ?? {};
+      const botSlug = typeof body.botSlug === "string" ? body.botSlug.trim() : "";
+      if (!botSlug || !STRICT_BOT_SLUG_RE.test(botSlug) || botSlug === "." || botSlug === "..") {
+        this.sendJson(res, 400, { error: "invalid botSlug" });
+        return;
+      }
+      const derived = this.opts.bots.deriveBotToken(botSlug);
+      this.opts.store?.appendAudit({ event: "bots.token_derived", botSlug, outcome: "ok" });
+      this.sendJson(res, 200, derived);
+      return;
+    }
+
+    if (route === "POST /mcp-secret/rotate") {
+      if (!this.opts.bots.rotateMasterSecret) {
+        this.sendJson(res, 501, { error: "master secret unsupported" });
+        return;
+      }
+      this.opts.bots.rotateMasterSecret();
+      this.opts.store?.appendAudit({ event: "mcp.master_secret_rotated", outcome: "ok" });
+      this.sendJson(res, 200, { ok: true });
       return;
     }
 

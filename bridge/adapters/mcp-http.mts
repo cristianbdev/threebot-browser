@@ -106,22 +106,13 @@ export class LoopbackMcpServer {
     if (!auth || !auth.startsWith("Bearer ")) return null;
     const token = auth.slice("Bearer ".length).trim();
     if (!token) return null;
-    const hash = sha256Hex(token);
     const rec: BotRegistry = this.opts.bots;
+    // ARGUS-36: identity is ALWAYS cryptographically bound to the token itself (never caller headers/query).
+    const derivedSlug = rec.verifyDerivedBotToken?.(token);
+    if (derivedSlug) return derivedSlug;
+    const hash = sha256Hex(token);
     const found = rec.list().find((b) => safeHexEqual(b.tokenHash, hash));
-    if (found) return found.botSlug;
-    // v0.7.0: shared loopback MCP token so any bot configured with the mybrowser MCP works
-    // without separate bridge-side registration. Bot slug comes from X-Threebot-Bot or ?bot=.
-    const sharedHash = rec.getSharedTokenHash?.();
-    if (sharedHash && safeHexEqual(sharedHash, hash)) {
-      const url = new URL(req.url ?? "/mcp", "http://127.0.0.1");
-      const rawSlug = String(req.headers["x-threebot-bot"] ?? url.searchParams.get("bot") ?? "threebot").trim();
-      if (!rawSlug || rawSlug === "." || rawSlug === ".." || !/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(rawSlug)) {
-        return null;
-      }
-      return rawSlug;
-    }
-    return null;
+    return found?.botSlug ?? null;
   }
 
   private async handleMcp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {

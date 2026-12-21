@@ -24,8 +24,8 @@ const tasks = new TaskManager();
 const bots = new InMemoryBotRegistry(
   store.loadBots(),
   (list) => store.saveBots(list),
-  store.loadSharedMcpTokenHash(),
-  (hash) => store.saveSharedMcpTokenHash(hash),
+  store.loadOrCreateMcpMasterSecret(),
+  (secret) => store.saveMcpMasterSecret(secret),
 );
 const mcpSeenAt = new Map<string, number>();
 

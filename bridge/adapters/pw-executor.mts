@@ -585,8 +585,10 @@ export class PwExecutor implements BrowserHands {
   private async revealTarget(gated: GatedTask, tabId: number, loc: Locator, label: string, kind: string): Promise<void> {
     try {
       await loc.evaluate((el: Element) => {
-        const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
-        if (typeof (el as HTMLElement).scrollIntoView === "function") {
+        const r = el.getBoundingClientRect();
+        const inView = r.width > 0 && r.height > 0 && r.top >= 56 && r.bottom <= window.innerHeight - 16 && r.left >= 0 && r.right <= window.innerWidth;
+        if (!inView && typeof (el as HTMLElement).scrollIntoView === "function") {
+          const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
           (el as HTMLElement).scrollIntoView({ behavior: reduced ? "instant" : "smooth", block: "center", inline: "nearest" });
         }
       }, { timeout: 600 });
