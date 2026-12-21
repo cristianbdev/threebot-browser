@@ -1522,12 +1522,215 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     console.log("CASE 23 PASS allow-all-bots-by-default + HMAC derived token + anti-spoof");
   });
 
-  // ---------------------------------------------------------------- Case 24: v0.8.0 tbsetup1 loopback + automatic Embed v3 approval
+  // ---------------------------------------------------------------- 23b. v0.9.0 permission modal (Iris §4)
+  await t.test("23b. v0.9.0 permission modal: neutral card, details escapes, initial focus Denegar, inert background, Escape denies, options step without preselection", async () => {
+    const { task } = await openOwnTask("/page1.html?modal=1");
+    t.after(async () => { try { await closeTask(task); } catch { /* ignore */ } });
+    const expression = `/* \u202E */ 1 + 1`;
+    const firstEval = callTool("mybrowser_evaluate", { task, expression });
+    const modal = await waitFor("permission modal visible", async () => {
+      return await evalPanel(`(() => {
+        const dialog = document.querySelector(".tb-confirm");
+        if (!dialog) return null;
+        const buttons = [...dialog.querySelectorAll("button")].map((b) => b.textContent?.trim() || "");
+        const frame = document.querySelector(".tb-frame-wrap");
+        return {
+          role: dialog.getAttribute("role"),
+          modal: dialog.getAttribute("aria-modal"),
+          summary: dialog.querySelector(".tb-confirm-summary")?.textContent || "",
+          buttons,
+          focus: document.activeElement?.textContent?.trim() || "",
+          backgroundInert: frame?.inert === true,
+          backdrop: Boolean(document.querySelector(".tb-confirm-backdrop")),
+        };
+      })()`);
+    }, 5000);
+    assert.equal(modal.role, "alertdialog");
+    assert.equal(modal.modal, "true");
+    assert.equal(modal.backdrop, true);
+    assert.match(modal.summary, /max/i);
+    assert.match(modal.summary, /ejecutar script/);
+    assert.match(modal.summary, /127\.0\.0\.1/);
+    assert.ok(modal.buttons.includes("Denegar"), JSON.stringify(modal.buttons));
+    assert.ok(modal.buttons.includes("Permitir esta vez"));
+    assert.ok(modal.buttons.some((b: string) => b.includes("Ver detalles")), JSON.stringify(modal.buttons));
+    assert.ok(modal.buttons.some((b: string) => b.includes("Más opciones de permiso")), JSON.stringify(modal.buttons));
+    assert.equal(modal.focus, "Denegar", "initial focus must be on Denegar");
+    assert.equal(modal.backgroundInert, true, "background must be inert while modal is active");
+
+    // Details disclosure escapes bidi/control chars and scrolls in a pre block.
+    await evalPanel(`([...document.querySelectorAll(".tb-confirm button")].find((b) => b.textContent?.includes("Ver detalles")))?.click()`);
+    const detail = await waitFor("detail disclosure", async () => {
+      return await evalPanel(`(() => {
+        const pre = document.querySelector(".tb-confirm-detail");
+        return pre ? { text: pre.textContent || "", expanded: pre.previousElementSibling?.getAttribute("aria-expanded") } : null;
+      })()`);
+    }, 2000);
+    assert.equal(detail.text.includes("\\u202e"), true, `control char must be escaped: ${detail.text}`);
+    assert.equal(detail.expanded, "true");
+
+    // More options -> "Permitir siempre…" step: no scope preselected, confirm disabled.
+    await evalPanel(`([...document.querySelectorAll(".tb-confirm button")].find((b) => b.textContent?.includes("Más opciones de permiso")))?.click()`);
+    await waitFor("more options shown", async () => evalPanel(`document.querySelector(".tb-confirm")?.innerText.includes("Permitir durante esta tarea")`));
+    const optionText = await evalPanel(`document.querySelector(".tb-confirm")?.innerText || ""`);
+    assert.match(optionText, /Hasta que termine esta tarea/);
+    await evalPanel(`([...document.querySelectorAll(".tb-confirm button")].find((b) => b.textContent?.trim() === "Permitir siempre…"))?.click()`);
+    const alwaysStep = await waitFor("always scope step", async () => {
+      return await evalPanel(`(() => {
+        const step = document.querySelector(".tb-confirm .tb-always-step");
+        if (!step) return null;
+        const radios = [...step.querySelectorAll('input[type="radio"]')];
+        const confirm = [...step.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Confirmar permiso");
+        return {
+          text: step.innerText,
+          radios: radios.length,
+          checked: radios.filter((r) => r.checked).length,
+          confirmDisabled: Boolean(confirm?.disabled),
+          labels: radios.map((r) => r.parentElement?.textContent?.trim() || ""),
+        };
+      })()`);
+    }, 2000);
+    assert.match(alwaysStep.text, /Permitir siempre a max/);
+    assert.match(alwaysStep.text, /Excepto sitios sensibles/);
+    assert.equal(alwaysStep.radios, 2);
+    assert.equal(alwaysStep.checked, 0, "no scope may be preselected");
+    assert.equal(alwaysStep.confirmDisabled, true, "Confirmar permiso disabled until choosing scope");
+    assert.ok(alwaysStep.labels.some((l: string) => l.startsWith("Solo en http://127.0.0.1:")));
+    await evalPanel(`document.querySelector('.tb-confirm .tb-always-step input[type="radio"]')?.click()`);
+    await waitFor("confirm enabled after choosing scope", async () => evalPanel(`!document.querySelector(".tb-confirm .tb-always-step button:last-child")?.disabled`));
+    // Volver keeps the request pending and returns to the summary step.
+    await evalPanel(`([...document.querySelectorAll(".tb-confirm button")].find((b) => b.textContent?.trim() === "Volver"))?.click()`);
+    await waitFor("back to summary step", async () => evalPanel(`Boolean(document.querySelector(".tb-confirm") && !document.querySelector(".tb-always-step"))`));
+    // Task-scoped permission grants immediately; evaluation completes.
+    await evalPanel(`([...document.querySelectorAll(".tb-confirm button")].find((b) => b.textContent?.includes("Más opciones de permiso")))?.click()`);
+    await waitFor("more options shown again", async () => evalPanel(`document.querySelector(".tb-confirm")?.innerText.includes("Permitir durante esta tarea")`));
+    await evalPanel(`([...document.querySelectorAll(".tb-confirm button")].find((b) => b.textContent?.trim() === "Permitir durante esta tarea"))?.click()`);
+    const evalRes = okPayload(await firstEval, "task-scoped evaluate");
+    assert.equal(evalRes.value, 2);
+    await waitFor("modal closed after response", async () => evalPanel(`!document.querySelector(".tb-confirm")`));
+
+    // Escape denies a fresh confirmation (fail closed) and returns focus/inert state.
+    // Use a fresh task because the task-scoped grant allows evaluate in the first one.
+    const { task: escapeTask } = await openOwnTask("/page1.html?modal=2");
+    t.after(async () => { try { await closeTask(escapeTask); } catch { /* ignore */ } });
+    const secondEval = callTool("mybrowser_evaluate", { task: escapeTask, expression: "2 + 2" });
+    await waitFor("permission modal visible again", async () => evalPanel(`Boolean(document.querySelector(".tb-confirm"))`), 5000);
+    await evalPanel(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`);
+    assert.equal(errPayload(await secondEval, "escape denied eval").code, "confirmation_denied");
+    await waitFor("modal closed after escape", async () => evalPanel(`!document.querySelector(".tb-confirm") && document.querySelector(".tb-frame-wrap")?.inert !== true`), 3000);
+    await closeTask(task);
+    await closeTask(escapeTask);
+    console.log("23b PASS permission modal (focus/inert/details/options/Escape)");
+  });
+
+  // ---------------------------------------------------------------- T-26: v0.9.0 overlay CSS + settle in real Chromium
+  await t.test("T-26 Chromium E2E overlay: hidden REC/done computed display none and pill returns to Compartida con in < 1 s after snapshot", async () => {
+    const sharedTabId = await evalPanel(`(async () => {
+      const tab = await chrome.tabs.create({ url: ${JSON.stringify(`${fixture.origin}/forms.html?overlay26=1`)}, active: true });
+      for (let i = 0; i < 60; i++) {
+        const cur = await chrome.tabs.get(tab.id);
+        if (cur.status === "complete") break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return tab.id;
+    })()`);
+    const shareRes = await evalPanel(`chrome.runtime.sendMessage({
+      type: "shareTab",
+      gesture: true,
+      bot: "max",
+      tabId: ${JSON.stringify(sharedTabId)},
+      expectedOrigin: ${JSON.stringify(fixture.origin)},
+      clientMessageId: "e2e-shared-26",
+    })`);
+    assert.equal(shareRes?.ok, true, `shared shareTab failed: ${JSON.stringify(shareRes)}`);
+    const sharedTaskId = String(shareRes.taskId);
+    await waitFor("bridge registered shared task 26", () => (tasks.get(sharedTaskId) ? true : null), 3000);
+
+    const target = await waitFor("overlay page target", async () => {
+      const targets = await cdp!.targets();
+      return targets.find((x) => x.type === "page" && String(x.url || "").includes("forms.html?overlay26=1")) ?? null;
+    }, 5000);
+    const pageSession = await cdp!.attach(target.targetId);
+    t.after(async () => {
+      try { await cdp!.send("Target.detachFromTarget", { sessionId: pageSession }); } catch { /* ignore */ }
+    });
+    const inspectOverlay = async () => {
+      const doc = await cdp!.send("DOM.getDocument", { depth: -1, pierce: true }, pageSession);
+      const flatten = (n: any, out: any[] = []) => {
+        if (!n) return out;
+        out.push(n);
+        for (const c of n.children || []) flatten(c, out);
+        for (const sr of n.shadowRoots || []) flatten(sr, out);
+        if (n.contentDocument) flatten(n.contentDocument, out);
+        return out;
+      };
+      const attrs = (n: any) => {
+        const a = n?.attributes || [];
+        const o: Record<string, string> = {};
+        for (let i = 0; i + 1 < a.length; i += 2) o[a[i]] = a[i + 1];
+        return o;
+      };
+      const host = flatten(doc.root).find((n) => attrs(n)["data-threebot-overlay"] === "1");
+      if (!host) return null;
+      const shadowRoot = (host.shadowRoots || [])[0];
+      if (!shadowRoot) return null;
+      const srNodes = flatten(shadowRoot);
+      const byClass = (cls: string) => srNodes.find((n) => (attrs(n).class || "").split(/\s+/).includes(cls)) || null;
+      const call = async (node: any, body: string) => {
+        if (!node) return null;
+        const resolved = await cdp!.send("DOM.resolveNode", { nodeId: node.nodeId }, pageSession);
+        const res = await cdp!.send("Runtime.callFunctionOn", {
+          objectId: resolved.object.objectId,
+          functionDeclaration: `function() { ${body} }`,
+          returnByValue: true,
+        }, pageSession);
+        return res.result?.value;
+      };
+      const rec = await call(byClass("tb-rec"), `return { hidden: this.hidden, display: getComputedStyle(this).display };`);
+      const done = await call(byClass("tb-btn-done"), `return { hidden: this.hidden, display: getComputedStyle(this).display };`);
+      const text = await call(byClass("tb-shell"), `return this.innerText;`);
+      return { rec, done, text: String(text || "") };
+    };
+
+    try {
+      // First snapshot attaches the shared tab and mounts the overlay; let it settle to idle.
+      await snapshot(sharedTaskId);
+      const idle = await waitFor("overlay standby pill", async () => {
+        const info = await inspectOverlay();
+        return info && /Compartida con/i.test(info.text) ? info : null;
+      }, 5000, 50);
+      assert.equal(idle.rec?.hidden, true, ".tb-rec must be hidden at rest");
+      assert.equal(idle.rec?.display, "none", "author display:inline-flex must not override [hidden]");
+      assert.equal(idle.done?.hidden, true, ".tb-btn-done must be hidden at rest");
+      assert.equal(idle.done?.display, "none", "author display:inline-flex must not override [hidden]");
+
+      // Trigger a snapshot through the real bridge; the SW enters acting and settles back
+      // to standby within SETTLE_MS (< 1 s) after the snapshot returns.
+      const snap = await timed("mybrowser_snapshot", () => callTool("mybrowser_snapshot", { task: sharedTaskId }));
+      const snapPayload = okPayload(snap, "T-26 snapshot");
+      assert.match(snapPayload.ariaTree, /Forms/);
+      const returnedAt = Date.now();
+      const back = await waitFor("overlay back to Compartida con", async () => {
+        const info = await inspectOverlay();
+        return info && /Compartida con/i.test(info.text) ? info : null;
+      }, 1000, 25);
+      const elapsed = Date.now() - returnedAt;
+      assert.ok(elapsed < 1000, `overlay returned to standby in ${elapsed}ms`);
+      assert.equal(back.rec?.display, "none");
+      assert.equal(back.done?.display, "none");
+      console.log(`T-26 PASS overlay hidden computed display none + standby in ${elapsed}ms`);
+    } finally {
+      try { await closeTask(sharedTaskId); } catch { /* ignore */ }
+      await evalPanel(`chrome.tabs.remove(${JSON.stringify(sharedTabId)}).catch(() => {})`).catch(() => {});
+    }
+  });
+
+  // ---------------------------------------------------------------- Case 24: v0.9.0 single code-first onboarding + automatic Embed v3 approval
   let v08WsServer: ExtensionWsServer | null = null;
   let v08MockServer: http.Server | null = null;
   let v08Origin = "";
   let v08AuditPath = "";
-  await t.test("24. v0.8.0 tbsetup1 loopback: clean wizard, confirmation preview, bridge-first pair, automatic Embed v3 approval, MCP strip", async () => {
+  await t.test("24. v0.9.0 single code-first onboarding: clean screen, help + manual advanced, bridge-first pair, automatic Embed v3 approval, MCP strip", async () => {
     const APPROVAL_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>Threebot Approval</title></head><body>
       <h1>Autorizar navegador</h1>
       <p>Código: <strong id="code"></strong></p>
@@ -1590,7 +1793,7 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       if (url.pathname === "/api/health") {
         res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-        res.end(JSON.stringify({ ok: true, version: "0.8.0-e2e" }));
+        res.end(JSON.stringify({ ok: true, version: "0.9.0-e2e" }));
         return;
       }
       if (url.pathname === "/api/browser-devices/self") {
@@ -1610,7 +1813,7 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     const mockPort = (v08MockServer.address() as any).port;
     v08Origin = `http://127.0.0.1:${mockPort}`;
 
-    const v08Dir = path.join(tmpDir, "v08-bridge");
+    const v08Dir = path.join(tmpDir, "v09-bridge");
     const v08Store = new JsonFileStore(v08Dir);
     v08AuditPath = path.join(v08Dir, "audit.jsonl");
     const v08Devices = new DeviceManager({ onChange: () => v08Store.saveDevices(v08Devices.listDevices()) });
@@ -1635,48 +1838,57 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
       exp: Math.floor(Date.now() / 1000) + 3600,
     });
 
-    // If an earlier pairing left the panel on the bridge-only completion screen, return to the wizard.
+    // Return to the single code-first onboarding via the connected-no-embed "Conectar otro servidor" link if needed.
     await evalPanel(`(() => {
-      const b = [...document.querySelectorAll(".tb-onboarding button")].find((x) => x.textContent?.trim() === "Conectar otro servidor");
+      const b = [...document.querySelectorAll(".tb-root button")].find((x) => x.textContent?.trim() === "Conectar otro servidor");
       if (b) { b.click(); return true; }
       return false;
     })()`);
-    const welcome = await waitFor("onboarding welcome", async () => {
+    const welcome = await waitFor("single onboarding welcome", async () => {
       const info = await evalPanel(`(() => {
         const root = document.querySelector(".tb-root");
+        const text = root?.innerText || "";
         return {
-          text: root?.innerText || "",
-          stripIcon: Boolean(document.querySelector(".tb-strip .tb-strip-static .tb-icon, .tb-strip .tb-strip-toggle .tb-icon, .tb-strip.tb-tone-warning")),
+          text,
+          onboarding: Boolean(document.querySelector(".tb-onboarding")),
+          codeInput: Boolean(document.querySelector('input[placeholder="tbsetup1.…"]')),
+          oldWizard: text.includes("¿Dónde usas Threebot?") || text.includes("Paso 1 de 2"),
           dots: [...document.querySelectorAll("button")].some((b) => b.textContent?.trim() === "···"),
         };
       })()`);
-      return info.text.includes("¿Dónde usas Threebot?") ? info : null;
-    }, 8000);
-    assert.equal(welcome.stripIcon, false, "onboarding hides the red warning triangle");
+      return info.text.includes("Conecta tu navegador") && info.onboarding ? info : null;
+    }, 10_000);
+    assert.equal(welcome.oldWizard, false, "old multi-step wizard views must be gone");
+    assert.equal(welcome.codeInput, true, "single code field must be present");
     assert.equal(welcome.dots, false);
-    assert.match(welcome.text, /Paso 1 de 2/);
-    assert.match(welcome.text, /En este computador/);
-    assert.match(welcome.text, /En otro servidor/);
-    assert.match(welcome.text, /Ya tengo un código de conexión/);
+    assert.match(welcome.text, /Código de conexión/);
+    assert.match(welcome.text, /¿Dónde obtengo el código\?/);
+    assert.match(welcome.text, /Configuración manual \(avanzado\)/);
     assert.equal(/Autoriza este navegador arriba/.test(welcome.text), false, "bottom repetition hidden during onboarding");
 
-    // Unified code flow: Paso 2 de 2 with empty-call-to-action disabled + explanation.
-    await evalPanel(`([...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Ya tengo un código de conexión"))?.click()`);
-    await waitFor("code step", async () => (await evalPanel(`document.querySelector(".tb-onboarding")?.innerText || ""`)).includes("Activa el control del navegador"));
-    const stepInfo = await evalPanel(`(() => ({
-      text: document.querySelector(".tb-onboarding")?.innerText || "",
-      disabled: document.querySelector(".tb-onboarding button.tb-btn-primary")?.disabled,
-      textarea: Boolean(document.querySelector('textarea[placeholder="Pega aquí el código completo"]')),
-    }))()`);
-    assert.match(stepInfo.text, /Paso 2 de 2/);
-    assert.equal(stepInfo.disabled, true, "empty code keeps Activar control inactive with visible explanation");
-    assert.match(stepInfo.text, /Pega aquí el código completo para activar el control/);
-    assert.equal(stepInfo.textarea, true);
+    // Help disclosure has the exact npm run pair command and copy button.
+    await evalPanel(`([...document.querySelectorAll(".tb-onboarding button")].find((b) => b.textContent?.trim() === "¿Dónde obtengo el código?"))?.click()`);
+    const help = await waitFor("help with npm run pair", async () => {
+      const info = await evalPanel(`(() => {
+        const el = document.querySelector("#tb-no-code");
+        return el ? { text: el.innerText, cmd: el.querySelector(".tb-command")?.textContent } : null;
+      })()`);
+      return info && info.text.includes("En la carpeta de Threebot Browser") ? info : null;
+    }, 3000);
+    assert.equal(help.cmd, "npm run pair");
+    assert.match(help.text, /tbsetup1/);
+
+    // Manual advanced is the only place with the WSS field, collapsed by default.
+    const wssBefore = await evalPanel(`Boolean(document.querySelector('input[placeholder="wss://tuservidor.ts.net:10007/ws"]'))`);
+    assert.equal(wssBefore, false, "WSS field hidden until Configuración manual (avanzado) is opened");
+    await evalPanel(`([...document.querySelectorAll(".tb-onboarding button")].find((b) => b.textContent?.trim() === "Configuración manual (avanzado)"))?.click()`);
+    await waitFor("manual advanced WSS field", async () => evalPanel(`Boolean(document.querySelector('input[placeholder="wss://tuservidor.ts.net:10007/ws"]'))`), 2000);
+    await evalPanel(`([...document.querySelectorAll(".tb-onboarding button")].find((b) => b.textContent?.trim() === "Configuración manual (avanzado)"))?.click()`);
 
     // Paste tbsetup1: confirmation preview shows Threebot + bridge hosts.
     await evalPanel(`(() => {
-      const el = document.querySelector('textarea[placeholder="Pega aquí el código completo"]');
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      const el = document.querySelector('input[placeholder="tbsetup1.…"]');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
       setter.call(el, ${JSON.stringify(setupCode)});
       el.dispatchEvent(new Event("input", { bubbles: true }));
       return true;
@@ -1694,18 +1906,21 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     assert.ok(preview.text.includes(`127.0.0.1:${v08WsPort}`), preview.text);
     assert.equal(/Aviso: estos hosts/.test(preview.text), false, "same loopback host is familiar");
 
-    // Activate: loopback skips host permission, connects the bridge FIRST, then auto-opens Embed v3 approval.
-    await evalPanelGesture(`([...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Activar control"))?.click()`);
-    await waitFor("v08 bridge paired", () => v08Devices.listDevices().filter((d) => !d.revokedAt).length === 1, 8000);
+    // Conectar: loopback skips host permission, connects the bridge FIRST, then auto-opens Embed v3 approval.
+    await evalPanelGesture(`([...document.querySelectorAll(".tb-onboarding button")].find((b) => b.textContent?.trim() === "Conectar"))?.click()`);
+    await waitFor("v09 bridge paired", () => v08Devices.listDevices().filter((d) => !d.revokedAt).length === 1, 8000);
     await waitFor("approval tab opened automatically", async () => {
       const targets = await cdp!.targets();
       return targets.find((x) => x.type === "page" && String(x.url || "").startsWith(`${v08Origin}/?pair-browser=1`)) ?? null;
     }, 8000);
     const swAfterApproval = await waitFor("threebot embedded paired", async () => {
       const s = await swState();
-      return s?.paired && s?.threebotPaired && s?.wsState === "connected" && s?.deviceId === v08Devices.listDevices()[0]?.deviceId ? s : null;
+      return s?.paired && s?.threebotPaired && s?.threebotApproval?.status === "approved" && s?.wsState === "connected" && s?.deviceId === v08Devices.listDevices()[0]?.deviceId ? s : null;
     }, 15000);
     assert.equal(swAfterApproval.threebotUrl, `${v08Origin}/`);
+    assert.equal(swAfterApproval.embedMode, "present");
+    assert.equal(swAfterApproval.setupComplete, true);
+    assert.equal(JSON.stringify(swAfterApproval.threebotApproval).includes("nonce"), false);
     assert.ok(swAfterApproval.welcomeFeatures.includes("bot.mcpConfig"));
     assert.ok(swAfterApproval.welcomeFeatures.includes("pair.expectedThreebot"));
 
@@ -1719,14 +1934,14 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     }, 15000);
     assert.equal(strip.hasOnboarding, false);
     assert.equal(strip.hasIframe, true);
-    assert.match(strip.text, /Navegador conectado · Tester aún no está configurado/);
+    assert.match(strip.text, /Tester aún no tiene el navegador activado/);
     const storedNoSecret = await evalPanel(`Promise.all([chrome.storage.local.get(null), chrome.storage.session.get(null)]).then(([l, s]) => JSON.stringify({ l, s }))`);
     assert.equal(String(storedNoSecret).includes("tbb1."), false);
-    console.log("CASE 24 PASS v0.8.0 tbsetup1 loopback + automatic Embed v3 approval + MCP strip");
+    console.log("CASE 24 PASS v0.9.0 single onboarding + bridge-first pair + automatic Embed v3 approval + MCP strip");
   });
 
-  // ---------------------------------------------------------------- Case 25: v0.8.0 bot.mcpConfig guide card + guards
-  await t.test("25. v0.8.0 bot.mcpConfig card: explicit gesture, 4 fields + masked secret, copy, check, no persistence, iframe isolation", async () => {
+  // ---------------------------------------------------------------- Case 25: v0.9.0 compact bot.mcpConfig guide card + non-destructive lifecycle
+  await t.test("25. v0.9.0 bot.mcpConfig compact card: explicit gesture, 4+1 fields, masked secret, copy, height budget, neutral visibility re-mask, no persistence, iframe isolation", async () => {
     const auditCount = () => {
       if (!v08AuditPath || !fs.existsSync(v08AuditPath)) return 0;
       return fs.readFileSync(v08AuditPath, "utf8").split("\n").filter((l) => l.includes('"event":"bots.token_disclosed"')).length;
@@ -1742,30 +1957,29 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     })()`);
 
     await evalPanelGesture(`([...document.querySelectorAll(".tb-strip button")].find((b) => b.textContent?.trim() === "Activar en Tester"))?.click()`);
-    const cardReady = await waitFor("MCP card with data", async () => {
+    const cardReady = await waitFor("compact MCP card with data", async () => {
       return await evalPanel(`(() => {
         const card = document.querySelector("#tb-mcp-guide");
         if (!card) return null;
         const text = card.innerText;
-        return text.includes("Copiar valor secreto") ? {
+        if (!text.includes("Bearer ••••••••")) return null;
+        return {
           text,
           title: card.querySelector(".tb-mcp-title")?.textContent || "",
-          buttons: [...card.querySelectorAll("button")].map((b) => b.textContent?.trim()),
-        } : null;
+          rowLabels: [...card.querySelectorAll('[role="rowheader"]')].map((e) => e.textContent?.trim()),
+          ariaLabels: [...card.querySelectorAll("button")].map((b) => b.getAttribute("aria-label") || ""),
+          height: card.getBoundingClientRect().height,
+        };
       })()`);
     }, 10000);
-    assert.equal(cardReady.title, "Activar navegador en Tester");
-    assert.match(cardReady.text, /Name \(Nombre\)/);
+    assert.equal(cardReady.title, "Configurar navegador para Tester");
+    assert.deepEqual(cardReady.rowLabels, ["Etiqueta", "Tipo", "Dirección", "Encabezado", "Valor"]);
     assert.match(cardReady.text, /mybrowser/);
-    assert.match(cardReady.text, /Server type \(Tipo\)/);
-    assert.match(cardReady.text, /URL/);
-    assert.match(cardReady.text, /http:\/\/127\.0\.0\.1:3792\/mcp/);
-    assert.match(cardReady.text, /Headers → Add header → Header name/);
     assert.match(cardReady.text, /Authorization/);
-    assert.match(cardReady.text, /Value \(Valor\)/);
+    assert.match(cardReady.text, /http:\/\/127\.0\.0\.1:3792\/mcp/);
     assert.match(cardReady.text, /Bearer ••••••••/);
-    for (const name of ["Copiar nombre", "Copiar URL", "Copiar nombre del encabezado", "Copiar valor secreto", "Mostrar", "Cerrar guía", "Ya lo agregué, comprobar"]) {
-      assert.ok(cardReady.buttons.includes(name), `missing button ${name}: ${JSON.stringify(cardReady.buttons)}`);
+    for (const name of ["Copiar etiqueta", "Copiar tipo", "Copiar URL", "Copiar nombre del encabezado", "Mostrar valor", "Copiar valor secreto", "Cerrar guía", "Ya lo agregué, comprobar"]) {
+      assert.ok(cardReady.ariaLabels.includes(name), `missing button aria-label ${name}: ${JSON.stringify(cardReady.ariaLabels)}`);
     }
     assert.equal(cardReady.text.includes("tbb1."), false, "masked secret must not appear in visible text");
     const panelHtml = await evalPanel(`document.documentElement.outerHTML`);
@@ -1775,27 +1989,30 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     assert.equal(audit.includes("tbb1."), false, "audit must not contain tbb1.");
     assert.equal(/[0-9a-f]{64}/.test(audit), false, "audit must not contain 64 hex");
 
-    // Copy URL / copy secret independently with Copiado ✓ feedback and distinct accessible names.
-    await evalPanel(`(() => { window.__copied = null; [...document.querySelectorAll("#tb-mcp-guide button")].find((b) => b.textContent?.trim() === "Copiar URL")?.click(); return true; })()`);
-    await waitFor("URL copied", async () => (await evalPanel(`window.__copied`)) === "http://127.0.0.1:3792/mcp");
-    assert.equal(await evalPanel(`[...document.querySelectorAll("#tb-mcp-guide button")].some((b) => b.textContent?.trim() === "Copiado ✓")`), true);
-    assert.match(String(await evalPanel(`document.querySelector("#tb-mcp-guide [role='status'][aria-live='polite']")?.textContent || ""`)), /Copiado ✓/);
+    // Iris §3 budget: <=300px tall at 390x844, leaving >=55% free.
+    await cdp!.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: false }, panelSession);
+    const compactHeight = await evalPanel(`document.querySelector("#tb-mcp-guide")?.getBoundingClientRect().height || 0`);
+    await cdp!.send("Emulation.clearDeviceMetricsOverride", {}, panelSession);
+    assert.ok(compactHeight > 0 && compactHeight <= 300, `compact MCP guide height must be <=300px, got ${compactHeight}px`);
 
-    await evalPanel(`(() => { window.__copied = null; [...document.querySelectorAll("#tb-mcp-guide button")].find((b) => b.textContent?.trim() === "Copiar valor secreto")?.click(); return true; })()`);
+    // Copy URL and copy secret independently; copied secret works while masked.
+    await evalPanel(`(() => { window.__copied = null; document.querySelector('#tb-mcp-guide button[aria-label="Copiar URL"]')?.click(); return true; })()`);
+    await waitFor("URL copied", async () => (await evalPanel(`window.__copied`)) === "http://127.0.0.1:3792/mcp");
+    assert.equal(await evalPanel(`Boolean(document.querySelector('#tb-mcp-guide button[aria-label="Copiar URL"]')?.textContent?.includes("Copiado"))`), true);
+    await evalPanel(`(() => { window.__copied = null; document.querySelector('#tb-mcp-guide button[aria-label="Copiar valor secreto"]')?.click(); return true; })()`);
     const copiedSecret = await waitFor("secret copied", async () => {
       const v = await evalPanel("window.__copied");
       return typeof v === "string" && v.startsWith("Bearer tbb1.tester.") ? v : null;
     });
     assert.match(copiedSecret, /^Bearer tbb1\.tester\.[0-9a-f]{64}$/);
-    // Still masked in DOM after copy; Mostrar reveals; Ocultar hides again.
     assert.equal(String(await evalPanel(`document.querySelector("#tb-mcp-guide")?.innerText || ""`)).includes("tbb1."), false);
-    await evalPanel(`([...document.querySelectorAll("#tb-mcp-guide button")].find((b) => b.textContent?.trim() === "Mostrar"))?.click()`);
+    await evalPanel(`document.querySelector('#tb-mcp-guide button[aria-label="Mostrar valor"]')?.click()`);
     await waitFor("secret revealed", async () => String(await evalPanel(`document.querySelector("#tb-mcp-guide")?.innerText || ""`)).includes("tbb1.tester."));
-    await evalPanel(`([...document.querySelectorAll("#tb-mcp-guide button")].find((b) => b.textContent?.trim() === "Ocultar"))?.click()`);
+    await evalPanel(`document.querySelector('#tb-mcp-guide button[aria-label="Ocultar valor"]')?.click()`);
     await waitFor("secret hidden again", async () => !String(await evalPanel(`document.querySelector("#tb-mcp-guide")?.innerText || ""`)).includes("tbb1."));
 
-    // "Ya lo agregué, comprobar" distinguishes missing (context mcp missing) from unknown.
-    await evalPanel(`([...document.querySelectorAll("#tb-mcp-guide button")].find((b) => b.textContent?.trim() === "Ya lo agregué, comprobar"))?.click()`);
+    // "Comprobar" distinguishes missing (context mcp missing) from unknown.
+    await evalPanel(`document.querySelector('#tb-mcp-guide button[aria-label="Ya lo agregué, comprobar"]')?.click()`);
     await waitFor("check result missing", async () => String(await evalPanel(`document.querySelector("#tb-mcp-guide")?.innerText || ""`)).includes("Aún no encontramos la configuración. Comprueba los campos y que guardaste los cambios."));
 
     // No persistence in storage.local, storage.session, getState/recentEvents, logs or DOM.
@@ -1808,29 +2025,47 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     assert.equal(noSecrets.hasHeaderValue, false, "headerValue must never appear in public state");
 
     // Cerrar guía clears React state; storage still clean; hostile iframe still cannot trigger.
-    await evalPanelGesture(`([...document.querySelectorAll("#tb-mcp-guide button")].find((b) => b.textContent?.trim() === "Cerrar guía"))?.click()`);
+    await evalPanelGesture(`document.querySelector('#tb-mcp-guide button[aria-label="Cerrar guía"]')?.click()`);
     await waitFor("guide closed", async () => (await evalPanel(`Boolean(document.querySelector("#tb-mcp-guide"))`)) === false);
     const afterClose = await evalPanel(`Promise.all([chrome.storage.local.get(null), chrome.storage.session.get(null)]).then(([l, s]) => JSON.stringify({ l, s }))`);
     assert.equal(String(afterClose).includes("tbb1."), false);
     await sleep(900);
     assert.equal(auditCount(), 1, "iframe postMessages must never trigger bot.mcpConfig");
 
-    // Reopen, reveal, then visibilitychange: hidden wipes the secret from React state and DOM.
+    // Reopen + reveal; visibilitychange: hidden must keep the card mounted and mask only the value (T-17).
     await evalPanelGesture(`([...document.querySelectorAll(".tb-strip button")].find((b) => b.textContent?.trim() === "Activar en Tester"))?.click()`);
-    await waitFor("card reopened", async () => String(await evalPanel(`document.querySelector("#tb-mcp-guide")?.innerText || ""`)).includes("Copiar valor secreto"));
-    await evalPanel(`([...document.querySelectorAll("#tb-mcp-guide button")].find((b) => b.textContent?.trim() === "Mostrar"))?.click()`);
+    await waitFor("card reopened", async () => String(await evalPanel(`document.querySelector("#tb-mcp-guide")?.innerText || ""`)).includes("Bearer ••••••••"));
+    await evalPanel(`document.querySelector('#tb-mcp-guide button[aria-label="Mostrar valor"]')?.click()`);
     await waitFor("revealed again", async () => String(await evalPanel(`document.querySelector("#tb-mcp-guide")?.innerText || ""`)).includes("tbb1.tester."));
     await evalPanel(`(() => {
       Object.defineProperty(document, "visibilityState", { get: () => "hidden", configurable: true });
       document.dispatchEvent(new Event("visibilitychange"));
       return true;
     })()`);
-    await waitFor("secret cleared on hidden", async () => (await evalPanel(`Boolean(document.querySelector("#tb-mcp-guide"))`)) === false);
-    assert.equal(String(await evalPanel(`document.documentElement.outerHTML`)).includes("tbb1."), false);
-    await sleep(800);
+    const hiddenInfo = await waitFor("card stays mounted and masks secret on hidden", async () => {
+      const info = await evalPanel(`(() => {
+        const card = document.querySelector("#tb-mcp-guide");
+        if (!card) return null;
+        const text = card.innerText;
+        return text.includes("Bearer ••••••••") && !text.includes("tbb1.") ? { text } : null;
+      })()`);
+      return info;
+    }, 3000);
+    assert.match(hiddenInfo.text, /mybrowser/);
+    assert.match(hiddenInfo.text, /Authorization/);
+    // Header value is still retained (masked): copying works without revealing in DOM.
+    await evalPanel(`(() => { window.__copied = null; document.querySelector('#tb-mcp-guide button[aria-label="Copiar valor secreto"]')?.click(); return true; })()`);
+    const copiedAfterHidden = await waitFor("secret still copyable after hidden", async () => {
+      const v = await evalPanel("window.__copied");
+      return typeof v === "string" && v.startsWith("Bearer tbb1.tester.") ? v : null;
+    });
+    assert.match(copiedAfterHidden, /^Bearer tbb1\.tester\.[0-9a-f]{64}$/);
+    // Escape closes the guide (user action) and restores clean DOM.
+    await evalPanel(`(() => { Object.defineProperty(document, "visibilityState", { get: () => "visible", configurable: true }); document.dispatchEvent(new Event("visibilitychange")); window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); return true; })()`);
+    await waitFor("guide closed by Escape", async () => (await evalPanel(`Boolean(document.querySelector("#tb-mcp-guide"))`)) === false);
+    await sleep(700);
     assert.equal(auditCount(), 2, "only the two explicit clicks disclosed config; iframe spam never did");
-    await evalPanel(`(() => { Object.defineProperty(document, "visibilityState", { get: () => "visible", configurable: true }); document.dispatchEvent(new Event("visibilitychange")); return true; })()`);
-    console.log("CASE 25 PASS v0.8.0 bot.mcpConfig card + masked secret + no persistence + iframe isolation");
+    console.log("CASE 25 PASS v0.9.0 compact bot.mcpConfig card + masked secret + non-destructive lifecycle + iframe isolation");
   });
 
   // ---------------------------------------------------------------- timing summary (p50)

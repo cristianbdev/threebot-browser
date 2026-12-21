@@ -24,6 +24,7 @@ import {
   sanitizeUntrustedTitle,
   stripUrlForSummary,
 } from "./policy.js";
+import { isBotSlug, normalizeBotSlugInput } from "./bot-slug.js";
 import { normalizeThreebotUrl } from "./setup-code.js";
 
 const DEFAULT_BRIDGE_WSS = "ws://127.0.0.1:3791/ws";
@@ -38,6 +39,13 @@ const WAIT_MAX_MS = 15_000;
 const ICON_URL = "icons/icon128.png";
 const INITIAL_LOAD_TIMEOUT_MS = 10_000;
 const CDP_KEEPALIVE_MS = 20_000;
+const SETTLE_MS = 700;
+const ACTIVITY_MAX_MS = 60_000;
+const LEGACY_ACTING_MS = 3_000;
+const APPROVAL_TTL_MS = 600_000;
+const APPROVAL_VERIFICATION_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const APPROVAL_STATUSES = new Set(["pending", "approved", "expired", "cancelled", "superseded"]);
+const ACTIVITY_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
 const RETRYABLE = new Set(["device_offline", "stale_ref", "t3_unavailable", "timeout", "rate_limited", "debugger_unavailable"]);
 
 const cdp = createCdpEngine(chrome.debugger);
@@ -77,6 +85,8 @@ let config = {
   threebotCredentialOrigin: null,
   // D5 opt-in: only when the user explicitly enables it in panel settings.
   compatAllTabs: false,
+  // v0.9.0 (ADA-16): "unknown" | "present" | "absent", persisted after probing Threebot.
+  embedMode: "unknown",
 };
 
 /** taskId -> Set<"evaluate"|"upload"> (in-memory task-scoped grants; die with the task). */
@@ -153,9 +163,16 @@ let panelSurface = null;
 // user clicks inside the panel iframe, the panel tab becomes active — "active tab"
 // for sharing must remain the tab they were on before focusing the panel.
 let lastNonPanelActiveTabId = null;
-let pendingPairNonce = null;
+// v0.9.0 (Ada §2.3): SW-owned approval attempt. Persisted in storage.session under
+// tbThreebotApproval; the nonce never leaves the SW except inside approvalUrl.
+let threebotApproval = null;
+let approvalTimer = null;
 let mcpSeenAt = {}; // bridge signal: bot slug -> last authenticated MCP call (epoch ms)
 const recentEvents = [];
+/** taskId -> { ops: Map<activityId,{tabId,label,kind,expiresAt}>, settleTimer, expiryTimer, legacyUntil, lastLabel } */
+const taskActivities = new Map();
+/** tabId -> Promise chain serializing overlay setState/showAction against the page. */
+const overlayChains = new Map();
 
 function logEvent(kind, message, meta = {}) {
   const entry = { ts: new Date().toISOString(), kind, message, ...meta };
@@ -183,7 +200,8 @@ function taskByTab(tabId) {
 
 function botEnabled(slug) {
   if (!slug) return false;
-  if (config.allowAllBots !== false) return !config.blockedBots.includes(slug);
+  if (config.blockedBots.includes(slug)) return false;
+  if (config.allowAllBots !== false) return true;
   return config.enabledBots.includes(slug);
 }
 
@@ -256,17 +274,45 @@ async function saveTasks() {
 }
 
 async function loadState() {
-  const [loc, sess] = await Promise.all([
+  const [loc, sess, sessApproval] = await Promise.all([
     chrome.storage.local.get("tbConfig"),
     chrome.storage.session.get("tbTasks").catch(() => ({})),
+    chrome.storage.session.get("tbThreebotApproval").catch(() => ({})),
   ]);
   if (loc.tbConfig) {
+    const before = JSON.stringify({
+      blockedBots: config.blockedBots, enabledBots: config.enabledBots,
+      savedGrants: config.savedGrants, embedMode: config.embedMode, allowAllBots: config.allowAllBots,
+    });
     config = { ...config, ...loc.tbConfig };
-    if (!Array.isArray(config.blockedBots)) config.blockedBots = [];
-    if (!Array.isArray(config.savedGrants)) config.savedGrants = [];
-    // ARGUS-43: drop any legacy upload+all grants on load.
-    config.savedGrants = config.savedGrants.filter((g) => !(g && g.action === "upload" && g.scope === "all"));
+    if (!["unknown", "present", "absent"].includes(config.embedMode)) config.embedMode = "unknown";
     if (typeof config.allowAllBots !== "boolean") config.allowAllBots = true;
+    // v0.9.0 migration (Ada §3.3, mirrors ARGUS-43/44): blocked lists normalize (fail closed),
+    // enabled lists keep only canonical slugs, and blockedBots wins if a slug collides.
+    const rawBlocked = Array.isArray(config.blockedBots) ? config.blockedBots : [];
+    const blockedBots = [];
+    for (const raw of rawBlocked) {
+      const slug = normalizeBotSlugInput(raw);
+      if (slug && !blockedBots.includes(slug)) blockedBots.push(slug);
+    }
+    const rawEnabled = Array.isArray(config.enabledBots) ? config.enabledBots : [];
+    const enabledBots = [];
+    for (const raw of rawEnabled) {
+      if (isBotSlug(raw) && !blockedBots.includes(raw) && !enabledBots.includes(raw)) enabledBots.push(raw);
+    }
+    const rawGrants = Array.isArray(config.savedGrants) ? config.savedGrants : [];
+    // ARGUS-43: drop legacy upload+all grants on load. Non-canonical botSlug grants are dropped (fail closed).
+    const savedGrants = rawGrants.filter((g) =>
+      g && typeof g === "object" && typeof g.botSlug === "string" && isBotSlug(g.botSlug)
+      && !(g.action === "upload" && g.scope === "all"));
+    config.blockedBots = blockedBots;
+    config.enabledBots = enabledBots;
+    config.savedGrants = savedGrants;
+    if (JSON.stringify({
+      blockedBots, enabledBots, savedGrants, embedMode: config.embedMode, allowAllBots: config.allowAllBots,
+    }) !== before) {
+      await saveConfig();
+    }
     // ARGUS-44 migration from v0.7: pin a legacy credential to the configured origin once.
     if (config.threebotCredential && !config.threebotCredentialOrigin) {
       config.threebotCredentialOrigin = originOfUrl(config.threebotUrl);
@@ -284,6 +330,23 @@ async function loadState() {
       }
     }
   }
+  const storedApproval = sessApproval?.tbThreebotApproval;
+  if (storedApproval && typeof storedApproval === "object"
+    && typeof storedApproval.attemptId === "string" && typeof storedApproval.status === "string") {
+    threebotApproval = {
+      attemptId: storedApproval.attemptId,
+      nonce: typeof storedApproval.nonce === "string" ? storedApproval.nonce : null,
+      verificationCode: typeof storedApproval.verificationCode === "string" ? storedApproval.verificationCode : "",
+      origin: typeof storedApproval.origin === "string" ? storedApproval.origin : (originOfUrl(config.threebotUrl) || ""),
+      status: APPROVAL_STATUSES.has(storedApproval.status) ? storedApproval.status : "cancelled",
+      reason: typeof storedApproval.reason === "string" ? storedApproval.reason : null,
+      startedAt: typeof storedApproval.startedAt === "number" ? storedApproval.startedAt : Date.now(),
+      endedAt: typeof storedApproval.endedAt === "number" ? storedApproval.endedAt : null,
+    };
+    if (threebotApproval.status === "pending") scheduleApprovalExpiry();
+  }
+  // Legacy v0.8 key is replaced by tbThreebotApproval.
+  try { await chrome.storage.session.remove("tbPendingPairNonce"); } catch { /* ignore */ }
   // Tasks only exist inside this browser session; any record rehydrated here is live.
   await cleanupOrphanDebuggers();
   await updateBadge();
@@ -326,15 +389,229 @@ async function updateBadge() {
   } catch { /* ignore */ }
 }
 
+// ---------------------------------------------------------------- v0.9.0 approvals & activity
+
+function randomApprovalCode() {
+  const bytes = new Uint8Array(4);
+  crypto.getRandomValues(bytes);
+  return [...bytes].map((b) => APPROVAL_VERIFICATION_ALPHABET[b % APPROVAL_VERIFICATION_ALPHABET.length]).join("");
+}
+
+function publicThreebotApproval() {
+  if (!threebotApproval) return null;
+  const { attemptId, status, reason, verificationCode, startedAt, endedAt } = threebotApproval;
+  return { attemptId, status, reason, verificationCode, startedAt, endedAt };
+}
+
+function clearApprovalTimer() {
+  if (approvalTimer) {
+    clearTimeout(approvalTimer);
+    approvalTimer = null;
+  }
+}
+
+async function persistApproval() {
+  try {
+    if (threebotApproval) await chrome.storage.session.set({ tbThreebotApproval: threebotApproval });
+    else await chrome.storage.session.remove("tbThreebotApproval");
+  } catch { /* memory copy still applies */ }
+}
+
+function scheduleApprovalExpiry() {
+  clearApprovalTimer();
+  if (!threebotApproval || threebotApproval.status !== "pending") return;
+  const remaining = Math.max(0, threebotApproval.startedAt + APPROVAL_TTL_MS - Date.now());
+  approvalTimer = setTimeout(async () => {
+    approvalTimer = null;
+    if (expireApprovalIfNeeded()) {
+      await persistApproval();
+      broadcastState();
+    }
+  }, remaining);
+}
+
+/** Mark a pending attempt expired once its 10-minute TTL elapsed; clears the nonce. */
+function expireApprovalIfNeeded() {
+  if (!threebotApproval || threebotApproval.status !== "pending") return false;
+  if (Date.now() - threebotApproval.startedAt < APPROVAL_TTL_MS) return false;
+  threebotApproval.status = "expired";
+  threebotApproval.reason = "ttl";
+  threebotApproval.endedAt = Date.now();
+  threebotApproval.nonce = null;
+  clearApprovalTimer();
+  return true;
+}
+
+function cleanTaskActivities(taskId) {
+  const a = taskActivities.get(taskId);
+  if (!a) return;
+  if (a.settleTimer) clearTimeout(a.settleTimer);
+  if (a.expiryTimer) clearTimeout(a.expiryTimer);
+  taskActivities.delete(taskId);
+}
+
+function cleanAllActivities() {
+  for (const taskId of [...taskActivities.keys()]) cleanTaskActivities(taskId);
+}
+
+function scheduleActivityExpiryCheck(a) {
+  if (a.expiryTimer) {
+    clearTimeout(a.expiryTimer);
+    a.expiryTimer = null;
+  }
+  let min = Infinity;
+  for (const op of a.ops.values()) if (op.expiresAt < min) min = op.expiresAt;
+  if (min === Infinity) return;
+  const delay = Math.max(0, min - Date.now());
+  a.expiryTimer = setTimeout(() => {
+    a.expiryTimer = null;
+    purgeExpiredActivities();
+  }, delay);
+}
+
+function isTaskActing(taskId) {
+  const a = taskActivities.get(taskId);
+  if (!a) return false;
+  return a.ops.size > 0 || Date.now() < a.legacyUntil || a.settleTimer !== null;
+}
+
+function scheduleIdleSettle(taskId, a, delay) {
+  if (a.settleTimer) clearTimeout(a.settleTimer);
+  a.settleTimer = setTimeout(async () => {
+    const cur = taskActivities.get(taskId);
+    if (!cur || cur !== a) return;
+    a.settleTimer = null;
+    const now = Date.now();
+    if (a.ops.size > 0) return;
+    if (now < a.legacyUntil) {
+      scheduleIdleSettle(taskId, a, a.legacyUntil - now);
+      return;
+    }
+    const t = tasks[taskId];
+    if (!t || t.state === "ended") {
+      cleanTaskActivities(taskId);
+      return;
+    }
+    if (t.state === "human_control" || t.state === "paused_offline") return;
+    await pushOverlayStateForTask(t);
+    broadcastState();
+  }, Math.max(0, delay));
+}
+
+/** Purge activities whose overlay.done was lost (called on each event and watchdog tick). */
+function purgeExpiredActivities() {
+  const now = Date.now();
+  for (const [taskId, a] of [...taskActivities]) {
+    const task = tasks[taskId];
+    if (!task || task.state === "ended") {
+      cleanTaskActivities(taskId);
+      continue;
+    }
+    let removed = false;
+    for (const [id, op] of [...a.ops]) {
+      if (op.expiresAt <= now) {
+        a.ops.delete(id);
+        removed = true;
+      }
+    }
+    if (!removed) continue;
+    scheduleActivityExpiryCheck(a);
+    if (a.ops.size === 0) {
+      if (now < a.legacyUntil) {
+        scheduleIdleSettle(taskId, a, a.legacyUntil - now);
+        continue;
+      }
+      if (task.state !== "human_control" && task.state !== "paused_offline") {
+        if (a.settleTimer) {
+          clearTimeout(a.settleTimer);
+          a.settleTimer = null;
+        }
+        void pushOverlayStateForTask(task);
+        broadcastState();
+      }
+    }
+  }
+}
+
+function enqueueOverlay(tabId, fn) {
+  const prev = overlayChains.get(tabId) || Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  overlayChains.set(tabId, next);
+  next.finally(() => {
+    if (overlayChains.get(tabId) === next) overlayChains.delete(tabId);
+  }).catch(() => {});
+  return next;
+}
+
+async function handleOverlayActionMessage(msg) {
+  const t = tasks[msg.taskId];
+  if (!t || t.state === "ended" || t.state === "human_control" || t.state === "paused_offline") return;
+  if (!Array.isArray(t.tabs) || !t.tabs.some((tb) => tb.tabId === msg.tabId)) return;
+  purgeExpiredActivities();
+  const now = Date.now();
+  let a = taskActivities.get(t.taskId);
+  if (!a) {
+    a = { ops: new Map(), settleTimer: null, expiryTimer: null, legacyUntil: 0, lastLabel: "" };
+    taskActivities.set(t.taskId, a);
+  }
+  const wasActing = isTaskActing(t.taskId);
+  const label = typeof msg.label === "string" ? msg.label.slice(0, 64) : "";
+  const kind = typeof msg.kind === "string" ? msg.kind.slice(0, 24) : "";
+  const activityId = typeof msg.activityId === "string" && ACTIVITY_ID_RE.test(msg.activityId) ? msg.activityId : "";
+  if (activityId) {
+    if (a.settleTimer) {
+      clearTimeout(a.settleTimer);
+      a.settleTimer = null;
+    }
+    a.ops.set(activityId, { tabId: msg.tabId, label, kind, expiresAt: now + ACTIVITY_MAX_MS });
+    scheduleActivityExpiryCheck(a);
+  } else {
+    // Legacy bridge without activityId: acting window of 3 s, then back to standby.
+    a.legacyUntil = now + LEGACY_ACTING_MS;
+    scheduleIdleSettle(t.taskId, a, LEGACY_ACTING_MS);
+  }
+  if (label) a.lastLabel = label;
+  const actingNow = isTaskActing(t.taskId);
+  if (!wasActing && actingNow) {
+    void pushOverlayStateForTask(t, label);
+    broadcastState();
+  }
+  await pushOverlayAction(t, msg.tabId, msg);
+}
+
+async function handleOverlayDoneMessage(msg) {
+  const t = tasks[msg.taskId];
+  if (!t || t.state === "ended") return;
+  if (t.state === "human_control" || t.state === "paused_offline") return;
+  const a = taskActivities.get(msg.taskId);
+  if (!a) return;
+  purgeExpiredActivities();
+  const removed = a.ops.delete(msg.activityId);
+  if (!removed) return; // late/unknown done must never start acting nor pull out of control
+  scheduleActivityExpiryCheck(a);
+  if (a.ops.size === 0) {
+    const now = Date.now();
+    const delay = now < a.legacyUntil ? a.legacyUntil - now : SETTLE_MS;
+    scheduleIdleSettle(msg.taskId, a, delay);
+  }
+}
+
 // ---------------------------------------------------------------- panel state
 
 function getPublicState() {
+  if (expireApprovalIfNeeded()) void persistApproval();
+  const paired = Boolean(config.deviceId && config.token);
+  const threebotPaired = Boolean(config.threebotCredential);
+  const embedMode = ["unknown", "present", "absent"].includes(config.embedMode) ? config.embedMode : "unknown";
   return {
-    paired: Boolean(config.deviceId && config.token),
+    paired,
     deviceId: config.deviceId,
     deviceName: config.deviceName,
     bridgeWssUrl: config.bridgeWssUrl,
     threebotUrl: config.threebotUrl,
+    embedMode,
+    setupComplete: paired && (threebotPaired || embedMode === "absent"),
+    threebotApproval: publicThreebotApproval(),
     allowAllBots: config.allowAllBots !== false,
     enabledBots: [...config.enabledBots],
     blockedBots: [...config.blockedBots],
@@ -347,7 +624,7 @@ function getPublicState() {
     welcomeFeatures: [...welcomeFeatures],
     threebotUrlChanged,
     threebotUrlSuggestion: pendingThreebotUrl || null,
-    threebotPaired: Boolean(config.threebotCredential),
+    threebotPaired,
     threebotDeviceId: config.threebotDeviceId || null,
     compatAllTabs: Boolean(config.compatAllTabs),
     panelTabId,
@@ -359,6 +636,7 @@ function getPublicState() {
       const rec = activeRecordings.get(t.taskId);
       return {
         ...t,
+        acting: isTaskActing(t.taskId),
         stopping: stoppingTasks.has(t.taskId),
         recording: rec ? {
           recordingId: rec.recordingId,
@@ -491,6 +769,7 @@ async function endTaskLocal(taskId, reason = "stop", notifyBridge = true) {
   // and (for user-initiated Stop) bridge acknowledgment confirm shutdown.
   stoppingTasks.add(taskId);
   task.stopping = true;
+  cleanTaskActivities(taskId);
   // ARGUS-03: a pending confirmation for a dying task is denied, never executed later.
   cancelConfirmationsForTask(taskId, "denied");
   task.epoch += 1;
@@ -537,6 +816,7 @@ async function setTaskControl(taskId, target) {
   if (!task || task.state === "ended") throw new CmdError("no_task", "Sin tarea activa.");
   task.epoch += 1;
   if (target === "human_control") {
+    cleanTaskActivities(taskId);
     cancelConfirmationsForTask(taskId, "denied");
     await stopRecordingForTask(taskId, "human_control", { notifyBridge: true });
     task.state = "human_control";
@@ -700,7 +980,8 @@ async function shareTabFromPanel(req) {
   const id = String(req?.id || "");
   const fail = (error, extra = {}) => ({ ok: false, id, error, ...extra });
   if (!req || req.gesture !== true) return fail("no_gesture");
-  const bot = String(req.bot || "");
+  const bot = typeof req.bot === "string" ? req.bot : "";
+  if (!isBotSlug(bot)) return fail("invalid_arguments");
   if (!botEnabled(bot)) return fail("bot_not_enabled");
   const active = await getPanelActiveTab().catch(() => null);
   if (!active || active.tabId !== req.tabId) return fail("tab_changed");
@@ -744,8 +1025,15 @@ async function clearThreebotCredentialForOriginChange() {
   config.threebotCredential = null;
   config.threebotDeviceId = null;
   config.threebotCredentialOrigin = null;
-  // ARGUS-48: invalidate any in-flight Threebot pairing nonce from the previous origin.
-  pendingPairNonce = null;
+  // ARGUS-48 / INV-05: changing origin cancels any in-flight approval from the previous origin.
+  if (threebotApproval && threebotApproval.status === "pending") {
+    threebotApproval.status = "cancelled";
+    threebotApproval.reason = "origin_changed";
+    threebotApproval.endedAt = Date.now();
+    threebotApproval.nonce = null;
+    clearApprovalTimer();
+    await persistApproval();
+  }
   try { await chrome.storage.session.remove("tbPendingPairNonce"); } catch { /* ignore */ }
   try {
     await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: DNR_RULE_IDS });
@@ -771,7 +1059,11 @@ function overlayStatePayloadForTask(task, actionLabel) {
   let mode = "standby";
   if (task.state === "human_control") mode = "human_control";
   else if (task.state === "paused_offline") mode = "disconnected";
-  else if (task.state === "active") mode = "acting";
+  else if (isTaskActing(task.taskId)) mode = "acting";
+  const activity = taskActivities.get(task.taskId);
+  const label = mode === "acting"
+    ? (typeof actionLabel === "string" && actionLabel ? actionLabel : (activity?.lastLabel || ""))
+    : "";
   return {
     mode,
     taskId: task.taskId,
@@ -779,7 +1071,7 @@ function overlayStatePayloadForTask(task, actionLabel) {
     botName: meta?.name || task.botSlug,
     botColor: meta?.color || colorForBotSlug(task.botSlug),
     botAvatarDataUrl: meta?.avatarDataUrl || null,
-    actionLabel: typeof actionLabel === "string" ? actionLabel : "",
+    actionLabel: label.slice(0, 64),
     recording: activeRecordings.has(task.taskId),
   };
 }
@@ -848,20 +1140,19 @@ async function evalInOverlayWorld(tabId, expr) {
 async function pushOverlayStateForTab(task, tabId, actionLabel) {
   if (!attachedTabs.has(tabId) || !task || task.state === "ended") return;
   const payload = overlayStatePayloadForTask(task, actionLabel);
-  await evalInOverlayWorld(tabId, `globalThis.__tbOverlay && globalThis.__tbOverlay.setState(${JSON.stringify(payload)});`);
+  await enqueueOverlay(tabId, () =>
+    evalInOverlayWorld(tabId, `globalThis.__tbOverlay && globalThis.__tbOverlay.setState(${JSON.stringify(payload)});`));
 }
 
 async function pushOverlayStateForTask(task, actionLabel) {
   if (!task || task.state === "ended") return;
-  for (const tb of task.tabs || []) {
-    if (attachedTabs.has(tb.tabId)) {
-      void pushOverlayStateForTab(task, tb.tabId, actionLabel);
-    }
-  }
+  await Promise.all((task.tabs || [])
+    .filter((tb) => attachedTabs.has(tb.tabId))
+    .map((tb) => pushOverlayStateForTab(task, tb.tabId, actionLabel)));
 }
 
 async function pushOverlayAction(task, tabId, payload) {
-  if (!attachedTabs.has(tabId) || !task || task.state === "ended" || task.state === "human_control") return;
+  if (!attachedTabs.has(tabId) || !task || task.state === "ended" || task.state === "human_control" || task.state === "paused_offline") return;
   const safe = {
     label: typeof payload.label === "string" ? payload.label.slice(0, 64) : "",
     kind: typeof payload.kind === "string" ? payload.kind.slice(0, 24) : "",
@@ -876,7 +1167,8 @@ async function pushOverlayAction(task, tabId, payload) {
       },
     } : {}),
   };
-  await evalInOverlayWorld(tabId, `globalThis.__tbOverlay && globalThis.__tbOverlay.showAction(${JSON.stringify(safe)});`);
+  await enqueueOverlay(tabId, () =>
+    evalInOverlayWorld(tabId, `globalThis.__tbOverlay && globalThis.__tbOverlay.showAction(${JSON.stringify(safe)});`));
 }
 
 async function destroyOverlayOnTab(tabId) {
@@ -892,7 +1184,7 @@ async function destroyOverlayOnTab(tabId) {
 }
 
 async function syncBotMetaFromPanel(bot) {
-  if (!bot || typeof bot.slug !== "string" || !bot.slug) return;
+  if (!bot || typeof bot.slug !== "string" || !isBotSlug(bot.slug)) return;
   const prev = botMetaCache.get(bot.slug) || {};
   const next = {
     name: typeof bot.name === "string" && bot.name ? bot.name.slice(0, 64) : (prev.name || bot.slug),
@@ -1733,8 +2025,9 @@ function resolveTaskTabSafe(task) {
 // ---------------------------------------------------------------- task.create handlers
 
 async function handleTaskCreate(msg) {
-  const bot = String(msg.bot || "");
+  const bot = typeof msg.bot === "string" ? msg.bot : "";
   const url = typeof msg.url === "string" ? msg.url : "";
+  if (!isBotSlug(bot)) throw new CmdError("invalid_arguments", "Identificador de Bot inválido.");
   if (!botEnabled(bot)) throw new CmdError("bot_not_enabled", `${bot} no está habilitado en este navegador.`);
   const check = checkUrl(url, config.blockedDomains);
   if (check.blocked) throw new CmdError("url_blocked", "URL bloqueada.");
@@ -1786,10 +2079,11 @@ async function handleTaskCreate(msg) {
 }
 
 async function handleTaskCreateShared(msg) {
-  const bot = String(msg.bot || "");
+  const bot = typeof msg.bot === "string" ? msg.bot : "";
   const tabId = msg.tabId;
   const expectedOrigin = typeof msg.expectedOrigin === "string" ? msg.expectedOrigin : "";
   const clientMessageId = typeof msg.clientMessageId === "string" ? msg.clientMessageId : null;
+  if (!isBotSlug(bot)) throw new CmdError("invalid_arguments", "Identificador de Bot inválido.");
   if (!botEnabled(bot)) throw new CmdError("bot_not_enabled", `${bot} no está habilitado en este navegador.`);
   if (typeof tabId !== "number") throw new CmdError("invalid_arguments", "tabId requerido.");
   const tab = await chrome.tabs.get(tabId).catch(() => null);
@@ -1862,6 +2156,7 @@ function shouldKeepWsConnected() {
 
 function disconnectWsPolicy() {
   cancelAllConfirmations("denied");
+  cleanAllActivities();
   clearWsTimers();
   if (ws) {
     const old = ws;
@@ -1879,8 +2174,7 @@ function clearWsTimers() {
   if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
 }
 
-async function replyResult(id, producer) {
-  try {
+async function replyResult(id, producer) {  try {
     const data = await producer();
     wsSend({ type: "result", id, ok: true, data });
   } catch (err) {
@@ -2008,10 +2302,9 @@ function ensureWsConnection(force = false) {
     } else if (msg.type === "ping") {
       wsSend({ type: "pong", t: msg.t });
     } else if (msg.type === "overlay.action" && typeof msg.taskId === "string" && typeof msg.tabId === "number") {
-      const t = tasks[msg.taskId];
-      if (t && t.state !== "ended" && t.state !== "human_control") {
-        void pushOverlayAction(t, msg.tabId, msg);
-      }
+      await handleOverlayActionMessage(msg);
+    } else if (msg.type === "overlay.done" && typeof msg.taskId === "string" && typeof msg.activityId === "string") {
+      await handleOverlayDoneMessage(msg);
     } else if (msg.type === "cdp.send") {
       await handleCdpSend(msg);
     } else if (msg.type === "cdp.detach" && typeof msg.taskId === "string") {
@@ -2095,6 +2388,7 @@ function ensureWsConnection(force = false) {
     for (const task of activeTasks()) {
       // Connection lifecycle and human-control lifecycle are separate: losing WS never
       // removes or hides `human_control`.
+      cleanTaskActivities(task.taskId);
       if (task.state === "standby" || task.state === "active") {
         task.stateBeforeOffline = task.state;
         task.state = "paused_offline";
@@ -2270,6 +2564,11 @@ async function handlePanelMessage(msg) {
       logEvent("pair", "Vinculación local olvidada.");
       return { ok: true };
     }
+    case "logPanelEvent": {
+      const message = typeof msg.message === "string" ? msg.message.slice(0, 200) : "";
+      if (message) logEvent("embed", message);
+      return { ok: true };
+    }
     case "requestBotMcpConfig": {
       // v0.8.0 (Ada §3.3): only an explicit panel click (gesture attested by the panel) may
       // ask the bridge for a bot's MCP config. The response goes straight back to the
@@ -2284,7 +2583,7 @@ async function handlePanelMessage(msg) {
         return { ok: false, error: { code: "operation_not_allowed", retryable: false, message: "Actualiza el puente para ver los datos aquí." } };
       }
       const botSlug = typeof msg.botSlug === "string" ? msg.botSlug : "";
-      if (!/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(botSlug)) {
+      if (!isBotSlug(botSlug)) {
         return { ok: false, error: { code: "invalid_arguments", retryable: false, message: "Identificador de Bot inválido." } };
       }
       const ack = await wsRequestBridge("bot.mcpConfig", { botSlug }, 8000);
@@ -2316,8 +2615,10 @@ async function handlePanelMessage(msg) {
       return { ok: true };
     }
     case "enableBot": {
-      const slug = String(msg.botSlug || "").trim();
-      if (!slug) return { ok: false, error: "botSlug requerido" };
+      const slug = typeof msg.botSlug === "string" ? msg.botSlug : "";
+      if (!isBotSlug(slug)) {
+        return { ok: false, error: { code: "invalid_arguments", retryable: false, message: "Identificador de Bot inválido." } };
+      }
       config.blockedBots = config.blockedBots.filter((s) => s !== slug);
       if (!config.enabledBots.includes(slug)) config.enabledBots.push(slug);
       await saveConfig();
@@ -2327,8 +2628,10 @@ async function handlePanelMessage(msg) {
       return { ok: true, enabledBots: [...config.enabledBots], blockedBots: [...config.blockedBots] };
     }
     case "disableBot": {
-      const slug = String(msg.botSlug || "").trim();
-      if (!slug) return { ok: false, error: "botSlug requerido" };
+      const slug = normalizeBotSlugInput(typeof msg.botSlug === "string" ? msg.botSlug : msg.botSlug ?? "");
+      if (!slug) {
+        return { ok: false, error: { code: "invalid_arguments", retryable: false, message: "Identificador de Bot inválido." } };
+      }
       config.enabledBots = config.enabledBots.filter((s) => s !== slug);
       if (!config.blockedBots.includes(slug)) config.blockedBots.push(slug);
       await saveConfig();
@@ -2372,9 +2675,9 @@ async function handlePanelMessage(msg) {
       } catch {
         return { ok: false, error: "Token malformado." };
       }
-      const stored = await chrome.storage.session.get("tbPendingPairNonce").catch(() => ({}));
-      const expectedNonce = pendingPairNonce || stored.tbPendingPairNonce || null;
-      if (!expectedNonce || parsed?.nonce !== expectedNonce) {
+      if (expireApprovalIfNeeded()) await persistApproval();
+      const approval = threebotApproval;
+      if (!approval || approval.status !== "pending" || !approval.nonce || parsed?.nonce !== approval.nonce) {
         return { ok: false, error: "El token no coincide con la sesión de aprobación actual." };
       }
       const credential = typeof parsed?.credential === "string" ? parsed.credential : "";
@@ -2384,8 +2687,12 @@ async function handlePanelMessage(msg) {
       config.threebotCredential = credential;
       config.threebotDeviceId = deviceId;
       config.threebotCredentialOrigin = originOfUrl(config.threebotUrl);
-      pendingPairNonce = null;
-      try { await chrome.storage.session.remove("tbPendingPairNonce"); } catch { /* ignore */ }
+      approval.status = "approved";
+      approval.reason = null;
+      approval.endedAt = Date.now();
+      approval.nonce = null;
+      clearApprovalTimer();
+      await persistApproval();
       await saveConfig();
       const dnr = await installThreebotDnrRule();
       broadcastState();
@@ -2423,6 +2730,9 @@ async function handlePanelMessage(msg) {
       if (typeof msg.compatAllTabs === "boolean" && msg.compatAllTabs !== config.compatAllTabs) {
         config.compatAllTabs = msg.compatAllTabs;
         dnrAffected = true;
+      }
+      if (typeof msg.embedMode === "string" && ["unknown", "present", "absent"].includes(msg.embedMode)) {
+        config.embedMode = msg.embedMode;
       }
       await saveConfig();
       if (dnrAffected) await installThreebotDnrRule();
@@ -2487,9 +2797,70 @@ async function handlePanelMessage(msg) {
       return { ok: true, panelSurface, panelTabId, dnrReady: dnr.ready };
     }
     case "beginThreebotPairing": {
-      pendingPairNonce = typeof msg.nonce === "string" ? msg.nonce : "";
-      try { await chrome.storage.session.set({ tbPendingPairNonce: pendingPairNonce }); } catch { /* memory copy still applies */ }
-      return { ok: true };
+      if (expireApprovalIfNeeded()) await persistApproval();
+      if (!(config.deviceId && config.token)) return { ok: false, error: "not_paired" };
+      const mode = ["unknown", "present", "absent"].includes(config.embedMode) ? config.embedMode : "unknown";
+      if (mode === "absent") return { ok: false, error: "embed_absent" };
+      const checked = normalizeThreebotUrl(config.threebotUrl);
+      if (!checked.ok) return { ok: false, error: "invalid_threebot_url" };
+      const origin = originOfUrl(checked.url);
+      if (!origin) return { ok: false, error: "invalid_threebot_url" };
+      const permitted = await hasHostPermissionForUrl(checked.url);
+      hostPermMissing = !permitted;
+      if (!permitted) return { ok: false, error: "host_permission_missing" };
+      if (threebotApproval && threebotApproval.status === "pending") {
+        threebotApproval.status = "superseded";
+        threebotApproval.reason = "new_attempt";
+        threebotApproval.endedAt = Date.now();
+        threebotApproval.nonce = null;
+      }
+      clearApprovalTimer();
+      const now = Date.now();
+      const attemptId = crypto.randomUUID();
+      const nonce = crypto.randomUUID();
+      const verificationCode = randomApprovalCode();
+      threebotApproval = {
+        attemptId,
+        nonce,
+        verificationCode,
+        origin,
+        status: "pending",
+        reason: null,
+        startedAt: now,
+        endedAt: null,
+      };
+      await persistApproval();
+      scheduleApprovalExpiry();
+      broadcastState();
+      const approvalUrl = `${origin}/?pair-browser=1#ext=${chrome.runtime.id}&n=${encodeURIComponent(nonce)}&c=${verificationCode}`;
+      return { ok: true, attemptId, verificationCode, approvalUrl };
+    }
+    case "cancelThreebotPairing": {
+      if (expireApprovalIfNeeded()) await persistApproval();
+      const attemptId = typeof msg.attemptId === "string" ? msg.attemptId : "";
+      if (threebotApproval && threebotApproval.attemptId === attemptId && threebotApproval.status === "pending") {
+        threebotApproval.status = "cancelled";
+        threebotApproval.reason = "user_cancelled";
+        threebotApproval.endedAt = Date.now();
+        threebotApproval.nonce = null;
+        clearApprovalTimer();
+        await persistApproval();
+        broadcastState();
+        return { ok: true };
+      }
+      return { ok: false, error: "not_pending" };
+    }
+    case "setEmbedMode": {
+      const mode = msg.embedMode;
+      if (mode !== "present" && mode !== "absent") {
+        return { ok: false, error: "invalid_arguments" };
+      }
+      if (config.embedMode !== mode) {
+        config.embedMode = mode;
+        await saveConfig();
+        broadcastState();
+      }
+      return { ok: true, embedMode: config.embedMode };
     }
     case "forgetThreebotDevice":
       return forgetThreebotDevice();
@@ -2768,7 +3139,14 @@ chrome.commands.onCommand.addListener(async (command) => {
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   await ready;
-  if (alarm.name === WATCHDOG_ALARM && shouldKeepWsConnected()) ensureWsConnection();
+  if (alarm.name === WATCHDOG_ALARM) {
+    purgeExpiredActivities();
+    if (expireApprovalIfNeeded()) {
+      await persistApproval();
+      broadcastState();
+    }
+    if (shouldKeepWsConnected()) ensureWsConnection();
+  }
 });
 
 chrome.idle.onStateChanged.addListener(async (newState) => {
@@ -2826,36 +3204,59 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 });
 
 // Embed v3 credential delivery from the Threebot approval tab (externally_connectable).
+// v0.9.0 (Ada §2.3): the SW owns the approval attempt. Every bad_* leaves the current
+// attempt untouched; only a valid credential from the attempt's own origin approves it.
 chrome.runtime.onMessageExternal.addListener((msg, sender, sendResponse) => {
   void (async () => {
     await ready;
     const expectedOrigin = originOfUrl(config.threebotUrl);
     const senderOrigin = sender.origin || originOfUrl(sender.url || "");
+    // 1. Exact expected origin only.
     if (!expectedOrigin || senderOrigin !== expectedOrigin) {
       sendResponse({ ok: false, error: "bad_sender" });
       return;
     }
+    // 2. Closed message contract.
     if (!msg || msg.type !== "threebot:device-credential" || msg.v !== 1) {
       sendResponse({ ok: false, error: "bad_message" });
       return;
     }
-    const stored = await chrome.storage.session.get("tbPendingPairNonce").catch(() => ({}));
-    const expectedNonce = pendingPairNonce || stored.tbPendingPairNonce || null;
-    if (!expectedNonce || msg.nonce !== expectedNonce) {
+    // TTL: a pending attempt past 10 min expires and loses its nonce before checking.
+    if (expireApprovalIfNeeded()) {
+      await persistApproval();
+      broadcastState();
+    }
+    // 3. Pending attempt with matching nonce and origin.
+    const approval = threebotApproval;
+    if (!approval || approval.status !== "pending" || !approval.nonce
+      || typeof msg.nonce !== "string" || msg.nonce !== approval.nonce
+      || approval.origin !== senderOrigin) {
       sendResponse({ ok: false, error: "bad_nonce" });
       return;
     }
+    // 4. Credential format and deviceId binding.
     const credential = typeof msg.credential === "string" ? msg.credential : "";
     const match = /^tbd1\.([0-9a-f]{16})\.[A-Za-z0-9_-]{43}$/.exec(credential);
     if (!match || match[1] !== msg.deviceId) {
       sendResponse({ ok: false, error: "bad_credential" });
       return;
     }
+    // 5. TTL double-check (time may have advanced during awaits).
+    if (expireApprovalIfNeeded()) {
+      await persistApproval();
+      broadcastState();
+      sendResponse({ ok: false, error: "bad_nonce" });
+      return;
+    }
     config.threebotCredential = credential;
     config.threebotDeviceId = msg.deviceId;
     config.threebotCredentialOrigin = originOfUrl(config.threebotUrl);
-    pendingPairNonce = null;
-    try { await chrome.storage.session.remove("tbPendingPairNonce"); } catch { /* ignore */ }
+    approval.status = "approved";
+    approval.reason = null;
+    approval.endedAt = Date.now();
+    approval.nonce = null;
+    clearApprovalTimer();
+    await persistApproval();
     await saveConfig();
     const dnr = await installThreebotDnrRule();
     broadcastState();

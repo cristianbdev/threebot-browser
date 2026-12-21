@@ -166,7 +166,7 @@
 .tb-tone-ready .tb-icon { color: var(--tb-success); }
 .tb-tone-working .tb-icon { color: var(--tb-working); }
 .tb-tone-human .tb-icon { color: var(--tb-human); }
-.tb-tone-warning .tb-icon { color: var(--tb-danger); }
+.tb-tone-warning .tb-icon { color: var(--tb-human); }
 .tb-tone-stopping .tb-icon { color: var(--tb-muted); }
 .tb-tone-neutral .tb-icon { color: var(--tb-muted); }
 
@@ -507,27 +507,82 @@
 
 .tb-frame-wait { padding: 12px; }
 
-.tb-confirm {
+.tb-confirm-backdrop {
   position: fixed;
-  left: 8px;
-  right: 8px;
-  bottom: 8px;
+  inset: 0;
   z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.tb-confirm {
+  width: min(360px, 100%);
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
   background: var(--tb-elevated);
   color: var(--tb-fg);
-  border: 1.5px solid var(--tb-danger);
-  border-radius: 14px;
-  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.45);
-  padding: 10px 12px;
+  border: 1px solid var(--tb-border-strong);
+  border-radius: 12px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.35);
+  padding: 14px;
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
-.tb-confirm p {
+.tb-confirm-title {
   margin: 0;
-  font-size: 13px;
+  font-size: 16px;
+  line-height: 22px;
+  font-weight: 600;
+}
+
+.tb-confirm-summary {
+  margin: 0;
+  font-size: 13.5px;
   line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.tb-confirm-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.tb-confirm-buttons .tb-btn {
+  flex: 1 1 120px;
+  justify-content: center;
+}
+
+.tb-confirm-disclosure,
+.tb-confirm-more {
+  align-self: flex-start;
+  min-height: 28px;
+  font-size: 12.5px;
+}
+
+.tb-confirm-more-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tb-confirm-option {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 44px;
+}
+
+.tb-confirm-option-sub {
+  font-size: 11.5px;
+  color: var(--tb-muted);
+  font-weight: 400;
 }
 
 .tb-confirm-detail {
@@ -546,7 +601,9 @@
 }
 
 .tb-confirm .tb-btn {
-  min-height: 40px;
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: 8px;
 }
 
 .tb-btn-full {
@@ -867,83 +924,200 @@
   margin: 8px 10px 0;
 }
 
-/* MCP config guide card (in normal flow above the chat) */
+/* v0.9.0 compact MCP config guide card (Iris §3: <=300px at 390x844, 1-line rows) */
 .tb-mcp-card {
+  flex: 0 0 auto;
   max-height: 55vh;
   overflow-y: auto;
-  gap: 10px;
-  font-size: 13px;
+  gap: 5px;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.35;
+  border-bottom: 1px solid var(--tb-border-strong);
 }
 
 .tb-mcp-title {
   margin: 0;
-  font-size: 16px;
-  line-height: 22px;
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 14px;
+  line-height: 18px;
   font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  outline: none;
 }
 
-.tb-mcp-card .tb-hint {
-  font-size: 12.5px;
+.tb-mcp-card .tb-menu-head {
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+}
+
+.tb-mcp-card .tb-mcp-close {
+  min-height: 24px !important;
+  width: 24px;
+  padding: 0 !important;
+  border-radius: 8px;
+  font-size: 16px;
+  line-height: 1;
+  flex: 0 0 auto;
 }
 
 .tb-mcp-steps {
   margin: 0;
-  padding-left: 20px;
+  padding: 0;
+  list-style: none;
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  font-size: 12.5px;
-  line-height: 1.45;
+  gap: 1px;
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--tb-muted);
 }
 
 .tb-mcp-table {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 2px;
 }
 
 .tb-mcp-row {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: 68px minmax(0, 1fr) auto;
   align-items: center;
-  gap: 6px 8px;
-  padding: 6px 8px;
-  border-radius: 8px;
+  gap: 4px;
+  min-height: 26px;
+  padding: 1px 4px;
+  border-radius: 6px;
   background: var(--tb-card);
   border: 1px solid var(--tb-border);
 }
 
 .tb-mcp-label {
-  flex: 1 1 100%;
-  font-size: 11.5px;
+  font-size: 10.5px;
+  line-height: 13px;
   color: var(--tb-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tb-mcp-value {
-  flex: 1 1 140px;
   min-width: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
-  overflow-wrap: anywhere;
-  white-space: pre-wrap;
+  font-size: 11px;
+  line-height: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tb-mcp-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+  display: inline-flex;
+  gap: 3px;
+  flex: 0 0 auto;
+}
+
+.tb-mcp-card .tb-btn {
+  min-height: 24px;
+  padding: 0 6px;
+  font-size: 10.5px;
+  line-height: 1;
+  border-radius: 6px;
+  flex: 0 0 auto;
+}
+
+.tb-mcp-card .tb-btn:disabled {
+  opacity: 0.5;
 }
 
 .tb-mcp-manual {
   display: flex;
   flex-direction: column;
+  gap: 4px;
+}
+
+.tb-mcp-manual .tb-row {
+  gap: 4px;
+}
+
+.tb-mcp-manual .tb-field input,
+.tb-mcp-manual input {
+  min-height: 28px;
+  padding: 3px 6px;
+  font-size: 12px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tb-mcp-manual .tb-btn {
+  min-height: 28px !important;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.tb-mcp-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 26px;
+}
+
+.tb-mcp-foot .tb-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.tb-mcp-expired {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.tb-mcp-expired .tb-hint {
+  flex: 1 1 auto;
+  font-size: 11px;
+}
+
+.tb-mcp-success {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
 }
 
-.tb-mcp-card .tb-btn {
-  min-height: 32px;
+.tb-mcp-success p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--tb-success);
 }
 
-.tb-mcp-card .tb-field input {
-  min-height: 32px;
+.tb-mcp-card .tb-hint {
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.tb-mcp-card .tb-error {
+  font-size: 11.5px;
+}
+
+.tb-mcp-card .tb-mcp-scope {
+  font-size: 10px;
+  line-height: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tb-no-embed {
+  margin: 10px;
 }

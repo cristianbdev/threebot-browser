@@ -10,18 +10,27 @@ import {
 } from "./embedBridge";
 import {
   encodeSetupCode,
-  formatShortCode,
   isLoopbackHost,
   normalizeBridgeWssUrl,
   normalizeShortCode,
   normalizeThreebotUrl,
   parseSetupCode,
 } from "../../../shared/setup-code.mts";
+import {
+  MCP_REVEAL_MAX_MS,
+  MCP_SECRET_TTL_MS,
+  deriveSetupComplete,
+  expireMcpSecretIfDue,
+  isBotAllowed,
+  markMcpCardRegistered,
+  maskMcpCardOnHidden,
+  mcpDiagnosis,
+  normalizeManualSlug,
+} from "./panel-logic.mts";
 
-// Side Panel shell v0.5.0: theme-synced with Threebot chat, 1-row quiet strip at rest,
-// 2-row flexible control bar during tasks, simultaneous recording indicator (video-only),
-// inline diagnosis/settings drawer (no duplicate `...` colliding with Threebot header),
-// and dedicated WCAG 2.2 status-message live region without stealing focus.
+// Side Panel shell v0.9.0: single "code-first" connection screen (local probe only adds
+// shortcuts), SW-owned approval attempt, compact non-destructive MCP guide, neutral
+// permission modal, and live MCP diagnosis synced with Threebot.
 
 interface EmbedStatus {
   ok?: boolean;
@@ -33,13 +42,6 @@ interface EmbedStatus {
 }
 
 const LAST_THEME_STORAGE_KEY = "tbLastEmbedTheme";
-
-function randomVerificationCode(): string {
-  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  const bytes = new Uint8Array(4);
-  crypto.getRandomValues(bytes);
-  return [...bytes].map((b) => alphabet[b % alphabet.length]).join("");
-}
 
 function parseDomainLines(text: string): string[] {
   return text.split(/[\n,]+/).map((s) => s.trim().toLowerCase()).filter(Boolean).slice(0, 200);
@@ -56,45 +58,7 @@ function plural(n: number, one: string, many: string): string {
   return n === 1 ? `1 ${one}` : `${n} ${many}`;
 }
 
-function mcpDiagnosis(context: ThreebotContext | null, mcpSeenAt: Record<string, number>): { text: string; shortReason: string; ok: boolean } {
-  const slug = context?.bot?.slug ?? "";
-  const name = context?.bot?.name ?? "este Bot";
-  const seenAt = slug ? mcpSeenAt[slug] : undefined;
-  switch (context?.mcp ?? "unknown") {
-    case "registered":
-      return seenAt
-        ? {
-            text: `mybrowser registrado para ${name} y confirmado en esta sesión (última actividad ${new Date(seenAt).toLocaleTimeString()}).`,
-            shortReason: "",
-            ok: true,
-          }
-        : {
-            text: `mybrowser está registrado para ${name}, pero esta sesión aún no lo ha usado. Inicia un hilo fresco si no ve las herramientas.`,
-            shortReason: "falta sesión fresca",
-            ok: false,
-          };
-    case "disabled":
-      return {
-        text: `mybrowser está registrado para ${name} pero desactivado. Actívalo en Ajustes → Apps de ${name}.`,
-        shortReason: "herramienta desactivada",
-        ok: false,
-      };
-    case "missing":
-      return {
-        text: `mybrowser no está registrado para ${name}. Regístralo manualmente en el servidor (ver README).`,
-        shortReason: "falta registrar herramienta",
-        ok: false,
-      };
-    default:
-      return {
-        text: `No se pudo comprobar si ${name} tiene mybrowser en esta sesión.`,
-        shortReason: "sin confirmar en esta sesión",
-        ok: false,
-      };
-  }
-}
-
-// ---------------------------------------------------------------- v0.8.0 onboarding / local probe / MCP help
+// ---------------------------------------------------------------- v0.9.0 onboarding / local probe / MCP help
 
 interface LocalBridgeProbe {
   ok: true;
@@ -115,7 +79,7 @@ interface LocalProbeState {
   threebot: LocalThreebotProbe | null;
 }
 
-type WizardView = "where" | "local" | "remote" | "code" | "approveReady" | "approve" | "bridgeOnly";
+type WizardView = "code" | "approve";
 
 interface ReadyCodeInput {
   kind: "ready";
@@ -145,7 +109,7 @@ interface McpConfigData {
   mcpUrl: string;
   mcpUrlScope: string;
   headerName: string;
-  headerValue: string;
+  headerValue: string | null;
 }
 
 type McpCheckState = "idle" | "checking" | "registered" | "missing" | "disabled" | "disabled_help" | "unknown";
@@ -159,17 +123,18 @@ interface McpCardState {
   errorCode: string | null;
   errorMessage: string | null;
   revealed: boolean;
-  copiedField: "name" | "url" | "headerName" | "value" | null;
+  copiedField: "name" | "type" | "url" | "headerName" | "value" | null;
   copyStatus: string;
   checkState: McpCheckState;
   checkMessage: string;
   manualSlugInput: string;
   manualError: string | null;
+  fetchedAt: number | null;
+  secretState: "live" | "expired";
+  success: boolean;
 }
 
 const PROBE_TIMEOUT_MS = 1500;
-const STRICT_BOT_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
-const MCP_SECRET_TTL_MS = 120_000;
 const MCP_COPY_RESET_MS = 2000;
 
 function hostLabel(rawUrl: string): string {
@@ -310,9 +275,9 @@ function evaluateCodeInput(raw: string, probe: LocalProbeState): CodeInputState 
     const parsed = parseSetupCode(s, Date.now());
     if (!parsed.ok) {
       if (parsed.error === "expired") {
-        return { kind: "expired", error: "Este código ya no sirve. Genera uno nuevo e inténtalo otra vez" };
+        return { kind: "expired", error: "Este código ya no sirve. Genera uno nuevo y vuelve a intentarlo." };
       }
-      return { kind: "invalid", error: "Revisa el código y pega el texto completo" };
+      return { kind: "invalid", error: "Este código no parece válido. Copia el que empieza por tbsetup1." };
     }
     const v = parsed.value;
     const hostsDiffer = !v.sameHost;
@@ -334,15 +299,15 @@ function evaluateCodeInput(raw: string, probe: LocalProbeState): CodeInputState 
   const shortCode = normalizeShortCode(s);
   if (shortCode) {
     if (probe.phase === "checking") {
-      return { kind: "short_checking", error: "Comprobando el puente en este computador…" };
+      return { kind: "short_checking", error: "Buscando Threebot en este equipo…" };
     }
     if (!probe.bridge) {
-      return { kind: "short_no_local", error: "Pega el código que muestra el puente (empieza por tbsetup1.)." };
+      return { kind: "short_no_local", error: "Pega el código que empieza por tbsetup1." };
     }
     const threebotUrl = probe.bridge.threebotUrl || probe.threebot?.url || "http://127.0.0.1:3780/";
     const checkedThreebot = normalizeThreebotUrl(threebotUrl);
     if (!checkedThreebot.ok) {
-      return { kind: "invalid", error: "Revisa el código y pega el texto completo" };
+      return { kind: "invalid", error: "Este código no parece válido. Copia el que empieza por tbsetup1." };
     }
     const tName = hostnameLabel(checkedThreebot.url);
     const bName = hostnameLabel(probe.bridge.wssUrl);
@@ -362,7 +327,7 @@ function evaluateCodeInput(raw: string, probe: LocalProbeState): CodeInputState 
       expiresInMin: null,
     };
   }
-  return { kind: "invalid", error: "Revisa el código y pega el texto completo" };
+  return { kind: "invalid", error: "Este código no parece válido. Copia el que empieza por tbsetup1." };
 }
 
 function mcpConfigErrorMessage(code: string, slug: string, name: string | null): string {
@@ -371,11 +336,11 @@ function mcpConfigErrorMessage(code: string, slug: string, name: string | null):
     case "bot_revoked":
       return "Este Bot fue desactivado en el servidor; reactívalo allí.";
     case "bot_not_enabled":
-      return `${who} está bloqueado en este navegador. Actívalo en ··· y vuelve a intentarlo.`;
+      return `${who} está bloqueado en este navegador. Actívalo en los ajustes del navegador y vuelve a intentarlo.`;
     case "scope_missing":
       return "Este navegador no tiene permiso para el control.";
     case "operation_not_allowed":
-      return `Actualiza el puente para ver los datos aquí; mientras tanto: node bridge/cli.mts bot-token ${slug}`;
+      return `Actualiza el puente para ver los datos aquí; mientras tanto: npm run bot-token -- ${slug}`;
     case "rate_limited":
       return "Demasiadas solicitudes. Espera un momento e inténtalo de nuevo.";
     case "invalid_arguments":
@@ -389,10 +354,6 @@ function mcpConfigErrorMessage(code: string, slug: string, name: string | null):
     default:
       return "No pudimos obtener estos datos automáticamente. Consulta la configuración del servidor.";
   }
-}
-
-function isValidBotSlug(raw: string): boolean {
-  return STRICT_BOT_SLUG_RE.test(raw) && raw !== "." && raw !== "..";
 }
 
 type VisualTone = "neutral" | "ready" | "working" | "human" | "warning" | "stopping";
@@ -472,8 +433,8 @@ function RecIcon() {
 function taskStateLabel(task: SwTask): string {
   if (task.stopping) return "Deteniendo…";
   switch (task.state) {
-    case "active": return "trabajando";
-    case "standby": return "en espera";
+    case "active": return task.acting ? "trabajando" : "en espera";
+    case "standby": return task.acting ? "trabajando" : "en espera";
     case "human_control": return "tú tienes el control";
     case "paused_offline": return "sin conexión";
     default: return "finalizada";
@@ -488,8 +449,12 @@ export function App() {
   const contextRef = useRef<ThreebotContext | null>(null);
   const settingsBtnRef = useRef<HTMLButtonElement | null>(null);
   const settingsDrawerRef = useRef<HTMLElement | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const mcpTitleRef = useRef<HTMLHeadingElement | null>(null);
 
   const [sw, setSw] = useState<SwState>(INITIAL_STATE);
+  const swRef = useRef(sw);
+  useEffect(() => { swRef.current = sw; }, [sw]);
   const [frameKey, setFrameKey] = useState(0);
   const [context, setContext] = useState<ThreebotContext | null>(null);
   const [cachedTheme, setCachedTheme] = useState<EmbedTheme | null>(null);
@@ -501,36 +466,35 @@ export function App() {
   const [pairCode, setPairCode] = useState("");
   const [pairError, setPairError] = useState<string | null>(null);
   const [botInput, setBotInput] = useState("");
-  const [approvingCode, setApprovingCode] = useState<string | null>(null);
-  const [remoteThreebotInput, setRemoteThreebotInput] = useState("");
-  const [remoteBridgeInput, setRemoteBridgeInput] = useState("");
   const [setupError, setSetupError] = useState<string | null>(null);
   const [manualPairOpen, setManualPairOpen] = useState(false);
   const [manualPairToken, setManualPairToken] = useState("");
-  // v0.8.0 onboarding wizard
-  const [wizardView, setWizardView] = useState<WizardView>("where");
-  const [approvalStep, setApprovalStep] = useState<1 | 2>(1);
-  const [approvingUrl, setApprovingUrl] = useState<string | null>(null);
+  // v0.9.0 single code-first onboarding + SW-owned approval attempt
+  const [wizardView, setWizardView] = useState<WizardView>("code");
+  const [onboardingOverride, setOnboardingOverride] = useState(false);
+  const [myAttemptId, setMyAttemptId] = useState<string | null>(null);
+  const [approvalUrl, setApprovalUrl] = useState<string | null>(null);
   const [localProbe, setLocalProbe] = useState<LocalProbeState>({ phase: "checking", bridge: null, threebot: null });
   const [codeInput, setCodeInput] = useState("");
   const [activating, setActivating] = useState(false);
-  const [activityCopied, setActivityCopied] = useState<"idle" | "copied" | "failed">("idle");
   const [commandCopied, setCommandCopied] = useState<"idle" | "copied" | "failed">("idle");
   const [noCodeOpen, setNoCodeOpen] = useState(false);
-  const [remoteAddressInvalid, setRemoteAddressInvalid] = useState(false);
-  const [remoteAdvancedOpen, setRemoteAdvancedOpen] = useState(false);
   const [manualAdvancedOpen, setManualAdvancedOpen] = useState(false);
   const [manualAdvancedThreebot, setManualAdvancedThreebot] = useState("");
   const [manualAdvancedBridge, setManualAdvancedBridge] = useState("");
   const [manualAdvancedCode, setManualAdvancedCode] = useState("");
   const [manualAdvancedError, setManualAdvancedError] = useState<string | null>(null);
-  const [bridgeOnlyChecked, setBridgeOnlyChecked] = useState(false);
-  const [embedApprovalCheck, setEmbedApprovalCheck] = useState<"idle" | "checking" | "present" | "absent">("idle");
-  // v0.8.0 MCP config guide card (secret lives only in React state, never storage/logs)
+  // v0.9.0 MCP config guide card (secret lives only in React state, never storage/logs)
   const [mcpCard, setMcpCard] = useState<McpCardState | null>(null);
   const [manualBotSlug, setManualBotSlug] = useState("");
   const [alwaysOpenForId, setAlwaysOpenForId] = useState<string | null>(null);
   const [alwaysScope, setAlwaysScope] = useState<"origin" | "all" | "">("");
+  const [confirmMoreOpen, setConfirmMoreOpen] = useState(false);
+  const [confirmDetailOpen, setConfirmDetailOpen] = useState(false);
+  const confirmBackdropRef = useRef<HTMLDivElement | null>(null);
+  const confirmCardRef = useRef<HTMLDivElement | null>(null);
+  const confirmDenyRef = useRef<HTMLButtonElement | null>(null);
+  const confirmPrevFocusRef = useRef<HTMLElement | null>(null);
   const [blockedText, setBlockedText] = useState("");
   const [sensitiveText, setSensitiveText] = useState("");
   const [compatText, setCompatText] = useState(false);
@@ -544,6 +508,8 @@ export function App() {
   const threebotOrigin = useMemo(() => originOf(sw.threebotUrl), [sw.threebotUrl]);
   const iframeSrc = useMemo(() => (threebotOrigin ? `${threebotOrigin}/?embed=sidepanel` : ""), [threebotOrigin]);
   const iframeAllowed = Boolean(sw.threebotPaired && embedStatus?.dnrReady);
+  const setupComplete = deriveSetupComplete(sw.paired, sw.threebotPaired, sw.embedMode);
+  const connectedNoEmbed = setupComplete && !sw.threebotPaired && sw.embedMode === "absent";
 
   useEffect(() => { contextRef.current = context; }, [context]);
 
@@ -567,37 +533,32 @@ export function App() {
     } catch { /* ignore */ }
   }, [context?.theme]);
 
+  // v0.9.0 approval attempt (SW-owned): the view derives from attemptId + status,
+  // never from the boolean `threebotPaired` (fixes the re-authorization freeze).
   useEffect(() => {
-    if (!sw.threebotPaired) return;
-    setApprovingCode(null);
-    setApprovingUrl(null);
-    setManualPairOpen(false);
-    setManualPairToken("");
-    if (!sw.paired) {
+    const approval = sw.threebotApproval;
+    if (!myAttemptId || !approval) return;
+    if (approval.attemptId !== myAttemptId) return;
+    if (approval.status === "approved") {
+      setStatusAnnouncement("Chat integrado listo.");
+      setMyAttemptId(null);
+      setApprovalUrl(null);
       setWizardView("code");
-      setApprovalStep(2);
+      setOnboardingOverride(false);
+      bumpedForPairRef.current = false;
     }
-  }, [sw.threebotPaired, sw.paired]);
+  }, [myAttemptId, sw.threebotApproval?.attemptId, sw.threebotApproval?.status]);
 
-  // Reset transient onboarding states when pairing is forgotten.
+  // Reset transient onboarding/approval states when pairing is forgotten.
   useEffect(() => {
-    if (!sw.paired) {
-      setBridgeOnlyChecked(false);
-      setEmbedApprovalCheck("idle");
-    }
+    if (sw.paired) return;
+    setMyAttemptId(null);
+    setApprovalUrl(null);
+    setWizardView("code");
+    setOnboardingOverride(false);
   }, [sw.paired]);
 
-  // Keep remote URL inputs aligned with saved config when switching modes or reloading.
-  useEffect(() => {
-    if (!remoteThreebotInput && sw.threebotUrl && !sw.threebotUrl.includes("127.0.0.1") && !sw.threebotUrl.includes("localhost")) {
-      setRemoteThreebotInput(sw.threebotUrl);
-    }
-    if (!remoteBridgeInput && sw.bridgeWssUrl && !sw.bridgeWssUrl.includes("127.0.0.1") && !sw.bridgeWssUrl.includes("localhost")) {
-      setRemoteBridgeInput(sw.bridgeWssUrl);
-    }
-  }, [sw.threebotUrl, sw.bridgeWssUrl]);
-
-  // v0.8.0 reliable local detection (Ada §4): parallel probes, localhost fallback,
+  // v0.9.0 reliable local detection (Ada §4): parallel probes, localhost fallback,
   // 1.5 s timeout, one automatic retry after 2 s, re-probe on focus/visibilitychange.
   const localProbeSeq = useRef(0);
   const localRetryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -627,19 +588,19 @@ export function App() {
   }, []);
   runLocalProbeRef.current = runLocalProbe;
 
-  const missingConnection = !sw.paired || !sw.threebotPaired;
-  const onboardingActive = missingConnection;
-  const showOnboarding = onboardingActive && sw.tasks.length === 0;
+  const approvalFlowActive = wizardView === "approve" && Boolean(myAttemptId) && sw.threebotApproval?.status !== "approved";
+  const onboardingActive = !setupComplete || onboardingOverride || approvalFlowActive;
+  const showOnboarding = approvalFlowActive || (onboardingActive && sw.tasks.length === 0);
 
   useEffect(() => {
-    if (!showOnboarding) return;
+    if (!showOnboarding || wizardView === "approve") return;
     void runLocalProbeRef.current();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showOnboarding]);
+  }, [showOnboarding, wizardView]);
 
   useEffect(() => {
     const onVisibility = () => {
-      if (document.visibilityState === "visible" && onboardingActive) {
+      if (document.visibilityState === "visible" && onboardingActive && wizardView !== "approve") {
         void runLocalProbeRef.current();
       }
     };
@@ -651,27 +612,21 @@ export function App() {
         localRetryTimer.current = null;
       }
     };
-  }, [onboardingActive]);
+  }, [onboardingActive, wizardView]);
 
-  // If the bridge is paired but Threebot embed is not, detect whether Threebot has
-  // Embed v3 (/api/browser-devices/self). 404/non-JSON => upstream mode (ready for MCP).
+  // Persist Embed v3 capability on each panel opening (non-blocking): absent/upstream
+  // reaches setupComplete without an embedded chat; present offers the approval step.
   useEffect(() => {
-    if (!sw.paired || sw.threebotPaired) return;
+    if (!sw.paired) return;
     let cancelled = false;
-    setEmbedApprovalCheck("checking");
     void (async () => {
-      const cap = await probeEmbedCapability(sw.threebotUrl);
+      const mode = await probeEmbedCapability(sw.threebotUrl);
       if (cancelled) return;
-      setBridgeOnlyChecked(true);
-      setEmbedApprovalCheck(cap);
-      if (cap === "present") {
-        setWizardView((v) => (v === "approve" ? v : "approveReady"));
-      } else {
-        setWizardView((v) => (v === "approve" ? v : "bridgeOnly"));
-      }
+      if (swRef.current.embedMode === mode) return;
+      await client.request({ type: "setEmbedMode", embedMode: mode }).catch(() => {});
     })();
     return () => { cancelled = true; };
-  }, [sw.paired, sw.threebotPaired, sw.threebotUrl]);
+  }, [client, sw.paired, sw.threebotUrl]);
 
   // Sync live bot name/color/avatar to SW so the in-page overlay matches the active Bot.
   useEffect(() => {
@@ -779,17 +734,17 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [settingsOpen]);
 
-  const swRef = useRef(sw);
-  useEffect(() => { swRef.current = sw; }, [sw]);
-
   const postActiveTab = useCallback(async () => {
     const iframe = iframeRef.current;
     if (!iframe?.contentWindow || !threebotOrigin) return;
     const ctx = contextRef.current;
     const active = await client.request<any>({ type: "getActiveTab" }).catch(() => null);
     const botSlug = ctx?.bot?.slug ?? "";
-    const botEnabled = Boolean(
-      botSlug && (swRef.current.allowAllBots ? !swRef.current.blockedBots.includes(botSlug) : swRef.current.enabledBots.includes(botSlug)),
+    const botEnabled = isBotAllowed(
+      swRef.current.allowAllBots,
+      swRef.current.blockedBots,
+      swRef.current.enabledBots,
+      botSlug,
     );
     const bridgeUp = swRef.current.wsState === "connected";
     let shareable = false;
@@ -834,6 +789,13 @@ export function App() {
         postActiveTab();
         postTasks();
       } else if (msg.type === "threebot:context") {
+        const raw = event.data as { bot?: { slug?: unknown } } | null;
+        if (msg.bot === null && raw && typeof raw.bot === "object" && raw.bot !== null && typeof raw.bot.slug === "string") {
+          void client.request({
+            type: "logPanelEvent",
+            message: `Se descartó un Bot con slug no canónico: ${raw.bot.slug.slice(0, 64)}`,
+          }).catch(() => {});
+        }
         setContext({ bot: msg.bot, threadId: msg.threadId, mcp: msg.mcp, ...(msg.theme ? { theme: msg.theme } : {}) });
       } else if (msg.type === "threebot:share-request") {
         void (async () => {
@@ -889,6 +851,7 @@ export function App() {
   const mcpCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mcpCheckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mcpSecretTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mcpRevealTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wizardTitleRef = useRef<HTMLHeadingElement | null>(null);
   const commandResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -924,61 +887,40 @@ export function App() {
     }
   };
 
-  const approveInThreebot = useCallback(async (
-    overrideUrl?: string,
-    overrideBridge?: string,
-    options?: { step?: 1 | 2; fromWizard?: boolean; skipPermission?: boolean },
-  ): Promise<boolean> => {
+  const beginThreebotApproval = useCallback(async (): Promise<boolean> => {
     setSetupError(null);
-    const rawUrl = (overrideUrl ?? swRef.current.threebotUrl).trim();
-    const checkedUrl = normalizeThreebotUrl(rawUrl);
-    if (!checkedUrl.ok) {
-      setSetupError("Introduce una dirección web válida que empiece por https://");
+    const res = await client.request<any>({ type: "beginThreebotPairing" }).catch(() => null);
+    if (!res?.ok) {
+      const code = typeof res?.error === "string" ? res.error : "";
+      const map: Record<string, string> = {
+        host_permission_missing: "Permite el acceso a Threebot para continuar. Puedes volver a intentarlo.",
+        not_paired: "Primero vincula el navegador con el servidor.",
+        embed_absent: "Esta versión de Threebot no permite abrir el chat aquí.",
+        invalid_threebot_url: "La dirección de Threebot no es válida.",
+      };
+      setSetupError(map[code] || "No pudimos iniciar la autorización en Threebot.");
       return false;
     }
-    const targetUrl = checkedUrl.url;
-    const targetOrigin = originOf(targetUrl);
-    if (!targetOrigin) {
-      setSetupError("Introduce una dirección web válida que empiece por https://");
-      return false;
+    setMyAttemptId(typeof res.attemptId === "string" ? res.attemptId : null);
+    setApprovalUrl(typeof res.approvalUrl === "string" ? res.approvalUrl : null);
+    setWizardView("approve");
+    if (typeof res.approvalUrl === "string" && res.approvalUrl) {
+      await chrome.tabs.create({ url: res.approvalUrl }).catch(() => {});
     }
-    let normalizedBridge: string | null = null;
-    if (overrideBridge) {
-      const checkedBridge = normalizeBridgeWssUrl(overrideBridge.trim());
-      if (!checkedBridge.ok) {
-        setSetupError("URL del bridge inválida (usa wss://… para remoto o ws://127.0.0.1:3791/ws para local).");
-        return false;
-      }
-      normalizedBridge = checkedBridge.url;
-    }
-    if (!options?.skipPermission) {
-      // Request optional host permission DIRECTLY inside the user click gesture (Vera P1).
-      const granted = await requestOriginAccess(targetOrigin);
-      if (!granted) {
-        setSetupError("Permite el acceso a Threebot para continuar. Puedes volver a intentarlo.");
-        return false;
-      }
-    }
-    if (overrideUrl || overrideBridge) {
-      await client.request({
-        type: "updateSettings",
-        threebotUrl: targetUrl,
-        ...(normalizedBridge ? { bridgeWssUrl: normalizedBridge } : {}),
-      }).catch(() => {});
-      if (normalizedBridge) setPairUrl(normalizedBridge);
-    }
-    const nonce = crypto.randomUUID();
-    const code = randomVerificationCode();
-    setApprovalStep(options?.step ?? 1);
-    setApprovingCode(code);
-    await client.request({ type: "beginThreebotPairing", nonce }).catch(() => {});
-    const extId = chrome.runtime.id;
-    const url = `${targetOrigin}/?pair-browser=1#ext=${extId}&n=${encodeURIComponent(nonce)}&c=${code}`;
-    setApprovingUrl(url);
-    if (options?.fromWizard) setWizardView("approve");
-    await chrome.tabs.create({ url }).catch(() => {});
     return true;
   }, [client]);
+
+  const authorizeEmbed = useCallback(async (): Promise<boolean> => {
+    setSetupError(null);
+    if (!threebotOrigin) return false;
+    const granted = await requestOriginAccess(threebotOrigin);
+    if (!granted) {
+      setSetupError("Permite el acceso a Threebot para continuar. Puedes volver a intentarlo.");
+      return false;
+    }
+    await client.request({ type: "recheckPermissions" }).catch(() => {});
+    return beginThreebotApproval();
+  }, [beginThreebotApproval, client, threebotOrigin]);
 
   const copyText = async (text: string): Promise<boolean> => {
     try {
@@ -990,7 +932,7 @@ export function App() {
   };
 
   const copySetupCommand = async () => {
-    const ok = await copyText("node bridge/cli.mts pair --ttl 24h");
+    const ok = await copyText("npm run pair");
     setCommandCopied(ok ? "copied" : "failed");
     setStatusAnnouncement(ok ? "Copiado ✓" : "No se pudo copiar. Selecciona y copia el comando");
     if (commandResetTimerRef.current) clearTimeout(commandResetTimerRef.current);
@@ -1035,30 +977,32 @@ export function App() {
         const rawError = typeof res?.error === "string" ? res.error : "";
         let message = rawError;
         if (!rawError || /No se puede conectar al bridge|timeout/i.test(rawError)) {
-          message = "No pudimos conectar. Comprueba que el servidor esté encendido y vuelve a intentarlo";
+          message = "No pudimos conectar. Comprueba que Threebot Browser está abierto en el otro equipo y vuelve a intentarlo.";
         } else if (/Código (caducado|inválido)|quemado/i.test(rawError)) {
-          message = "Este código ya no sirve. Genera uno nuevo e inténtalo otra vez";
+          message = "Este código ya no sirve. Genera uno nuevo y vuelve a intentarlo.";
         }
         setSetupError(message);
         return;
       }
-      // 3. Embed v3 capability probe: 401/200 JSON opens the approval tab automatically;
-      // 404/upstream leaves the browser connected and ready for MCP without embedded chat.
+      // 3. Embed v3 capability probe + persisted embedMode (ADA-16): present opens the
+      // automatic approval step; absent reaches setupComplete without embedded chat.
       const embed = await probeEmbedCapability(preview.threebotUrl);
+      await client.request({ type: "setEmbedMode", embedMode: embed }).catch(() => {});
       if (embed === "present") {
         setCodeInput("");
-        await approveInThreebot(preview.threebotUrl, undefined, { step: 2, fromWizard: true, skipPermission: true });
+        await beginThreebotApproval();
         setStatusAnnouncement("Navegador conectado. Continúa en Threebot para autorizar el chat.");
       } else {
         setCodeInput("");
-        setWizardView("bridgeOnly");
-        setStatusAnnouncement("Navegador conectado y listo para MCP.");
+        setWizardView("code");
+        setOnboardingOverride(false);
+        setStatusAnnouncement("Navegador conectado. Esta versión de Threebot no permite abrir el chat aquí.");
       }
     } finally {
       activatingRef.current = false;
       setActivating(false);
     }
-  }, [client, approveInThreebot]);
+  }, [client, beginThreebotApproval]);
 
   const activateSetup = async () => {
     if (activatingRef.current) return;
@@ -1128,12 +1072,13 @@ export function App() {
     setStatusAnnouncement(accept ? "Dirección de Threebot actualizada." : "Se mantuvo la dirección actual de Threebot.");
   };
 
-  // ---------------------------------------------------------------- v0.8.0 MCP config guide
+  // ---------------------------------------------------------------- v0.9.0 MCP config guide (compact, non-destructive)
 
   const clearMcpTimers = () => {
     if (mcpCopyTimerRef.current) { clearTimeout(mcpCopyTimerRef.current); mcpCopyTimerRef.current = null; }
     if (mcpCheckTimerRef.current) { clearTimeout(mcpCheckTimerRef.current); mcpCheckTimerRef.current = null; }
     if (mcpSecretTimerRef.current) { clearTimeout(mcpSecretTimerRef.current); mcpSecretTimerRef.current = null; }
+    if (mcpRevealTimerRef.current) { clearTimeout(mcpRevealTimerRef.current); mcpRevealTimerRef.current = null; }
   };
 
   const closeMcpCard = useCallback((announce?: string) => {
@@ -1144,42 +1089,77 @@ export function App() {
     mcpOpenerRef.current = null;
     if (opener && document.contains(opener) && document.visibilityState === "visible") {
       try { opener.focus(); } catch { /* ignore */ }
+    } else {
+      try { settingsBtnRef.current?.focus(); } catch { /* ignore */ }
     }
   }, []);
 
+  // 10-minute TTL clears ONLY the secret value; the card and other fields stay mounted.
   useEffect(() => {
-    if (!mcpCard?.data?.headerValue) return;
-    mcpSecretTimerRef.current = setTimeout(() => {
+    if (!mcpCard?.data?.headerValue || mcpCard.fetchedAt === null) return;
+    const remaining = Math.max(0, mcpCard.fetchedAt + MCP_SECRET_TTL_MS - Date.now());
+    const run = () => {
       mcpSecretTimerRef.current = null;
-      setMcpCard(null);
-      mcpOpenerRef.current = null;
-      setStatusAnnouncement("El valor privado se borró de la pantalla.");
-    }, MCP_SECRET_TTL_MS);
+      setMcpCard((cur) => expireMcpSecretIfDue(cur, Date.now()));
+      setStatusAnnouncement("El valor privado se ocultó por seguridad.");
+    };
+    if (remaining <= 0) { run(); return; }
+    mcpSecretTimerRef.current = setTimeout(run, remaining + 25);
     return () => {
       if (mcpSecretTimerRef.current) {
         clearTimeout(mcpSecretTimerRef.current);
         mcpSecretTimerRef.current = null;
       }
     };
-  }, [mcpCard?.data?.headerValue]);
+  }, [mcpCard?.data?.headerValue, mcpCard?.fetchedAt]);
 
+  // Only the user closes the guide (Cerrar or Esc). visibilitychange: hidden masks
+  // the secret value and cancels reveal; it never clears headerValue or unmounts the card.
   useEffect(() => {
     const onVisibility = () => {
       if (document.visibilityState !== "hidden") return;
-      clearMcpTimers();
-      setMcpCard((cur) => (cur ? null : cur));
-      mcpOpenerRef.current = null;
+      if (mcpRevealTimerRef.current) {
+        clearTimeout(mcpRevealTimerRef.current);
+        mcpRevealTimerRef.current = null;
+      }
+      setMcpCard((cur) => maskMcpCardOnHidden(cur));
     };
     document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      document.removeEventListener("visibilitychange", onVisibility);
-      clearMcpTimers();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    return () => document.removeEventListener("visibilitychange", onVisibility);
   }, []);
 
+  // Escape closes the MCP guide (unless a permission modal is active).
+  useEffect(() => {
+    if (!mcpCard) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || document.querySelector(".tb-confirm-backdrop")) return;
+      e.preventDefault();
+      closeMcpCard();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mcpCard, closeMcpCard]);
+
+  // Focus the guide title when opened.
+  useEffect(() => {
+    if (mcpCard) mcpTitleRef.current?.focus();
+  }, [Boolean(mcpCard)]);
+
+  // Live confirmation for the same bot while the card is open -> success state,
+  // secret cleared immediately, card remains until the user closes it.
+  const prevContextMcpRef = useRef<{ slug: string | null; mcp: string | null }>({ slug: null, mcp: null });
+  useEffect(() => {
+    const slug = context?.bot?.slug ?? null;
+    const mcp = context?.mcp ?? null;
+    const prev = prevContextMcpRef.current;
+    prevContextMcpRef.current = { slug, mcp };
+    if (slug && mcp === "registered" && !(prev.slug === slug && prev.mcp === "registered")) {
+      setMcpCard((cur) => markMcpCardRegistered(cur, slug, mcp));
+    }
+  }, [context?.bot?.slug, context?.mcp]);
+
   const botAllowedOnDevice = (slug: string, state: SwState): boolean =>
-    state.allowAllBots ? !state.blockedBots.includes(slug) : state.enabledBots.includes(slug);
+    isBotAllowed(state.allowAllBots, state.blockedBots, state.enabledBots, slug);
 
   const fetchMcpConfigFor = useCallback(async (mode: "embed" | "manual", slug: string, name: string | null, gesture: boolean) => {
     setMcpCard((cur) => (cur && cur.slug === slug && cur.mode === mode
@@ -1203,6 +1183,10 @@ export function App() {
           loading: false,
           errorCode: null,
           errorMessage: null,
+          fetchedAt: Date.now(),
+          secretState: "live",
+          success: false,
+          revealed: false,
           data: {
             botSlug: typeof res.botSlug === "string" ? res.botSlug : slug,
             serverName: typeof res.serverName === "string" ? res.serverName : "mybrowser",
@@ -1215,7 +1199,7 @@ export function App() {
         };
       }
       const code = typeof res?.error?.code === "string" ? res.error.code : "unknown";
-      return { ...cur, loading: false, data: null, errorCode: code, errorMessage: mcpConfigErrorMessage(code, slug, name) };
+      return { ...cur, loading: false, errorCode: code, errorMessage: mcpConfigErrorMessage(code, slug, name) };
     });
   }, [client]);
 
@@ -1233,14 +1217,15 @@ export function App() {
     setMcpCard({
       mode: "embed", slug, name, loading: true, data: null, errorCode: null, errorMessage: null,
       revealed: false, copiedField: null, copyStatus: "", checkState: "idle", checkMessage: "",
-      manualSlugInput: slug, manualError: null,
+      manualSlugInput: slug, manualError: null, fetchedAt: null, secretState: "live", success: false,
     });
     void fetchMcpConfigFor("embed", slug, name, gesture);
   };
 
   const openManualMcpCard = (opener?: HTMLElement | null, initialSlug?: string, autoFetch = false) => {
     const raw = (initialSlug ?? "").trim();
-    const slug = isValidBotSlug(raw) ? raw : "";
+    const norm = normalizeManualSlug(raw);
+    const slug = norm.slug ?? "";
     const gesture = userGestureActive();
     const allowed = slug ? botAllowedOnDevice(slug, swRef.current) : false;
     mcpOpenerRef.current = opener ?? null;
@@ -1249,7 +1234,7 @@ export function App() {
       loading: autoFetch && Boolean(slug) && allowed && gesture,
       data: null, errorCode: null, errorMessage: null,
       revealed: false, copiedField: null, copyStatus: "", checkState: "idle", checkMessage: "",
-      manualSlugInput: raw, manualError: null,
+      manualSlugInput: raw, manualError: null, fetchedAt: null, secretState: "live", success: false,
     });
     if (autoFetch && slug && allowed && gesture) {
       void fetchMcpConfigFor("manual", slug, null, true);
@@ -1258,19 +1243,20 @@ export function App() {
 
   const unblockManualBot = async () => {
     if (!mcpCard || mcpCard.mode !== "manual") return;
-    const slug = mcpCard.manualSlugInput.trim();
-    if (!isValidBotSlug(slug)) {
+    const norm = normalizeManualSlug(mcpCard.manualSlugInput);
+    if (!norm.slug) {
       setMcpCard((cur) => (cur ? { ...cur, manualError: "Identificador de Bot inválido." } : cur));
       return;
     }
-    await client.request({ type: "enableBot", botSlug: slug }).catch(() => {});
-    setMcpCard((cur) => (cur ? { ...cur, slug, manualError: null } : cur));
+    await client.request({ type: "enableBot", botSlug: norm.slug }).catch(() => {});
+    setMcpCard((cur) => (cur ? { ...cur, slug: norm.slug!, manualError: null } : cur));
   };
 
   const submitManualMcp = async () => {
     if (!mcpCard || mcpCard.mode !== "manual") return;
-    const slug = mcpCard.manualSlugInput.trim();
-    if (!isValidBotSlug(slug)) {
+    const norm = normalizeManualSlug(mcpCard.manualSlugInput);
+    const slug = norm.slug;
+    if (!slug) {
       setMcpCard((cur) => (cur ? { ...cur, manualError: "Identificador de Bot inválido." } : cur));
       return;
     }
@@ -1279,11 +1265,29 @@ export function App() {
       setMcpCard((cur) => (cur ? { ...cur, slug, manualError: "Este Bot está bloqueado en este navegador." } : cur));
       return;
     }
-    setMcpCard((cur) => (cur ? { ...cur, slug, name: null, manualError: null, errorCode: null, errorMessage: null } : cur));
+    setMcpCard((cur) => (cur ? { ...cur, slug, name: null, manualSlugInput: slug, manualError: null, errorCode: null, errorMessage: null } : cur));
     await fetchMcpConfigFor("manual", slug, null, gesture);
   };
 
-  const copyMcpField = async (field: "name" | "url" | "headerName" | "value", value: string) => {
+  const toggleMcpReveal = () => {
+    const card = mcpCard;
+    if (!card?.data?.headerValue) return;
+    if (mcpRevealTimerRef.current) {
+      clearTimeout(mcpRevealTimerRef.current);
+      mcpRevealTimerRef.current = null;
+    }
+    if (card.revealed) {
+      setMcpCard({ ...card, revealed: false });
+      return;
+    }
+    setMcpCard({ ...card, revealed: true });
+    mcpRevealTimerRef.current = setTimeout(() => {
+      mcpRevealTimerRef.current = null;
+      setMcpCard((cur) => maskMcpCardOnHidden(cur));
+    }, MCP_REVEAL_MAX_MS);
+  };
+
+  const copyMcpField = async (field: "name" | "type" | "url" | "headerName" | "value", value: string) => {
     let ok = false;
     try {
       await navigator.clipboard.writeText(value);
@@ -1370,7 +1374,7 @@ export function App() {
   };
 
   const toggleBot = async (slug: string) => {
-    const currentlyAllowed = sw.allowAllBots ? !sw.blockedBots.includes(slug) : sw.enabledBots.includes(slug);
+    const currentlyAllowed = isBotAllowed(sw.allowAllBots, sw.blockedBots, sw.enabledBots, slug);
     await client.request({ type: currentlyAllowed ? "disableBot" : "enableBot", botSlug: slug }).catch(() => {});
   };
 
@@ -1463,7 +1467,7 @@ export function App() {
   const currentBotName = context?.bot?.name ?? null;
   const currentBotSlug = context?.bot?.slug ?? "";
   const currentBotEnabled = Boolean(
-    currentBotSlug && (sw.allowAllBots ? !sw.blockedBots.includes(currentBotSlug) : sw.enabledBots.includes(currentBotSlug)),
+    currentBotSlug && isBotAllowed(sw.allowAllBots, sw.blockedBots, sw.enabledBots, currentBotSlug),
   );
   const serverConnected = sw.paired && sw.wsState === "connected";
   const serverRevoked = sw.wsState === "revoked";
@@ -1471,12 +1475,13 @@ export function App() {
   const serverUnavailable = sw.paired && !serverConnected && !serverReconnecting;
   const mcpFeatureAvailable = sw.welcomeFeatures.includes("bot.mcpConfig");
   const showMcpActivateCta = Boolean(
-    sw.threebotPaired && serverConnected && context?.bot && currentBotEnabled && context.mcp === "missing" && mcpFeatureAvailable,
+    serverConnected && context?.bot && currentBotEnabled && context.mcp === "missing" && mcpFeatureAvailable,
   );
 
-  // All 3+1 conditions must be confirmed simultaneously before promising that the bot can use the browser.
+  // All conditions confirmed simultaneously before promising that the bot can use the browser.
+  // mcpSeenAt never degrades registered -> ready (it is only a chat-session hint in diagnosis).
   const canBotUseBrowser = Boolean(
-    sw.threebotPaired && serverConnected && context !== null && currentBotEnabled && diagMcp.ok,
+    sw.threebotPaired && serverConnected && context !== null && context.bot !== null && currentBotEnabled && diagMcp.ok,
   );
 
   const liveTasks = sw.tasks;
@@ -1485,7 +1490,12 @@ export function App() {
   const singleTask = taskCount === 1 ? liveTasks[0]! : null;
 
   const isTaskStopping = (t: SwTask) => Boolean(t.stopping || localStoppingIds[t.taskId] || localStoppingAll);
-  const effectiveStates = new Set(liveTasks.map((t) => (isTaskStopping(t) ? "stopping" : t.state)));
+  const derivedTaskState = (t: SwTask): string => {
+    if (isTaskStopping(t)) return "stopping";
+    if (t.state === "human_control" || t.state === "paused_offline" || t.state === "ended") return t.state;
+    return t.acting ? "active" : "standby";
+  };
+  const effectiveStates = new Set(liveTasks.map(derivedTaskState));
   const hasMixedStates = taskCount > 1 && effectiveStates.size > 1;
   const anyHumanControl = liveTasks.some((t) => t.state === "human_control");
 
@@ -1504,14 +1514,19 @@ export function App() {
         stripTone = "human";
         stripHeadline = `Tú tienes el control · ${tabLabel}`;
         if (!serverConnected) stripSubnote = "Sin conexión con el servidor; mantienes el control.";
-      } else if (singleTask.state === "active") {
-        stripTone = "working";
-        stripHeadline = `${botLabel} está trabajando · ${tabLabel}`;
       } else if (singleTask.state === "paused_offline") {
         stripTone = "warning";
         stripHeadline = serverReconnecting
           ? `Tarea en pausa · reconectando (${tabLabel})`
           : `Tarea en pausa · sin conexión (${tabLabel})`;
+      } else if (singleTask.acting) {
+        stripTone = "working";
+        stripHeadline = `${botLabel} está trabajando · ${tabLabel}`;
+      } else if (singleTask.state === "active") {
+        stripTone = "neutral";
+        stripHeadline = singleTask.kind === "shared"
+          ? `Compartida con ${botLabel} · en espera`
+          : `${botLabel} · en espera · ${tabLabel}`;
       } else {
         stripTone = "neutral";
         stripHeadline = `La tarea está en espera · ${tabLabel}`;
@@ -1538,7 +1553,7 @@ export function App() {
         stripHeadline = `En espera · ${counts}`;
       }
     }
-  } else if (!sw.threebotPaired) {
+  } else if (sw.embedMode === "present" && !sw.threebotPaired) {
     stripTone = "warning";
     stripHeadline = "Autoriza este navegador en Threebot";
   } else if (!sw.paired) {
@@ -1555,26 +1570,32 @@ export function App() {
     stripHeadline = "Puedes chatear · El control del navegador no está disponible";
   } else if (context === null) {
     stripTone = "neutral";
-    stripHeadline = "Comprobando disponibilidad…";
-  } else if (canBotUseBrowser && currentBotName) {
-    stripTone = "ready";
-    stripHeadline = `${currentBotName} puede usar el navegador`;
-  } else {
+    stripHeadline = connectedNoEmbed ? "Navegador conectado" : "Comprobando disponibilidad…";
+  } else if (context.bot === null) {
+    stripTone = "neutral";
+    stripHeadline = "Navegador conectado · Elige un asistente";
+    stripSubnote = null;
+  } else if (!currentBotEnabled) {
     stripTone = "warning";
-    const who = currentBotName ?? "Este asistente";
-    if (showMcpActivateCta) {
-      stripHeadline = `Navegador conectado · ${who} aún no está configurado`;
-      stripSubnote = null;
-    } else {
-      stripHeadline = `Navegador conectado · ${who} aún no puede usarlo`;
-      stripSubnote = !currentBotEnabled
-        ? "Habilítalo en este navegador para darle acceso."
-        : context?.mcp === "missing" && !mcpFeatureAvailable
-          ? `Actualiza el puente para ver los datos aquí; mientras tanto: node bridge/cli.mts bot-token ${currentBotSlug}.`
-          : diagMcp.shortReason
-            ? `Motivo: ${diagMcp.shortReason}.`
-            : null;
-    }
+    stripHeadline = `${currentBotName ?? currentBotSlug} está bloqueado en este navegador`;
+    stripSubnote = "Permítelo en este navegador para darle acceso.";
+  } else if (diagMcp.ok) {
+    stripTone = "ready";
+    stripHeadline = diagMcp.headline;
+  } else if (context.mcp === "missing") {
+    stripTone = "warning";
+    stripHeadline = diagMcp.headline;
+    stripSubnote = !mcpFeatureAvailable
+      ? `Actualiza el puente para ver los datos aquí; mientras tanto: npm run bot-token -- ${currentBotSlug}.`
+      : null;
+  } else if (context.mcp === "disabled") {
+    stripTone = "warning";
+    stripHeadline = diagMcp.headline;
+    stripSubnote = `Actívalo en Ajustes → Apps de ${currentBotName ?? currentBotSlug}.`;
+  } else {
+    stripTone = "neutral";
+    stripHeadline = diagMcp.headline;
+    stripSubnote = null;
   }
 
   // Announce meaningful transitions to screen readers once (never flapping reconnects or timer ticks).
@@ -1629,23 +1650,125 @@ export function App() {
 
   const showTaskActionRow = taskCount > 0;
   const showQuickConnectAction =
-    sw.threebotPaired && taskCount === 0 && !showOnboarding && (
+    taskCount === 0 && !showOnboarding && (
       !sw.paired
       || serverRevoked
       || serverUnavailable
-      || (serverConnected && context !== null && !canBotUseBrowser)
+      || (serverConnected && Boolean(context?.bot) && !canBotUseBrowser)
     );
+
+  const retryMcpCheck = () => {
+    setFrameKey((k) => k + 1);
+    setStatusAnnouncement("Comprobando de nuevo…");
+  };
 
   const recording = activeRecordingTask?.recording ?? null;
   const recordingStopping = Boolean(
     activeRecordingTask && (recording?.stopping || localStoppingRecIds[activeRecordingTask.taskId]),
   );
   const codeState = useMemo(() => evaluateCodeInput(codeInput, localProbe), [codeInput, localProbe]);
-  const wizardStep: 1 | 2 = (sw.threebotPaired && !sw.paired) || wizardView === "code" || wizardView === "approveReady" || (wizardView === "approve" && approvalStep === 2) ? 2 : 1;
-  const mcpCardManualAllowed = mcpCard ? botAllowedOnDevice(mcpCard.slug, sw) : false;
+  const approvalPhase = approvalFlowActive
+    ? (!sw.threebotApproval || sw.threebotApproval.attemptId !== myAttemptId ? "superseded" : sw.threebotApproval.status)
+    : null;
+  const approvalCode = approvalFlowActive && sw.threebotApproval?.attemptId === myAttemptId
+    ? (sw.threebotApproval?.verificationCode ?? "")
+    : "";
+  const manualSlugNorm = normalizeManualSlug(manualBotSlug);
+  const botInputNorm = normalizeManualSlug(botInput);
+  const mcpCardManualNorm = mcpCard?.mode === "manual" ? normalizeManualSlug(mcpCard.manualSlugInput) : { slug: null, changed: false };
+  const activeConfirm = sw.pendingConfirmations[0] ?? null;
+
+  // Permission modal focus/focus-trap/background-inert contract (Iris §4).
+  useEffect(() => {
+    if (!activeConfirm) return;
+    confirmPrevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setConfirmMoreOpen(false);
+    setConfirmDetailOpen(false);
+    setAlwaysOpenForId(null);
+    setAlwaysScope("");
+    return () => {
+      const prev = confirmPrevFocusRef.current;
+      confirmPrevFocusRef.current = null;
+      if (prev && document.contains(prev) && !prev.inert) {
+        try { prev.focus(); } catch { /* ignore */ }
+      } else {
+        try { settingsBtnRef.current?.focus(); } catch { /* ignore */ }
+      }
+    };
+  }, [activeConfirm?.id]);
+
+  useEffect(() => {
+    if (!activeConfirm) return;
+    const showingAlways = alwaysOpenForId === activeConfirm.id;
+    if (!showingAlways) {
+      confirmDenyRef.current?.focus();
+    } else {
+      const first = confirmCardRef.current?.querySelector<HTMLElement>(".tb-always-step button:not([disabled])");
+      first?.focus();
+    }
+  }, [activeConfirm?.id, alwaysOpenForId]);
+
+  useEffect(() => {
+    if (!activeConfirm) return;
+    const root = rootRef.current;
+    const modal = confirmBackdropRef.current;
+    if (!root || !modal) return;
+    const changed: Array<[HTMLElement, boolean]> = [];
+    for (const child of Array.from(root.children)) {
+      if (!(child instanceof HTMLElement)) continue;
+      if (child === modal || child.classList.contains("tb-sr-only")) continue;
+      changed.push([child, child.inert]);
+      child.inert = true;
+    }
+    return () => {
+      for (const [el, wasInert] of changed) el.inert = wasInert;
+    };
+  }, [activeConfirm?.id]);
+
+  useEffect(() => {
+    if (!activeConfirm) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        const id = activeConfirm.id;
+        setAlwaysOpenForId(null);
+        setAlwaysScope("");
+        setConfirmMoreOpen(false);
+        setConfirmDetailOpen(false);
+        void client.request({ type: "confirmResult", id, decision: "denied", approved: false }).catch(() => {});
+        return;
+      }
+      if (e.key !== "Tab") return;
+      const card = confirmCardRef.current;
+      if (!card) return;
+      const focusables = Array.from(card.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), [href], select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      )).filter((el) => !el.hasAttribute("hidden") && el.getAttribute("aria-hidden") !== "true" && el.offsetParent !== null);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        return;
+      }
+      const first = focusables[0]!;
+      const last = focusables[focusables.length - 1]!;
+      const active = document.activeElement;
+      if (!card.contains(active)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      } else if (e.shiftKey && active === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => document.removeEventListener("keydown", onKeyDown, true);
+  }, [activeConfirm?.id, client]);
 
   return (
-    <div className={`tb-root ${rootThemeClass}`} style={rootThemeStyle}>
+    <div ref={rootRef} className={`tb-root ${rootThemeClass}`} style={rootThemeStyle}>
       {/* Dedicated WCAG 2.2 status-message live region (never moves focus; excludes recording clock). */}
       <div className="tb-sr-only" role="status" aria-live="polite" aria-atomic="true">
         {statusAnnouncement}
@@ -1728,7 +1851,7 @@ export function App() {
                 Reintentar conexión
               </button>
             )}
-            {serverConnected && context !== null && !canBotUseBrowser && (
+            {serverConnected && context?.bot && !canBotUseBrowser && (
               showMcpActivateCta ? (
                 <button
                   type="button"
@@ -1739,7 +1862,11 @@ export function App() {
                 </button>
               ) : currentBotSlug && !currentBotEnabled ? (
                 <button type="button" className="tb-btn tb-btn-primary" onClick={() => void toggleBot(currentBotSlug)}>
-                  Habilitar {currentBotName ?? currentBotSlug}
+                  Permitir
+                </button>
+              ) : context.mcp === "unknown" ? (
+                <button type="button" className="tb-btn" onClick={retryMcpCheck}>
+                  Reintentar
                 </button>
               ) : (
                 <button type="button" className="tb-btn" onClick={() => setSettingsOpen(true)}>
@@ -1922,150 +2049,159 @@ export function App() {
         </section>
       )}
 
-      {/* v0.8.0 MCP config guide card (in normal flow over the chat; secret only in React state). */}
-      {mcpCard && (
+      {/* v0.9.0 compact MCP config guide card (in normal flow; secret only in React state). */}
+      {mcpCard && (() => {
+        const titleBot = mcpCard.name || mcpCard.slug || "un Bot";
+        const d = mcpCard.data;
+        const hasSecret = typeof d?.headerValue === "string" && d.headerValue.length > 0;
+        return (
         <section id="tb-mcp-guide" className="tb-settings-panel tb-mcp-card" aria-labelledby="tb-mcp-title">
           <div className="tb-menu-head">
-            <h2 id="tb-mcp-title" className="tb-mcp-title">
-              {mcpCard.name ? `Activar navegador en ${mcpCard.name}` : (mcpCard.slug ? `Activar navegador en ${mcpCard.slug}` : "Activar navegador en un Bot")}
+            <h2 id="tb-mcp-title" ref={mcpTitleRef} tabIndex={-1} className="tb-mcp-title">
+              Configurar navegador para {titleBot}
             </h2>
-            <button type="button" className="tb-btn" onClick={() => closeMcpCard()}>
-              Cerrar guía
+            <button type="button" className="tb-btn tb-mcp-close" aria-label="Cerrar guía" title="Cerrar guía" onClick={() => closeMcpCard()}>
+              ×
             </button>
           </div>
-          {mcpCard.mode === "manual" && (
+          {mcpCard.mode === "manual" && !mcpCard.success && (
             <div className="tb-mcp-manual">
-              <label className="tb-field">Identificador del Bot (slug)
+              <div className="tb-row">
                 <input
                   value={mcpCard.manualSlugInput}
                   onChange={(e) => setMcpCard((cur) => (cur ? { ...cur, manualSlugInput: e.target.value, manualError: null } : cur))}
-                  placeholder="tester"
+                  placeholder="slug-del-bot"
+                  aria-label="Identificador del Bot (slug)"
                   autoComplete="off"
                 />
-              </label>
-              {mcpCard.manualError && <p className="tb-error" role="alert">{mcpCard.manualError}</p>}
-              {mcpCard.manualSlugInput.trim() && isValidBotSlug(mcpCard.manualSlugInput.trim()) && !botAllowedOnDevice(mcpCard.manualSlugInput.trim(), sw) ? (
-                <div className="tb-action-row">
+                {mcpCardManualNorm.slug && !botAllowedOnDevice(mcpCardManualNorm.slug, sw) ? (
                   <button type="button" className="tb-btn tb-btn-primary" onClick={() => void unblockManualBot()}>
-                    Permitir y ver datos MCP
+                    Permitir y ver datos
                   </button>
-                </div>
-              ) : (
-                <div className="tb-action-row">
-                  <button type="button" className="tb-btn tb-btn-primary" onClick={() => void submitManualMcp()}>
+                ) : (
+                  <button type="button" className="tb-btn tb-btn-primary" disabled={!mcpCardManualNorm.slug} onClick={() => void submitManualMcp()}>
                     Ver datos MCP
                   </button>
-                </div>
+                )}
+              </div>
+              {mcpCardManualNorm.changed && mcpCardManualNorm.slug && (
+                <p className="tb-hint">Se usará <strong>{mcpCardManualNorm.slug}</strong>.</p>
               )}
-              {mcpCard.slug && (mcpCard.data || mcpCard.loading) && (
-                <p className="tb-hint">
-                  Bot: <strong>{mcpCard.name ?? mcpCard.slug}</strong> · <code>{mcpCard.slug}</code>
-                </p>
-              )}
+              {mcpCard.manualError && <p className="tb-error" role="alert">{mcpCard.manualError}</p>}
             </div>
           )}
-          {mcpCard.loading && <p className="tb-hint" role="status">Obteniendo datos MCP…</p>}
-          {mcpCard.errorMessage && <p className="tb-error" role="alert">{mcpCard.errorMessage}</p>}
-          {mcpCard.data && (
+          {mcpCard.success ? (
+            <div className="tb-mcp-success" role="status">
+              <p><strong>✓ ¡Listo! {titleBot} ya puede usar el navegador</strong></p>
+              <button type="button" className="tb-btn tb-btn-primary" onClick={() => closeMcpCard()}>
+                Cerrar
+              </button>
+            </div>
+          ) : (
             <>
-              <p className="tb-hint">
-                {mcpCard.name
-                  ? <>Agrega estos datos una vez en los ajustes de <strong>{mcpCard.name}</strong> (<code>{mcpCard.slug}</code>).</>
-                  : <>Agrega estos datos una vez en los ajustes de <strong>{mcpCard.slug}</strong>.</>}
-              </p>
-              <ol className="tb-mcp-steps">
-                <li>En el chat de abajo, abre <strong>Ajustes del bot → MCP Servers</strong>.</li>
-                <li>Selecciona <strong>Agregar servidor</strong>. Elige <strong>URL</strong> y pega cada dato en su campo.</li>
-                <li>Selecciona <strong>Verify &amp; save</strong>; después vuelve aquí y comprueba.</li>
-              </ol>
-              <div className="tb-mcp-table" role="table" aria-label="Datos MCP del Bot">
-                <div className="tb-mcp-row" role="row">
-                  <span className="tb-mcp-label" role="rowheader">Name (Nombre)</span>
-                  <span className="tb-mcp-value" role="cell">{mcpCard.data.serverName}</span>
-                  <button
-                    type="button"
-                    className="tb-btn"
-                    onClick={() => void copyMcpField("name", mcpCard.data!.serverName)}
-                  >
-                    {mcpCard.copiedField === "name" ? "Copiado ✓" : "Copiar nombre"}
-                  </button>
-                </div>
-                <div className="tb-mcp-row" role="row">
-                  <span className="tb-mcp-label" role="rowheader">Server type (Tipo)</span>
-                  <span className="tb-mcp-value" role="cell">URL</span>
-                  <span aria-hidden="true" />
-                </div>
-                <div className="tb-mcp-row" role="row">
-                  <span className="tb-mcp-label" role="rowheader">URL</span>
-                  <span className="tb-mcp-value" role="cell">{mcpCard.data.mcpUrl}</span>
-                  <button
-                    type="button"
-                    className="tb-btn"
-                    onClick={() => void copyMcpField("url", mcpCard.data!.mcpUrl)}
-                  >
-                    {mcpCard.copiedField === "url" ? "Copiado ✓" : "Copiar URL"}
-                  </button>
-                </div>
-                <div className="tb-mcp-row" role="row">
-                  <span className="tb-mcp-label" role="rowheader">Headers → Add header → Header name</span>
-                  <span className="tb-mcp-value" role="cell">{mcpCard.data.headerName}</span>
-                  <button
-                    type="button"
-                    className="tb-btn"
-                    onClick={() => void copyMcpField("headerName", mcpCard.data!.headerName)}
-                  >
-                    {mcpCard.copiedField === "headerName" ? "Copiado ✓" : "Copiar nombre del encabezado"}
-                  </button>
-                </div>
-                <div className="tb-mcp-row" role="row">
-                  <span className="tb-mcp-label" role="rowheader">Value (Valor)</span>
-                  <span className="tb-mcp-value" role="cell">
-                    {mcpCard.revealed ? mcpCard.data.headerValue : "Bearer ••••••••"}
-                  </span>
-                  <span className="tb-mcp-actions">
+              {mcpCard.loading && <p className="tb-hint" role="status">Obteniendo datos MCP…</p>}
+              {mcpCard.errorMessage && <p className="tb-error" role="alert">{mcpCard.errorMessage}</p>}
+              {d && (
+                <>
+                  <ol className="tb-mcp-steps">
+                    <li>En Threebot abre Ajustes → Apps de {titleBot}.</li>
+                    <li>Añade mybrowser con estos datos.</li>
+                  </ol>
+                  <div className="tb-mcp-table" role="table" aria-label="Datos MCP del Bot">
+                    <div className="tb-mcp-row" role="row">
+                      <span className="tb-mcp-label" role="rowheader">Etiqueta</span>
+                      <span className="tb-mcp-value" role="cell" title={d.serverName}>{d.serverName}</span>
+                      <button type="button" className="tb-btn" aria-label="Copiar etiqueta" onClick={() => void copyMcpField("name", d.serverName)}>
+                        {mcpCard.copiedField === "name" ? "Copiado ✓" : "Copiar"}
+                      </button>
+                    </div>
+                    <div className="tb-mcp-row" role="row">
+                      <span className="tb-mcp-label" role="rowheader">Tipo</span>
+                      <span className="tb-mcp-value" role="cell">URL</span>
+                      <button type="button" className="tb-btn" aria-label="Copiar tipo" onClick={() => void copyMcpField("type", "URL")}>
+                        {mcpCard.copiedField === "type" ? "Copiado ✓" : "Copiar"}
+                      </button>
+                    </div>
+                    <div className="tb-mcp-row" role="row">
+                      <span className="tb-mcp-label" role="rowheader">Dirección</span>
+                      <span className="tb-mcp-value" role="cell" title={d.mcpUrl}>{d.mcpUrl}</span>
+                      <button type="button" className="tb-btn" aria-label="Copiar URL" onClick={() => void copyMcpField("url", d.mcpUrl)}>
+                        {mcpCard.copiedField === "url" ? "Copiado ✓" : "Copiar"}
+                      </button>
+                    </div>
+                    <div className="tb-mcp-row" role="row">
+                      <span className="tb-mcp-label" role="rowheader">Encabezado</span>
+                      <span className="tb-mcp-value" role="cell">{d.headerName}</span>
+                      <button type="button" className="tb-btn" aria-label="Copiar nombre del encabezado" onClick={() => void copyMcpField("headerName", d.headerName)}>
+                        {mcpCard.copiedField === "headerName" ? "Copiado ✓" : "Copiar"}
+                      </button>
+                    </div>
+                    <div className="tb-mcp-row" role="row">
+                      <span className="tb-mcp-label" role="rowheader">Valor</span>
+                      <span className="tb-mcp-value" role="cell">
+                        {hasSecret ? (mcpCard.revealed ? d.headerValue : "Bearer ••••••••") : "Valor oculto"}
+                      </span>
+                      <span className="tb-mcp-actions">
+                        {hasSecret && (
+                          <button type="button" className="tb-btn" aria-label={mcpCard.revealed ? "Ocultar valor" : "Mostrar valor"} onClick={toggleMcpReveal}>
+                            {mcpCard.revealed ? "Ocultar" : "Mostrar"}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="tb-btn"
+                          aria-label="Copiar valor secreto"
+                          disabled={!hasSecret}
+                          onClick={() => { if (d.headerValue) void copyMcpField("value", d.headerValue); }}
+                        >
+                          {mcpCard.copiedField === "value" ? "Copiado ✓" : "Copiar"}
+                        </button>
+                      </span>
+                    </div>
+                  </div>
+                  {!hasSecret && (
+                    <div className="tb-mcp-expired">
+                      <p className="tb-hint" role="status">El valor privado se ocultó por seguridad.</p>
+                      <button
+                        type="button"
+                        className="tb-btn tb-btn-primary"
+                        onClick={() => {
+                          const gesture = userGestureActive();
+                          void fetchMcpConfigFor(mcpCard.mode, mcpCard.slug, mcpCard.name, gesture);
+                        }}
+                      >
+                        Renovar valor secreto
+                      </button>
+                    </div>
+                  )}
+                  {d.mcpUrlScope === "bridge-host" && (
+                    <p className="tb-hint tb-mcp-scope">Esta dirección es la del servidor, es correcta aunque veas 127.0.0.1.</p>
+                  )}
+                  <div className="tb-mcp-foot">
+                    <span className="tb-hint" role="status">
+                      {mcpCard.checkState === "checking" ? "Comprobando…" : (mcpCard.checkMessage || "Esperando a que guardes en Threebot…")}
+                    </span>
+                    <button type="button" className="tb-btn" aria-label="Ya lo agregué, comprobar" onClick={() => checkMcpAdded()}>
+                      {mcpCard.checkState === "checking" ? "Comprobando…" : "Comprobar"}
+                    </button>
+                  </div>
+                  {mcpCard.checkState === "disabled" && (
                     <button
                       type="button"
                       className="tb-btn"
-                      onClick={() => setMcpCard((cur) => (cur ? { ...cur, revealed: !cur.revealed } : cur))}
+                      onClick={() => setMcpCard((cur) => (cur ? { ...cur, checkState: "disabled_help", checkMessage: `En Threebot, abre Ajustes → Apps de ${cur.name || cur.slug} y activa la herramienta mybrowser.` } : cur))}
                     >
-                      {mcpCard.revealed ? "Ocultar" : "Mostrar"}
+                      Ver cómo activarlo
                     </button>
-                    <button
-                      type="button"
-                      className="tb-btn"
-                      onClick={() => void copyMcpField("value", mcpCard.data!.headerValue)}
-                    >
-                      {mcpCard.copiedField === "value" ? "Copiado ✓" : "Copiar valor secreto"}
-                    </button>
-                  </span>
-                </div>
-              </div>
-              <p className="tb-hint">El valor es privado. Pégalo solo en este campo de Threebot.</p>
-              {mcpCard.data.mcpUrlScope === "bridge-host" && (
-                <p className="tb-hint">Esta dirección es la del servidor, es correcta aunque veas 127.0.0.1.</p>
+                  )}
+                  <div className="tb-sr-only" role="status" aria-live="polite">{mcpCard.copyStatus}</div>
+                </>
               )}
-              <div className="tb-action-row">
-                <button type="button" className="tb-btn tb-btn-primary" onClick={() => checkMcpAdded()}>
-                  {mcpCard.checkState === "checking" ? "Comprobando…" : "Ya lo agregué, comprobar"}
-                </button>
-              </div>
-              {mcpCard.checkMessage && (
-                <p className="tb-hint" role="status">{mcpCard.checkMessage}</p>
-              )}
-              {mcpCard.checkState === "disabled" && (
-                <button
-                  type="button"
-                  className="tb-btn"
-                  onClick={() => setMcpCard((cur) => (cur ? { ...cur, checkState: "disabled_help", checkMessage: `En Threebot, abre Ajustes → Apps de ${cur.name || cur.slug} y activa la herramienta mybrowser.` } : cur))}
-                >
-                  Ver cómo activarlo
-                </button>
-              )}
-              <div className="tb-sr-only" role="status" aria-live="polite">{mcpCard.copyStatus}</div>
             </>
           )}
         </section>
-      )}
+        );
+      })()}
 
       {/* Host permission missing recovery (e.g. after upgrade or manual permission revoke in Chrome). */}
       {!showOnboarding && sw.threebotPaired && (sw.hostPermissionMissing || embedStatus?.dnrReason === "host_permission_missing") && (
@@ -2083,176 +2219,131 @@ export function App() {
         </section>
       )}
 
-      {/* v0.8.0 clean onboarding wizard (one column, Paso 1 de 2 -> Paso 2 de 2). */}
+      {/* v0.9.0 single code-first onboarding + SW-owned approval step. */}
       {showOnboarding && (
         <main className="tb-onboarding" aria-label="Conectar Threebot">
           <div className="tb-onboarding-inner">
             <img className="tb-onboarding-icon" src="icons/icon128.png" alt="" width={40} height={40} />
-            {wizardView !== "bridgeOnly" && (
-              <p className="tb-onboarding-progress">Paso {wizardStep} de 2</p>
-            )}
 
-            {wizardView === "where" && (
+            {approvalFlowActive ? (
               <>
-                <h1 ref={wizardTitleRef} tabIndex={-1} className="tb-onboarding-title">¿Dónde usas Threebot?</h1>
-                <p className="tb-onboarding-lead">Conecta este navegador para usarlo con tus bots.</p>
-                <div className="tb-choice-list">
-                  <button
-                    type="button"
-                    className="tb-choice-card"
-                    onClick={() => { setSetupError(null); setWizardView("local"); }}
-                  >
-                    <span className="tb-choice-title">En este computador</span>
-                    <span className="tb-choice-sub">Lo instalé en esta misma máquina.</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="tb-choice-card"
-                    onClick={() => { setSetupError(null); setWizardView("remote"); }}
-                  >
-                    <span className="tb-choice-title">En otro servidor</span>
-                    <span className="tb-choice-sub">Abro Threebot desde una dirección web o Tailscale.</span>
-                  </button>
-                </div>
-                <button
-                  type="button"
-                  className="tb-btn-link tb-onboarding-link"
-                  onClick={() => { setSetupError(null); setWizardView("code"); }}
-                >
-                  Ya tengo un código de conexión
-                </button>
-              </>
-            )}
-
-            {wizardView === "local" && (
-              <>
-                <button type="button" className="tb-btn-link tb-onboarding-back" onClick={() => { setSetupError(null); setWizardView("where"); }}>Volver</button>
-                <h1 ref={wizardTitleRef} tabIndex={-1} className="tb-onboarding-title">En este computador</h1>
-                {localProbe.phase === "checking" ? (
-                  <p className="tb-onboarding-lead" role="status">Buscando Threebot en este computador…</p>
-                ) : (localProbe.threebot || localProbe.bridge) ? (
+                <p className="tb-onboarding-progress">Paso 2 de 2</p>
+                {approvalPhase === "pending" ? (
                   <>
-                    <p className="tb-onboarding-lead">
-                      {localProbe.threebot
-                        ? "Encontramos Threebot. Confirma allí que quieres conectar este navegador."
-                        : "Encontramos el puente del navegador en este computador. Threebot no respondió; puedes continuar con el código de conexión."}
+                    <h1 ref={wizardTitleRef} tabIndex={-1} className="tb-onboarding-title">
+                      Autoriza este navegador en Threebot
+                    </h1>
+                    <p className="tb-onboarding-lead">En Threebot, compara el código y selecciona Permitir.</p>
+                    <p className="tb-code" role="status">
+                      Código de verificación: <strong>{approvalCode || "…"}</strong>
                     </p>
-                    {!localProbe.bridge && (
-                      <p className="tb-hint">Para activar el control, inicia el puente en este equipo: <code>node bridge/main.mts</code>.</p>
-                    )}
+                    <p className="tb-onboarding-lead" role="status">Esperando autorización…</p>
                     {setupError && <p className="tb-error" role="alert">{setupError}</p>}
                     <div className="tb-onboarding-actions">
-                      {localProbe.threebot && (
+                      <button
+                        type="button"
+                        className="tb-btn tb-btn-primary tb-btn-block"
+                        onClick={() => { if (approvalUrl) void chrome.tabs.create({ url: approvalUrl }).catch(() => {}); }}
+                      >
+                        Volver a abrir Threebot
+                      </button>
+                      <button
+                        type="button"
+                        className="tb-btn tb-btn-block"
+                        onClick={() => {
+                          const attemptId = myAttemptId;
+                          setSetupError(null);
+                          setMyAttemptId(null);
+                          setApprovalUrl(null);
+                          setWizardView("code");
+                          setManualPairOpen(false);
+                          setManualPairToken("");
+                          if (attemptId) void client.request({ type: "cancelThreebotPairing", attemptId }).catch(() => {});
+                        }}
+                      >
+                        Volver
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      className="tb-btn-link tb-onboarding-link"
+                      onClick={() => setManualPairOpen((v) => !v)}
+                    >
+                      {manualPairOpen ? "Ocultar token manual" : "¿Dominio propio? Pegar token manual"}
+                    </button>
+                    {manualPairOpen && (
+                      <div className="tb-onboarding-advanced">
+                        <label className="tb-field">Token de un solo uso (tbpair1.…)
+                          <input
+                            value={manualPairToken}
+                            onChange={(e) => setManualPairToken(e.target.value)}
+                            placeholder="tbpair1.…"
+                            autoComplete="off"
+                          />
+                        </label>
                         <button
                           type="button"
                           className="tb-btn tb-btn-primary tb-btn-block"
-                          onClick={() => void approveInThreebot(localProbe.threebot!.url, undefined, { step: 1, fromWizard: true })}
+                          disabled={!manualPairToken.trim()}
+                          onClick={() => void submitManualPairToken()}
                         >
-                          Continuar en Threebot
+                          Completar autorización
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        className={localProbe.threebot ? "tb-btn tb-btn-block" : "tb-btn tb-btn-primary tb-btn-block"}
-                        onClick={() => { setSetupError(null); setWizardView("code"); }}
-                      >
-                        Ya tengo un código de conexión
-                      </button>
-                    </div>
+                      </div>
+                    )}
                   </>
                 ) : (
                   <>
-                    <p className="tb-onboarding-lead">No encontramos Threebot en este computador. Comprueba que está abierto y vuelve a intentarlo.</p>
+                    <h1 ref={wizardTitleRef} tabIndex={-1} className="tb-onboarding-title">
+                      La autorización no se completó
+                    </h1>
+                    <p className="tb-onboarding-lead">
+                      La autorización no se completó ({
+                        approvalPhase === "expired" ? "caducó"
+                          : approvalPhase === "cancelled" ? "se canceló"
+                            : "se abrió otra"
+                      }).
+                    </p>
                     {setupError && <p className="tb-error" role="alert">{setupError}</p>}
                     <div className="tb-onboarding-actions">
-                      <button type="button" className="tb-btn tb-btn-primary tb-btn-block" onClick={() => void runLocalProbe(false)}>
-                        Volver a comprobar
-                      </button>
-                      <button type="button" className="tb-btn tb-btn-block" onClick={() => { setSetupError(null); setWizardView("remote"); }}>
-                        Cambiar a otro servidor
+                      <button
+                        type="button"
+                        className="tb-btn tb-btn-primary tb-btn-block"
+                        onClick={() => {
+                          setSetupError(null);
+                          setMyAttemptId(null);
+                          setApprovalUrl(null);
+                          setWizardView("code");
+                          void authorizeEmbed();
+                        }}
+                      >
+                        Volver a intentarlo
                       </button>
                     </div>
-                    <button type="button" className="tb-btn-link tb-onboarding-link" onClick={() => { setSetupError(null); setWizardView("code"); }}>
-                      Ya tengo un código de conexión
-                    </button>
                   </>
                 )}
               </>
-            )}
-
-            {wizardView === "remote" && (
+            ) : (
               <>
-                <button type="button" className="tb-btn-link tb-onboarding-back" onClick={() => { setSetupError(null); setWizardView("where"); }}>Volver</button>
-                <h1 ref={wizardTitleRef} tabIndex={-1} className="tb-onboarding-title">¿Cuál es la dirección de Threebot?</h1>
-                <p className="tb-onboarding-lead">Es la dirección que usas para abrirlo, por ejemplo la de Tailscale.</p>
-                <label className="tb-field">Dirección de Threebot
-                  <input
-                    value={remoteThreebotInput}
-                    onChange={(e) => { setRemoteThreebotInput(e.target.value); setRemoteAddressInvalid(false); setSetupError(null); }}
-                    placeholder="https://tuservidor.ts.net"
-                    aria-invalid={remoteAddressInvalid || undefined}
-                    aria-describedby="tb-remote-error"
-                  />
-                </label>
-                {remoteAddressInvalid && (
-                  <p id="tb-remote-error" className="tb-error" role="alert">Introduce una dirección web válida que empiece por https://</p>
+                <h1 ref={wizardTitleRef} tabIndex={-1} className="tb-onboarding-title">Conecta tu navegador</h1>
+                {localProbe.phase === "checking" ? (
+                  <>
+                    <p className="tb-onboarding-lead">Pega el código de conexión de Threebot.</p>
+                    <p className="tb-hint" role="status">Buscando Threebot en este equipo…</p>
+                  </>
+                ) : localProbe.bridge ? (
+                  <p className="tb-onboarding-lead">
+                    Encontramos Threebot en este equipo. Escribe el código que muestra o pega el código de conexión.
+                  </p>
+                ) : (
+                  <p className="tb-onboarding-lead">Pega el código de conexión de Threebot.</p>
                 )}
-                {setupError && <p className="tb-error" role="alert">{setupError}</p>}
-                <div className="tb-onboarding-actions">
-                  <button
-                    type="button"
-                    className="tb-btn tb-btn-primary tb-btn-block"
-                    onClick={() => {
-                      const checked = normalizeThreebotUrl(remoteThreebotInput);
-                      if (!checked.ok || (!checked.url.startsWith("https://") && !isLoopbackHost(new URL(checked.url).hostname))) {
-                        setRemoteAddressInvalid(true);
-                        return;
-                      }
-                      setRemoteAddressInvalid(false);
-                      void approveInThreebot(remoteThreebotInput, remoteBridgeInput.trim() || undefined, { step: 1, fromWizard: true });
-                    }}
-                  >
-                    Continuar en Threebot
-                  </button>
-                </div>
-                <button
-                  type="button"
-                  className="tb-btn-link tb-onboarding-link"
-                  aria-expanded={remoteAdvancedOpen}
-                  aria-controls="tb-remote-advanced"
-                  onClick={() => setRemoteAdvancedOpen((v) => !v)}
-                >
-                  Opciones avanzadas
-                </button>
-                {remoteAdvancedOpen && (
-                  <div id="tb-remote-advanced" className="tb-onboarding-advanced">
-                    <p className="tb-hint">No pudimos encontrar la dirección del control. Consulta a quien configuró el servidor.</p>
-                    <label className="tb-field">Dirección del control del navegador
-                      <input
-                        value={remoteBridgeInput}
-                        onChange={(e) => setRemoteBridgeInput(e.target.value)}
-                        placeholder="wss://tuservidor.ts.net:10007/ws"
-                      />
-                    </label>
-                  </div>
-                )}
-                <button type="button" className="tb-btn-link tb-onboarding-link" onClick={() => { setSetupError(null); setWizardView("code"); }}>
-                  Ya tengo un código de conexión
-                </button>
-              </>
-            )}
-
-            {wizardView === "code" && (
-              <>
-                <button type="button" className="tb-btn-link tb-onboarding-back" onClick={() => { setSetupError(null); setWizardView("where"); }}>Volver</button>
-                <h1 ref={wizardTitleRef} tabIndex={-1} className="tb-onboarding-title">Activa el control del navegador</h1>
-                <p className="tb-onboarding-lead">Usa un código único para vincular este navegador con Threebot. Solo sirve una vez.</p>
                 <label className="tb-field">Código de conexión
-                  <textarea
-                    rows={3}
+                  <input
+                    type="text"
                     value={codeInput}
                     onChange={(e) => { setCodeInput(e.target.value); setSetupError(null); }}
-                    placeholder="Pega aquí el código completo"
+                    placeholder="tbsetup1.…"
                     autoComplete="off"
                     spellCheck={false}
                     aria-describedby="tb-code-help tb-code-error"
@@ -2260,10 +2351,8 @@ export function App() {
                 </label>
                 <p id="tb-code-help" className="tb-hint">
                   {localProbe.bridge
-                    ? "Ejecuta node bridge/cli.mts pair en este equipo o pega aquí el código completo (tbsetup1.…) o el código corto local."
-                    : (remoteThreebotInput.trim() || (sw.threebotUrl && !sw.threebotUrl.includes("127.0.0.1") && !sw.threebotUrl.includes("localhost")))
-                      ? "En tu servidor, ejecuta node bridge/cli.mts pair y pega aquí lo que empiece por tbsetup1."
-                      : "En el computador donde está instalado Threebot Browser, ejecuta node bridge/cli.mts pair y pega aquí lo que empiece por tbsetup1."}
+                    ? "El puente de este equipo también acepta el código corto local."
+                    : "En la carpeta de Threebot Browser ejecuta npm run pair y pega el código que empieza por tbsetup1."}
                 </p>
                 {codeState.kind === "ready" && (
                   <div className="tb-setup-preview" aria-label="Confirmar conexión">
@@ -2271,9 +2360,6 @@ export function App() {
                     <p className="tb-setup-host"><span>Puente:</span> <strong>{hostLabel(codeState.bridgeWssUrl)}</strong></p>
                     {codeState.expiresInMin !== null && (
                       <p className="tb-hint">Caduca en {codeState.expiresInMin} min.</p>
-                    )}
-                    {codeState.source === "short" && (
-                      <p className="tb-hint">Código corto local: {formatShortCode(codeState.code)}</p>
                     )}
                     <p className="tb-hint">Pega solo códigos generados en tu propio servidor.</p>
                     {codeState.hostsDiffer && (
@@ -2300,13 +2386,16 @@ export function App() {
                   disabled={codeState.kind !== "ready" || activating}
                   onClick={() => void activateSetup()}
                 >
-                  {activating ? "Conectando…" : "Activar control"}
+                  {activating ? "Conectando…" : (setupError ? "Reintentar" : "Conectar")}
                 </button>
-                {codeState.kind === "empty" && (
-                  <p className="tb-hint">Pega aquí el código completo para activar el control.</p>
-                )}
-                {codeState.kind === "short_checking" && (
-                  <p className="tb-hint">Comprobando el puente en este computador…</p>
+                {sw.paired && sw.embedMode === "present" && !sw.threebotPaired && (
+                  <button
+                    type="button"
+                    className="tb-btn tb-btn-block"
+                    onClick={() => void authorizeEmbed()}
+                  >
+                    Continuar autorización en Threebot
+                  </button>
                 )}
                 <button
                   type="button"
@@ -2315,23 +2404,22 @@ export function App() {
                   aria-controls="tb-no-code"
                   onClick={() => setNoCodeOpen((v) => !v)}
                 >
-                  ¿No tienes un código?
+                  ¿Dónde obtengo el código?
                 </button>
                 {noCodeOpen && (
                   <div id="tb-no-code" className="tb-onboarding-advanced">
                     <p className="tb-hint">
-                      En el computador donde está instalado Threebot Browser, abre una terminal en la carpeta del proyecto y ejecuta este comando. Después pega aquí el código que aparece.
+                      En la carpeta de Threebot Browser, ejecuta este comando y pega el código que empieza por tbsetup1. No lo compartas.
                     </p>
                     <div className="tb-command-row">
-                      <code className="tb-command">node bridge/cli.mts pair --ttl 24h</code>
+                      <code className="tb-command">npm run pair</code>
                       <button type="button" className="tb-btn" onClick={() => void copySetupCommand()}>
-                        {commandCopied === "copied" ? "Copiado ✓" : "Copiar comando"}
+                        {commandCopied === "copied" ? "Copiado ✓" : "Copiar"}
                       </button>
                     </div>
                     {commandCopied === "failed" && (
                       <p className="tb-error" role="alert">No se pudo copiar. Selecciona y copia el comando</p>
                     )}
-                    <p className="tb-hint">El plazo limita el canje del código, no la duración del vínculo.</p>
                   </div>
                 )}
                 <button
@@ -2369,124 +2457,23 @@ export function App() {
                     </label>
                     {manualAdvancedError && <p className="tb-error" role="alert">{manualAdvancedError}</p>}
                     <button type="button" className="tb-btn tb-btn-block" disabled={activating} onClick={() => void activateManualAdvanced()}>
-                      {activating ? "Conectando…" : "Activar control manual"}
+                      {activating ? "Conectando…" : "Conectar manualmente"}
                     </button>
                   </div>
                 )}
-              </>
-            )}
-
-            {wizardView === "approveReady" && (
-              <>
-                <h1 ref={wizardTitleRef} tabIndex={-1} className="tb-onboarding-title">Conecta este navegador con Threebot</h1>
-                <p className="tb-onboarding-lead">Tu Threebot tiene chat integrado. Autoriza este navegador para abrirlo aquí.</p>
-                {setupError && <p className="tb-error" role="alert">{setupError}</p>}
-                <div className="tb-onboarding-actions">
-                  <button
-                    type="button"
-                    className="tb-btn tb-btn-primary tb-btn-block"
-                    onClick={() => void approveInThreebot(sw.threebotUrl, undefined, { step: 2, fromWizard: true })}
-                  >
-                    Continuar en Threebot
-                  </button>
-                </div>
-              </>
-            )}
-
-            {wizardView === "approve" && (
-              <>
-                <h1 ref={wizardTitleRef} tabIndex={-1} className="tb-onboarding-title">En Threebot, comprueba que el código coincide y selecciona Permitir.</h1>
-                <p className="tb-code" role="status">
-                  Código de verificación: <strong>{approvingCode ?? "…"}</strong>
-                </p>
-                <p className="tb-onboarding-lead" role="status">Esperando autorización…</p>
-                <button
-                  type="button"
-                  className="tb-btn-link tb-onboarding-link"
-                  onClick={() => setManualPairOpen((v) => !v)}
-                >
-                  {manualPairOpen ? "Ocultar token manual" : "¿Dominio propio? Pegar token manual"}
-                </button>
-                {manualPairOpen && (
-                  <div className="tb-onboarding-advanced">
-                    <label className="tb-field">Token de un solo uso (tbpair1.…)
-                      <input
-                        value={manualPairToken}
-                        onChange={(e) => setManualPairToken(e.target.value)}
-                        placeholder="tbpair1.…"
-                        autoComplete="off"
-                      />
-                    </label>
-                    <button
-                      type="button"
-                      className="tb-btn tb-btn-primary tb-btn-block"
-                      disabled={!manualPairToken.trim()}
-                      onClick={() => void submitManualPairToken()}
-                    >
-                      Completar autorización
-                    </button>
-                  </div>
-                )}
-                {setupError && <p className="tb-error" role="alert">{setupError}</p>}
-                <div className="tb-onboarding-actions">
-                  <button
-                    type="button"
-                    className="tb-btn tb-btn-primary tb-btn-block"
-                    onClick={() => { if (approvingUrl) void chrome.tabs.create({ url: approvingUrl }).catch(() => {}); }}
-                  >
-                    Volver a abrir Threebot
-                  </button>
-                  <button
-                    type="button"
-                    className="tb-btn tb-btn-block"
-                    onClick={() => { setSetupError(null); setWizardView(sw.paired ? "approveReady" : "where"); }}
-                  >
-                    Volver
-                  </button>
-                </div>
-              </>
-            )}
-
-            {wizardView === "bridgeOnly" && (
-              <>
-                <h1 ref={wizardTitleRef} tabIndex={-1} className="tb-onboarding-title">Navegador conectado</h1>
-                <p className="tb-onboarding-lead">Tu Threebot no tiene chat integrado; el navegador está conectado y listo para MCP.</p>
-                <p className="tb-hint">Threebot: {sw.threebotUrl}</p>
-                {!mcpFeatureAvailable && (
-                  <p className="tb-hint">
-                    Actualiza el puente para ver los datos aquí; mientras tanto: <code>node bridge/cli.mts bot-token &lt;slug&gt;</code>
-                  </p>
-                )}
-                <div className="tb-onboarding-actions">
-                  <button
-                    type="button"
-                    className="tb-btn tb-btn-primary tb-btn-block"
-                    onClick={(e) => openManualMcpCard(e.currentTarget, "", false)}
-                  >
-                    Ver datos MCP de un Bot
-                  </button>
-                  <button
-                    type="button"
-                    className="tb-btn tb-btn-block"
-                    onClick={() => { setSetupError(null); setWizardView("where"); }}
-                  >
-                    Conectar otro servidor
-                  </button>
-                </div>
-                <p className="tb-hint">También puedes abrirlo desde «···» → Datos MCP del Bot.</p>
               </>
             )}
           </div>
         </main>
       )}
 
-      {/* Step 2 inline form: only when Threebot is paired AND user needs initial linking (or after explicit revocation). */}
-      {sw.threebotPaired && sw.paired && serverRevoked && pairFormOpen && (
+      {/* Step 2 inline form: recovery when the device was explicitly revoked. */}
+      {sw.paired && serverRevoked && pairFormOpen && (
         <section className="tb-assistant" aria-label="Vincular navegador con el servidor">
           <div className="tb-card">
             <p className="tb-card-title"><strong>Vincular navegador con el servidor</strong></p>
             <p className="tb-hint">
-              Genera un código de un solo uso en el servidor con <code>node bridge/cli.mts pair --ttl 24h</code> y pégalo aquí. La vigencia solo aplica para canjear el código una vez; después el navegador queda vinculado hasta revocarlo.
+              Genera un código de un solo uso en el servidor con <code>npm run pair</code> y pégalo aquí. La vigencia solo aplica para canjear el código una vez; después el navegador queda vinculado hasta revocarlo.
             </p>
             <label className="tb-field">Servidor (WSS)
               <input value={pairUrl} onChange={(e) => setPairUrl(e.target.value)} />
@@ -2529,9 +2516,16 @@ export function App() {
           <ol className="tb-diag">
             <li>
               <span>{sw.threebotPaired ? "✓" : "○"} 1 · Navegador autorizado en Threebot</span>
-              {!sw.threebotPaired && <button type="button" className="tb-btn" onClick={() => void approveInThreebot()}>Autorizar en Threebot</button>}
+              {!sw.threebotPaired && sw.embedMode !== "absent" && (
+                <button type="button" className="tb-btn" onClick={() => void authorizeEmbed()}>Autorizar en Threebot</button>
+              )}
               {sw.threebotPaired && (
-                <button type="button" className="tb-btn" onClick={() => { setApprovingCode(null); void client.request({ type: "forgetThreebotDevice" }).catch(() => {}); }}>
+                <button type="button" className="tb-btn" onClick={() => void authorizeEmbed()}>
+                  Renovar autorización
+                </button>
+              )}
+              {sw.threebotPaired && (
+                <button type="button" className="tb-btn" onClick={() => { void client.request({ type: "forgetThreebotDevice" }).catch(() => {}); }}>
                   Olvidar en este navegador
                 </button>
               )}
@@ -2558,7 +2552,10 @@ export function App() {
               )}
             </li>
             <li>
-              <span>{context?.bot && currentBotEnabled ? "✓" : "○"} 3 · Asistente permitido en este navegador{currentBotName ? ` — ${currentBotName}` : ""}</span>
+              <span>
+                {context?.bot && currentBotEnabled ? "✓" : "○"} 3 · Asistente permitido en este navegador
+                {context?.bot ? ` — ${currentBotName ?? currentBotSlug}` : " — Abre un asistente para comprobarlo"}
+              </span>
               {context?.bot && (
                 <button type="button" className="tb-btn" onClick={() => void toggleBot(context.bot!.slug)}>
                   {currentBotEnabled ? "Bloquear" : "Permitir"}
@@ -2566,7 +2563,10 @@ export function App() {
               )}
             </li>
             <li>
-              <span>{diagMcp.ok ? "✓" : "○"} 4 · Herramienta mybrowser — {diagMcp.text}</span>
+              <span>
+                {context?.bot && diagMcp.ok ? "✓" : "○"} 4 · Herramienta mybrowser —{" "}
+                {context?.bot ? diagMcp.detail : "Abre un asistente para comprobarlo"}
+              </span>
             </li>
           </ol>
 
@@ -2576,8 +2576,17 @@ export function App() {
           </p>
           {!mcpFeatureAvailable && (
             <p className="tb-hint">
-              Actualiza el puente para ver los datos aquí; mientras tanto: <code>node bridge/cli.mts bot-token &lt;slug&gt;</code>
+              Actualiza el puente para ver los datos aquí; mientras tanto: <code>npm run bot-token -- &lt;slug&gt;</code>
             </p>
+          )}
+          {context?.bot && (
+            <button
+              type="button"
+              className="tb-btn tb-btn-block"
+              onClick={(e) => { setSettingsOpen(false); openEmbedMcpCard(e.currentTarget); }}
+            >
+              Ver / actualizar datos MCP de {currentBotName ?? context.bot.slug}
+            </button>
           )}
           <div className="tb-row">
             <input
@@ -2589,12 +2598,15 @@ export function App() {
             <button
               type="button"
               className="tb-btn"
-              disabled={!isValidBotSlug(manualBotSlug.trim()) || !mcpFeatureAvailable}
-              onClick={(e) => openManualMcpCard(e.currentTarget, manualBotSlug, true)}
+              disabled={!manualSlugNorm.slug || !mcpFeatureAvailable}
+              onClick={(e) => { setSettingsOpen(false); openManualMcpCard(e.currentTarget, manualSlugNorm.slug!, true); }}
             >
               Ver datos MCP
             </button>
           </div>
+          {manualSlugNorm.changed && manualSlugNorm.slug && (
+            <p className="tb-hint">Se usará <strong>{manualSlugNorm.slug}</strong>.</p>
+          )}
 
           <h3>Bots bloqueados</h3>
           <p className="tb-hint">
@@ -2614,16 +2626,19 @@ export function App() {
             <button
               type="button"
               className="tb-btn"
-              disabled={!/^[a-z0-9._-]+$/i.test(botInput.trim())}
+              disabled={!botInputNorm.slug}
               onClick={() => {
-                const slug = botInput.trim();
-                void client.request({ type: "disableBot", botSlug: slug }).catch(() => {});
+                if (!botInputNorm.slug) return;
+                void client.request({ type: "disableBot", botSlug: botInputNorm.slug }).catch(() => {});
                 setBotInput("");
               }}
             >
               Bloquear
             </button>
           </div>
+          {botInputNorm.changed && botInputNorm.slug && (
+            <p className="tb-hint">Se usará <strong>{botInputNorm.slug}</strong>.</p>
+          )}
 
           <h3>Permisos guardados (JS y archivos)</h3>
           <p className="tb-hint">Los dominios sensibles siempre piden confirmación 1 a 1 aunque exista un permiso guardado.</p>
@@ -2699,6 +2714,34 @@ export function App() {
             title="Chat de Threebot"
             onLoad={onIframeLoad}
           />
+        ) : connectedNoEmbed ? (
+          <section className="tb-card tb-no-embed" aria-label="Navegador conectado">
+            <p className="tb-card-title"><strong>Navegador conectado</strong></p>
+            <p className="tb-hint">Esta versión de Threebot no permite abrir el chat aquí.</p>
+            <div className="tb-action-row">
+              <button
+                type="button"
+                className="tb-btn tb-btn-primary"
+                onClick={() => { void chrome.tabs.create({ url: sw.threebotUrl }).catch(() => {}); }}
+              >
+                Abrir Threebot
+              </button>
+              <button
+                type="button"
+                className="tb-btn"
+                onClick={(e) => openManualMcpCard(e.currentTarget, "", false)}
+              >
+                Ver datos MCP
+              </button>
+              <button
+                type="button"
+                className="tb-btn"
+                onClick={() => { setOnboardingOverride(true); setWizardView("code"); setSetupError(null); }}
+              >
+                Conectar otro servidor
+              </button>
+            </div>
+          </section>
         ) : (
           <p className="tb-hint tb-frame-wait">
             {sw.threebotPaired ? "Cargando Threebot…" : "Autoriza este navegador arriba para abrir Threebot."}
@@ -2707,102 +2750,151 @@ export function App() {
       </main>
       )}
 
-      {sw.pendingConfirmations.map((conf) => {
-        const canPersist = Boolean(conf.grantAction && !conf.sensitive);
+      {activeConfirm && (() => {
+        const conf = activeConfirm;
+        const botLabel = context?.bot?.slug === conf.botSlug && currentBotName ? currentBotName : conf.botSlug;
+        const canOriginScope = Boolean(conf.origin);
+        const canAllScope = conf.grantAction !== "upload";
+        const canPersist = Boolean(conf.grantAction && !conf.sensitive && (canOriginScope || canAllScope));
         const showingAlways = canPersist && alwaysOpenForId === conf.id;
+        const actionSummary = conf.grantAction === "evaluate"
+          ? "Ejecutar código"
+          : conf.grantAction === "upload"
+            ? "Subir archivos"
+            : conf.actionLabel;
+        const detailEscaped = conf.detail
+          ? conf.detail.replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`)
+          : "";
         const respondConfirm = (decision: "denied" | "allowed" | "task" | "always_origin" | "always_all") => {
           setAlwaysOpenForId(null);
           setAlwaysScope("");
+          setConfirmMoreOpen(false);
+          setConfirmDetailOpen(false);
           void client.request({ type: "confirmResult", id: conf.id, decision, approved: decision !== "denied" }).catch(() => {});
         };
         return (
-          <div key={conf.id} className="tb-confirm" role="alertdialog" aria-modal="true" aria-label="Confirmación requerida">
-            <p>
-              <strong>{conf.botSlug}</strong> quiere: {conf.actionLabel}
-              {conf.host ? ` en ${conf.host}` : ""}
-            </p>
-            {conf.detail && (
-              <pre className="tb-confirm-detail">
-                {conf.detail.replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`)}
-              </pre>
-            )}
-            {!showingAlways ? (
-              <>
-                <div className="tb-action-row">
-                  <button type="button" className="tb-btn" onClick={() => respondConfirm("denied")}>
-                    Denegar
-                  </button>
-                  <button type="button" className="tb-btn tb-btn-primary" onClick={() => respondConfirm("allowed")}>
-                    Esta vez
-                  </button>
-                </div>
-                {canPersist && (
-                  <>
-                    <button type="button" className="tb-btn tb-btn-full" onClick={() => respondConfirm("task")}>
-                      Permitir durante esta tarea
+          <div className="tb-confirm-backdrop" ref={confirmBackdropRef}>
+            <div
+              ref={confirmCardRef}
+              className="tb-confirm"
+              role="alertdialog"
+              aria-modal="true"
+              aria-labelledby="tb-confirm-title"
+              aria-describedby="tb-confirm-summary"
+            >
+              {!showingAlways ? (
+                <>
+                  <h2 id="tb-confirm-title" className="tb-confirm-title">Permiso para usar el navegador</h2>
+                  <p id="tb-confirm-summary" className="tb-confirm-summary">
+                    <strong>{botLabel}</strong> quiere {conf.actionLabel}
+                    {conf.host ? <> en <strong>{conf.host}</strong></> : null}
+                  </p>
+                  {conf.detail && (
+                    <>
+                      <button
+                        type="button"
+                        className="tb-btn-link tb-confirm-disclosure"
+                        aria-expanded={confirmDetailOpen}
+                        aria-controls="tb-confirm-detail"
+                        onClick={() => setConfirmDetailOpen((v) => !v)}
+                      >
+                        {confirmDetailOpen ? "⌃ Ver detalles" : "⌄ Ver detalles"}
+                      </button>
+                      {confirmDetailOpen && (
+                        <pre id="tb-confirm-detail" className="tb-confirm-detail">{detailEscaped}</pre>
+                      )}
+                    </>
+                  )}
+                  <div className="tb-confirm-buttons">
+                    <button ref={confirmDenyRef} type="button" className="tb-btn tb-confirm-deny" onClick={() => respondConfirm("denied")}>
+                      Denegar
+                    </button>
+                    <button type="button" className="tb-btn tb-btn-primary" onClick={() => respondConfirm("allowed")}>
+                      Permitir esta vez
+                    </button>
+                  </div>
+                  {canPersist && (
+                    <>
+                      <button
+                        type="button"
+                        className="tb-btn-link tb-confirm-more"
+                        aria-expanded={confirmMoreOpen}
+                        aria-controls="tb-confirm-more-options"
+                        onClick={() => setConfirmMoreOpen((v) => !v)}
+                      >
+                        ⌄ Más opciones de permiso
+                      </button>
+                      {confirmMoreOpen && (
+                        <div id="tb-confirm-more-options" className="tb-confirm-more-options">
+                          <div className="tb-confirm-option">
+                            <button type="button" className="tb-btn tb-btn-block" onClick={() => respondConfirm("task")}>
+                              Permitir durante esta tarea
+                            </button>
+                            <span className="tb-confirm-option-sub">Hasta que termine esta tarea</span>
+                          </div>
+                          <button
+                            type="button"
+                            className="tb-btn tb-btn-block"
+                            onClick={() => { setConfirmMoreOpen(false); setAlwaysScope(""); setAlwaysOpenForId(conf.id); }}
+                          >
+                            Permitir siempre…
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </>
+              ) : (
+                <div className="tb-always-step">
+                  <h2 id="tb-confirm-title" className="tb-confirm-title">Permitir siempre a {botLabel}</h2>
+                  <p id="tb-confirm-summary" className="tb-confirm-summary">{actionSummary} · {conf.origin || conf.host}</p>
+                  <p className="tb-hint">Elige dónde se aplicará este permiso:</p>
+                  {canOriginScope && (
+                    <label className="tb-radio-row">
+                      <input
+                        type="radio"
+                        name={`always-scope-${conf.id}`}
+                        checked={alwaysScope === "origin"}
+                        onChange={() => setAlwaysScope("origin")}
+                      />
+                      <span>Solo en {conf.origin}</span>
+                    </label>
+                  )}
+                  {canAllScope && (
+                    <label className="tb-radio-row">
+                      <input
+                        type="radio"
+                        name={`always-scope-${conf.id}`}
+                        checked={alwaysScope === "all"}
+                        onChange={() => setAlwaysScope("all")}
+                      />
+                      <span>En todos los sitios <span className="tb-confirm-option-sub">Excepto sitios sensibles</span></span>
+                    </label>
+                  )}
+                  <p className="tb-hint">Puedes revocarlo en el menú ···.</p>
+                  <div className="tb-confirm-buttons">
+                    <button
+                      type="button"
+                      className="tb-btn"
+                      onClick={() => { setConfirmMoreOpen(false); setAlwaysOpenForId(null); setAlwaysScope(""); }}
+                    >
+                      Volver
                     </button>
                     <button
                       type="button"
-                      className="tb-btn-link"
-                      onClick={() => { setAlwaysOpenForId(conf.id); setAlwaysScope(""); }}
+                      className="tb-btn tb-btn-primary"
+                      disabled={!alwaysScope}
+                      onClick={() => respondConfirm(alwaysScope === "origin" ? "always_origin" : "always_all")}
                     >
-                      Permitir siempre…
+                      Confirmar permiso
                     </button>
-                  </>
-                )}
-              </>
-            ) : (
-              <div className="tb-always-step">
-                <p>
-                  <strong>
-                    Permitir siempre a {conf.botSlug} ({conf.grantAction === "evaluate" ? "ejecutar código" : "subir archivos"})
-                  </strong>
-                </p>
-                <label className="tb-radio-row">
-                  <input
-                    type="radio"
-                    name={`always-scope-${conf.id}`}
-                    checked={alwaysScope === "origin"}
-                    onChange={() => setAlwaysScope("origin")}
-                  />
-                  <span>Solo en {conf.host || conf.origin}</span>
-                </label>
-                {conf.grantAction !== "upload" && (
-                  <label className="tb-radio-row">
-                    <input
-                      type="radio"
-                      name={`always-scope-${conf.id}`}
-                      checked={alwaysScope === "all"}
-                      onChange={() => setAlwaysScope("all")}
-                    />
-                    <span>En todos los sitios (excepto dominios sensibles)</span>
-                  </label>
-                )}
-                <p className="tb-hint">
-                  Los dominios sensibles siempre requieren confirmación. Puedes revocar este permiso en cualquier momento en «···».
-                </p>
-                <div className="tb-action-row">
-                  <button
-                    type="button"
-                    className="tb-btn"
-                    onClick={() => { setAlwaysOpenForId(null); setAlwaysScope(""); }}
-                  >
-                    Cancelar
-                  </button>
-                  <button
-                    type="button"
-                    className="tb-btn tb-btn-primary"
-                    disabled={!alwaysScope}
-                    onClick={() => respondConfirm(alwaysScope === "origin" ? "always_origin" : "always_all")}
-                  >
-                    Guardar permiso y permitir
-                  </button>
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
+            </div>
           </div>
         );
-      })}
+      })()}
     </div>
   );
 }

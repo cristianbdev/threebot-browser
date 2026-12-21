@@ -20,9 +20,19 @@ export interface SwTask {
   lockedOrigin: string | null;
   endReason: string | null;
   tabs: Array<{ tabId: number; origin: string; host: string; titleUntrusted: string }>;
+  acting?: boolean;
   titleHint?: string;
   stopping?: boolean;
   recording?: SwTaskRecording | null;
+}
+
+export interface SwThreebotApproval {
+  attemptId: string;
+  status: "pending" | "approved" | "expired" | "cancelled" | "superseded";
+  reason: string | null;
+  verificationCode: string;
+  startedAt: number;
+  endedAt: number | null;
 }
 
 export interface SavedGrant {
@@ -64,8 +74,11 @@ export interface SwState {
   welcomeFeatures: string[];
   threebotUrlChanged: boolean;
   threebotUrlSuggestion: string | null;
+  embedMode: "unknown" | "present" | "absent";
+  setupComplete: boolean;
   threebotPaired: boolean;
   threebotDeviceId: string | null;
+  threebotApproval: SwThreebotApproval | null;
   compatAllTabs: boolean;
   panelTabId: number | null;
   panelSurface: string | null;
@@ -96,8 +109,11 @@ export const INITIAL_STATE: SwState = {
   welcomeFeatures: [],
   threebotUrlChanged: false,
   threebotUrlSuggestion: null,
+  embedMode: "unknown",
+  setupComplete: false,
   threebotPaired: false,
   threebotDeviceId: null,
+  threebotApproval: null,
   compatAllTabs: false,
   panelTabId: null,
   panelSurface: null,

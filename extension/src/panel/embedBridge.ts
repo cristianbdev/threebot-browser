@@ -3,6 +3,7 @@
 // envelopes, a 16 KiB ceiling, and exact-origin sends only. The panel additionally
 // checks `event.source === iframe.contentWindow` and `event.origin === threebotOrigin`
 // before this parser ever runs (see App.tsx).
+import { isBotSlug } from "../../../shared/bot-slug.mts";
 
 export const EMBED_PROTOCOL_VERSION = 1;
 export const EMBED_MAX_MESSAGE_BYTES = 16 * 1024;
@@ -90,15 +91,23 @@ export function parseThreebotMessage(data: unknown): ThreebotMessage | null {
       };
     case "threebot:context": {
       const bot = data.bot;
-      const parsedBot = bot === null ? null
-        : isPlainRecord(bot) && typeof bot.slug === "string" && typeof bot.name === "string"
+      let parsedBot: ThreebotContext["bot"] | undefined;
+      if (bot === null) {
+        parsedBot = null;
+      } else if (isPlainRecord(bot) && typeof bot.slug === "string" && typeof bot.name === "string") {
+        // v0.9.0 (ADA-13): the Bot slug is a machine identity boundary. A non-canonical
+        // slug (uppercase, invalid characters...) is discarded to bot:null, never trusted.
+        parsedBot = isBotSlug(bot.slug)
           ? {
               slug: bot.slug,
               name: bot.name,
               color: typeof bot.color === "string" ? bot.color : null,
               ...(typeof bot.avatarUrl === "string" ? { avatarUrl: bot.avatarUrl } : {}),
             }
-          : undefined;
+          : null;
+      } else {
+        parsedBot = undefined;
+      }
       if (parsedBot === undefined) return null;
       if (!(data.threadId === null || typeof data.threadId === "string")) return null;
       if (typeof data.mcp !== "string" || !MCP_STATES.has(data.mcp)) return null;

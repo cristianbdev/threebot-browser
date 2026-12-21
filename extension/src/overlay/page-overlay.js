@@ -82,6 +82,7 @@
   };
 
   const CSS = `
+    [hidden] { display: none !important; }
     :host {
       all: initial;
       position: fixed;
@@ -552,10 +553,10 @@
 
   function showAction(payload) {
     if (destroyed || !payload || typeof payload !== "object") return;
-    if (typeof payload.label === "string" && payload.label.trim()) {
-      currentState.mode = "acting";
+    // v0.9.0 (Ada §5.4): pure renderer. Only setState changes the mode; showAction never
+    // invents "acting" on its own. It updates the label only while mode === "acting".
+    if (typeof payload.label === "string" && payload.label.trim() && currentState.mode === "acting") {
       currentState.actionLabel = payload.label.trim().slice(0, 64);
-      currentState.pendingResume = false;
       render();
     }
     if (!els) return;
@@ -573,7 +574,9 @@
       }, 650);
     }
 
-    if (!reducedMotion && typeof payload.x === "number" && typeof payload.y === "number" && Number.isFinite(payload.x) && Number.isFinite(payload.y)) {
+    const cursorKinds = new Set(["click", "type", "select", "hover", "upload"]);
+    const showCursor = typeof payload.kind === "string" && cursorKinds.has(payload.kind);
+    if (!reducedMotion && showCursor && typeof payload.x === "number" && typeof payload.y === "number" && Number.isFinite(payload.x) && Number.isFinite(payload.y)) {
       els.cursor.style.transform = `translate3d(${Math.round(payload.x)}px, ${Math.round(payload.y)}px, 0)`;
       els.cursor.setAttribute("data-show", "1");
       if (payload.kind === "click") {
@@ -590,12 +593,26 @@
     }
   }
 
+  function hideTransientMarks() {
+    if (!els) return;
+    if (cursorHideTimer) { clearTimeout(cursorHideTimer); cursorHideTimer = null; }
+    if (outlineHideTimer) { clearTimeout(outlineHideTimer); outlineHideTimer = null; }
+    els.cursor.setAttribute("data-show", "0");
+    els.outline.setAttribute("data-show", "0");
+    els.ripple.removeAttribute("data-pop");
+  }
+
   function setState(next) {
     if (destroyed || !next || typeof next !== "object") return;
     if (typeof next.mode === "string") {
       if (next.mode !== currentState.mode) {
         currentState.pendingResume = false;
         currentState.pendingStop = false;
+        if (next.mode !== "acting") {
+          // Leaving acting/human_control retracts halo, notch, cursor, outline and label at once.
+          currentState.actionLabel = "";
+          hideTransientMarks();
+        }
       }
       currentState.mode = next.mode;
     }
@@ -608,6 +625,7 @@
     if (typeof next.recording === "boolean") currentState.recording = next.recording;
     if (next.pendingResume === false) currentState.pendingResume = false;
     if (next.pendingStop === false) currentState.pendingStop = false;
+    if (currentState.mode === "human_control") hideTransientMarks();
     render();
   }
 
