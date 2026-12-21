@@ -1526,7 +1526,7 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
   await t.test("23b. v0.9.0 permission modal: neutral card, details escapes, initial focus Denegar, inert background, Escape denies, options step without preselection", async () => {
     const { task } = await openOwnTask("/page1.html?modal=1");
     t.after(async () => { try { await closeTask(task); } catch { /* ignore */ } });
-    const expression = `/* \u202E */ 1 + 1`;
+    const expression = `/* \u202E \u3164 */ 1 + 1`;
     const firstEval = callTool("mybrowser_evaluate", { task, expression });
     const modal = await waitFor("permission modal visible", async () => {
       return await evalPanel(`(() => {
@@ -1553,20 +1553,20 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     assert.match(modal.summary, /127\.0\.0\.1/);
     assert.ok(modal.buttons.includes("Denegar"), JSON.stringify(modal.buttons));
     assert.ok(modal.buttons.includes("Permitir esta vez"));
-    assert.ok(modal.buttons.some((b: string) => b.includes("Ver detalles")), JSON.stringify(modal.buttons));
+    assert.ok(modal.buttons.some((b: string) => b.includes("detalles")), JSON.stringify(modal.buttons));
     assert.ok(modal.buttons.some((b: string) => b.includes("Más opciones de permiso")), JSON.stringify(modal.buttons));
     assert.equal(modal.focus, "Denegar", "initial focus must be on Denegar");
     assert.equal(modal.backgroundInert, true, "background must be inert while modal is active");
 
-    // Details disclosure escapes bidi/control chars and scrolls in a pre block.
-    await evalPanel(`([...document.querySelectorAll(".tb-confirm button")].find((b) => b.textContent?.includes("Ver detalles")))?.click()`);
-    const detail = await waitFor("detail disclosure", async () => {
+    // ARGUS-50 & ARGUS-51: evaluate script is expanded by default and escapes bidi + Hangul filler.
+    const detail = await waitFor("detail visible by default", async () => {
       return await evalPanel(`(() => {
         const pre = document.querySelector(".tb-confirm-detail");
         return pre ? { text: pre.textContent || "", expanded: pre.previousElementSibling?.getAttribute("aria-expanded") } : null;
       })()`);
     }, 2000);
     assert.equal(detail.text.includes("\\u202e"), true, `control char must be escaped: ${detail.text}`);
+    assert.equal(detail.text.includes("\\u3164"), true, `Hangul filler must be escaped: ${detail.text}`);
     assert.equal(detail.expanded, "true");
 
     // More options -> "Permitir siempre…" step: no scope preselected, confirm disabled.

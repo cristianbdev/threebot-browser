@@ -28,7 +28,7 @@ This installs the bridge dependencies (`playwright-core` and `ws`) and produces 
 In the same terminal, run:
 
 ```bash
-node bridge/main.mts
+npm run bridge
 ```
 
 Keep this terminal open: the bridge has to stay running. Logs appear here, including a `bridge.started` line that confirms the loopback addresses:
@@ -49,10 +49,10 @@ Copy the **entire `tbsetup1.…` line** (it is long and stays on one line). It c
 If the bridge runs as a service or in a non-interactive terminal, it does not print a first-run code (by design). Generate one from a second terminal in the project folder:
 
 ```bash
-node bridge/cli.mts pair --ttl 24h
+npm run pair
 ```
 
-The first line of the output is the full `tbsetup1.…` code. `--ttl` accepts `1h`, `24h` or `7d`, and its default is `24h`. This validity window only limits how long the single-use code can be redeemed (at most 5 tries). Once a browser is paired, it stays paired until you forget or revoke it. Need another code later? Run the same command.
+The first line of the output is the full `tbsetup1.…` code (and the last line prints the `npm --prefix … run pair` form so you can run it from any folder next time). `--ttl` accepts `1h`, `24h` or `7d`, and its default is `24h` (pass `npm run pair -- --ttl 1h`). This validity window only limits how long the single-use code can be redeemed (at most 5 tries). Once a browser is paired, it stays paired until you forget or revoke it. Need another code later? Run the same command.
 
 ## Step 3 — Load the extension
 
@@ -65,12 +65,8 @@ If you rebuild the extension later, reload it from its card on the extensions pa
 
 ## Step 4 — Connect with your code
 
-1. Open the Threebot Browser Side Panel.
-2. On **Paso 1 de 2 · ¿Dónde usas Threebot?**, choose **En este computador** (*On this computer*). The panel checks for Threebot (`http://127.0.0.1:3780/api/health`) and for the bridge (`http://127.0.0.1:3791/health`) on this computer. You can also choose **Ya tengo un código de conexión** directly.
-   - If the panel says **No encontramos Threebot en este computador. Comprueba que está abierto y vuelve a intentarlo.**, open or start Threebot and press **Volver a comprobar** (*Check again*). You can still continue with the code.
-   - If it says **Encontramos Threebot. Confirma allí que quieres conectar este navegador.**, **Continuar en Threebot** starts the approval for Threebot's optional embedded chat (Embed v3) — only use it if your Threebot includes that integration. With standard upstream Threebot, skip it and use **Ya tengo un código de conexión**; the code works in both cases, and an Embed v3 server also opens the approval step automatically after pairing.
-3. Choose **Ya tengo un código de conexión** (*I already have a connection code*). You are now on **Paso 2 de 2 · Activa el control del navegador**.
-4. Paste the entire `tbsetup1.…` code into **Código de conexión** (*Connection code*). The panel shows a preview before you connect:
+1. Open the Threebot Browser Side Panel. It opens directly on **Conecta tu navegador** with a single **Código de conexión** field and checks silently for a local bridge in the background.
+2. Paste the entire `tbsetup1.…` code (or the local 10-character short code if the panel detected the local bridge) into **Código de conexión**. The panel shows a preview before you connect:
 
    ```text
    Threebot: 127.0.0.1:3780
@@ -78,13 +74,13 @@ If you rebuild the extension later, reload it from its card on the extensions pa
    Caduca en 15 min.
    ```
 
-   (Your ports may differ; a short local code instead shows `Código corto local: ABCDE-FGHJK`.) Check that the hosts are your machine, then press **Activar control** (*Enable browser control*). The button stays disabled until a valid code is entered.
+   (Your ports may differ; a short local code instead shows `Código corto local: ABCDE-FGHJK`.) Check that the hosts are your machine, then press **Conectar** (*Connect*). The button stays disabled until a valid code is entered.
 
-5. No browser permission prompt appears for local loopback addresses (`127.0.0.1` / `localhost`), because the extension already has permission for them. The button shows **Conectando…** while it connects to the bridge first.
+3. No browser permission prompt appears for local loopback addresses (`127.0.0.1` / `localhost`), because the extension already has permission for them. The button shows **Conectando…** while it pairs with the bridge first.
 
-6. What you see next depends on your Threebot build:
-   - **Standard upstream Threebot (no embedded chat):** the panel shows **Navegador conectado** — *"Tu Threebot no tiene chat integrado; el navegador está conectado y listo para MCP."* ("Connected. Your Threebot has no embedded chat; the browser is connected and ready for MCP."). No approval tab is needed; continue with Step 5.
-   - **Threebot with the optional embedded chat (Embed v3):** a Threebot tab opens at `/?pair-browser=1…`, and the panel shows a 4-character verification code with *"En Threebot, comprueba que el código coincide y selecciona Permitir."* In Threebot, check that the code matches and select **Allow** (Spanish: **Permitir**). If the tab did not open, press **Volver a abrir Threebot** (*Reopen Threebot*) in the panel. Wait for the panel to show the embedded chat.
+4. What you see next depends on your Threebot build:
+   - **Standard upstream Threebot (no embedded chat):** the panel shows **Navegador conectado** — *"Esta versión de Threebot no permite abrir el chat aquí."* No approval tab is needed; continue with Step 5.
+   - **Threebot with the optional embedded chat (Embed v3):** a Threebot tab opens automatically at `/?pair-browser=1…`, and the panel shows a 4-character verification code with *"En Threebot, compara el código y selecciona Permitir."* In Threebot, check that the code matches and select **Allow** (Spanish: **Permitir**). If the tab did not open, press **Volver a abrir autorización** in the panel. As soon as you allow it, the panel transitions straight into the embedded chat.
 
 ## Step 5 — Enable your first bot
 

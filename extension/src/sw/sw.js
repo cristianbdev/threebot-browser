@@ -2677,7 +2677,12 @@ async function handlePanelMessage(msg) {
       }
       if (expireApprovalIfNeeded()) await persistApproval();
       const approval = threebotApproval;
-      if (!approval || approval.status !== "pending" || !approval.nonce || parsed?.nonce !== approval.nonce) {
+      const currentOrigin = originOfUrl(config.threebotUrl);
+      if (
+        !approval || approval.status !== "pending" || !approval.nonce
+        || !currentOrigin || approval.origin !== currentOrigin
+        || parsed?.nonce !== approval.nonce
+      ) {
         return { ok: false, error: "El token no coincide con la sesión de aprobación actual." };
       }
       const credential = typeof parsed?.credential === "string" ? parsed.credential : "";

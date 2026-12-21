@@ -2762,9 +2762,15 @@ export function App() {
           : conf.grantAction === "upload"
             ? "Subir archivos"
             : conf.actionLabel;
+        // ARGUS-50: escape invisible/bidi/format/line-separator/Hangul-filler/tag code points.
         const detailEscaped = conf.detail
-          ? conf.detail.replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`)
+          ? conf.detail.replace(/[\p{Cf}\p{Zl}\p{Zp}\u115F\u1160\u3164\uFFA0]/gu, (ch) => {
+              const cp = ch.codePointAt(0) ?? 0;
+              return cp > 0xffff ? `\\u{${cp.toString(16)}}` : `\\u${cp.toString(16).padStart(4, "0")}`;
+            })
           : "";
+        // ARGUS-51: keep evaluate scripts expanded by default (ARGUS-26); user can still toggle.
+        const detailVisible = conf.grantAction === "evaluate" ? !confirmDetailOpen : confirmDetailOpen;
         const respondConfirm = (decision: "denied" | "allowed" | "task" | "always_origin" | "always_all") => {
           setAlwaysOpenForId(null);
           setAlwaysScope("");
@@ -2794,13 +2800,13 @@ export function App() {
                       <button
                         type="button"
                         className="tb-btn-link tb-confirm-disclosure"
-                        aria-expanded={confirmDetailOpen}
+                        aria-expanded={detailVisible}
                         aria-controls="tb-confirm-detail"
                         onClick={() => setConfirmDetailOpen((v) => !v)}
                       >
-                        {confirmDetailOpen ? "⌃ Ver detalles" : "⌄ Ver detalles"}
+                        {detailVisible ? "⌃ Ocultar detalles" : "⌄ Ver detalles"}
                       </button>
-                      {confirmDetailOpen && (
+                      {detailVisible && (
                         <pre id="tb-confirm-detail" className="tb-confirm-detail">{detailEscaped}</pre>
                       )}
                     </>

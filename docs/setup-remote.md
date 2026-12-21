@@ -96,7 +96,7 @@ The first interactive start with no paired browsers also prints a 15-minute `tbs
 On the server, in the project folder:
 
 ```bash
-node bridge/cli.mts pair --ttl 24h
+npm run pair
 ```
 
 The output looks like this:
@@ -108,27 +108,25 @@ Bridge URL: wss://your-server.ts.net:10007/ws
 Threebot URL: https://your-server.ts.net:10005/
 Scopes: browser
 One-time code (redeem within 24h; max 5 tries). The TTL is only the window to redeem this code once. After pairing, the device stays paired until revoked.
+La próxima vez, desde cualquier carpeta: npm --prefix /path/to/threebot-browser run pair
 ```
 
 Copy the first line — the whole `tbsetup1.…` code. Ignore the short local code for a remote setup: it only works when Threebot and the browser are on the same computer.
 
-`--ttl` accepts `1h`, `24h` or `7d`; the default is `24h`. The code is single-use, has at most 5 tries, and the TTL only limits how long you have to redeem it. Once paired, the browser stays paired until you revoke it.
+`--ttl` accepts `1h`, `24h` or `7d`; the default is `24h` (pass `npm run pair -- --ttl 1h`). The code is single-use, has at most 5 tries, and the TTL only limits how long you have to redeem it. Once paired, the browser stays paired until you revoke it.
 
 ## Step 5 — Connect from your browser
 
 1. On the browser computer, open `chrome://extensions` (Chrome), `brave://extensions` (Brave) or `edge://extensions` (Edge), turn on **Developer mode**, select **Load unpacked** and choose the `extension/dist` folder you copied from the server. Pin **Threebot Browser** and click its icon to open the Side Panel.
-2. On **Paso 1 de 2 · ¿Dónde usas Threebot?**, you can choose **En otro servidor** (*On another server*) or go straight to **Ya tengo un código de conexión** (*I already have a connection code*). The code route works with every Threebot build; use it unless you are pre-authorizing the optional embedded chat.
-   - **En otro servidor** asks **¿Cuál es la dirección de Threebot?** Enter the same `https://…/` address as `THREEBOT_URL` (for example `https://your-server.ts.net:10005/`). **Continuar en Threebot** requests the browser permission and starts the embedded-chat approval (Embed v3 only); **Opciones avanzadas** has a **Dirección del control del navegador** field if you need to type the bridge's `wss://…/ws` address. With standard upstream Threebot (no embedded chat), skip **Continuar en Threebot**.
-   - Choose **Ya tengo un código de conexión** to reach **Paso 2 de 2 · Activa el control del navegador**.
-3. Paste the full `tbsetup1.…` code into **Código de conexión** (*Connection code*). Check the preview:
+2. The Side Panel opens directly on **Conecta tu navegador** with a single **Código de conexión** field (no URLs or WebSocket addresses needed). Paste the full `tbsetup1.…` code from Step 4. Check the preview:
    - **Threebot** shows your Threebot host (for example `your-server.ts.net:10005`) and **Puente** shows your bridge host (for example `your-server.ts.net:10007`), with an expiry and the reminder *"Pega solo códigos generados en tu propio servidor."*
-   - The panel may also show warnings: *"Threebot y el puente están en direcciones distintas…"* (different addresses) and a stronger reminder to paste only codes generated on your own server. In the standard remote setup these can appear because Threebot and the bridge use different ports (for example `:10005` and `:10007`), and on custom HTTPS domains outside `*.ts.net`. Confirm that both hosts are your own server, then continue.
-4. Press **Activar control** (*Enable browser control*). Your browser now asks for permission to access the Threebot site and its WebSocket (for example `https://your-server.ts.net:10005` and `wss://…`). Accept the browser permission prompt (allow access to the Threebot site). If you decline, the panel says *"Permite el acceso a Threebot para continuar. Puedes volver a intentarlo."* and nothing is paired; press **Activar control** again when you are ready. If no prompt appears, check the extension's site access in the browser's extensions page.
-5. What happens next depends on your Threebot build:
-   - **Standard upstream Threebot (no embedded chat):** the panel shows **Navegador conectado** — *"Tu Threebot no tiene chat integrado; el navegador está conectado y listo para MCP."* No approval tab is needed; go to Step 6.
-   - **Threebot with the optional embedded chat (Embed v3):** a Threebot tab opens automatically and the panel shows a 4-character verification code. Check that the code in Threebot matches and select **Allow** (Spanish: **Permitir**). If the tab did not open or was closed, press **Volver a abrir Threebot** in the panel.
-     - On `*.ts.net` addresses (and loopback), the approval tab hands the browser credential to the extension automatically, and the panel opens the embedded chat.
-     - On a custom HTTPS domain outside `*.ts.net` (for example `https://threebot.example.com`), the approval tab cannot message the extension directly. After you select **Allow**, it shows a one-time token starting with `tbpair1.`. Select **Copy token** (or select the whole token), return to the Side Panel, open **¿Dominio propio? Pegar token manual** (*Custom domain? Paste manual token*), paste it into **Token de un solo uso (tbpair1.…)**, and press **Completar autorización**. Keep the panel and the approval tab open while you do this; the token belongs to this approval session and is not stored.
+   - Confirm that both hosts belong to your own server, then continue.
+3. Press **Conectar** (*Connect*). Your browser now asks for permission to access the Threebot site and its WebSocket (for example `https://your-server.ts.net:10005` and `wss://…`). Accept the browser permission prompt. If you decline, nothing is paired and you can retry when ready.
+4. What happens next depends on your Threebot build:
+   - **Standard upstream Threebot (no embedded chat):** the panel shows **Navegador conectado** — *"Esta versión de Threebot no permite abrir el chat aquí."* No approval tab is needed; go to Step 6.
+   - **Threebot with the optional embedded chat (Embed v3):** a Threebot tab opens automatically and the panel shows a 4-character verification code. Check that the code in Threebot matches and select **Allow** (Spanish: **Permitir**). If the tab did not open or was closed, press **Volver a abrir autorización** in the panel.
+     - On `*.ts.net` addresses (and loopback), the approval tab hands the browser credential to the extension automatically, and the panel transitions straight into the embedded chat.
+     - On a custom HTTPS domain outside `*.ts.net` (for example `https://threebot.example.com`), the approval tab cannot message the extension directly. After you select **Allow**, it shows a one-time token starting with `tbpair1.`. Select **Copy token**, return to the Side Panel, open **¿Dominio propio? Pegar token manual**, paste it into **Token de un solo uso (tbpair1.…)**, and press **Completar autorización**.
 
 ## Step 6 — Enable your first bot
 

@@ -1,4 +1,4 @@
-# Threebot Browser (v0.8.0)
+# Threebot Browser (v0.9.0)
 
 Give your Threebot bots supervised hands in your own Chromium browser.
 
@@ -66,8 +66,8 @@ The bridge serves MCP on loopback (`http://127.0.0.1:3792/mcp` by default), and 
 Good to know:
 
 - The MCP URL is loopback on the machine that runs the bridge. A bot running on a different machine cannot reach it.
-- The secret value never goes to Threebot's page or the extension's persistent storage. The panel keeps it in memory only, masks it by default, and clears it after 2 minutes or when the panel is hidden.
-- **Advanced CLI option:** `node bridge/cli.mts bot-token <slug>` prints the MCP URL (`http://127.0.0.1:3792/mcp` by default, or the port from `THREEBOT_BROWSER_MCP_PORT`), bot slug and `Authorization` header for any bot allowed in the extension. `node bridge/cli.mts mcp-secret --rotate` invalidates every derived `tbb1.*` token; enter fresh tokens for your bots afterwards.
+- The secret value never goes to Threebot's page or the extension's persistent storage. The panel keeps it in memory only, re-masks it after 30 seconds or when hidden, and clears only the secret after 10 minutes (with a **Renovar valor secreto** button) or immediately once Threebot confirms `mybrowser` is registered.
+- **Advanced CLI option:** `npm run bot-token -- <slug>` prints the MCP URL (`http://127.0.0.1:3792/mcp` by default, or the port from `THREEBOT_BROWSER_MCP_PORT`), canonical lowercase bot slug and `Authorization` header for any bot allowed in the extension. `node bridge/cli.mts mcp-secret --rotate` invalidates every derived `tbb1.*` token; enter fresh tokens for your bots afterwards.
 
 ## Compatibility with upstream Threebot (`swk-tools/threebot`)
 
@@ -136,7 +136,7 @@ Browser extension (Chrome / Brave / Edge)
 - **Sensitive data stays out of reach.** Password, one-time-code, card-like and secret-named fields are redacted when bots read the page and cannot be typed into by bots. Domains you list as **Sensibles** always require confirmation, never use saved grants, and refuse screenshots, recording, console, network, inspect and evaluate. Domains you list as **Bloqueados** cannot be opened or navigated by bots.
 - **You can take over at any time.** **Tomar control** (*Take control*) pauses the bot on a task; **Devolver control** (*Hand back control*) — or the overlay's **✓ Listo** pill — hands it back. Human control is preserved across disconnects and service-worker restarts.
 - **Per-bot identity.** The MCP server listens only on loopback (`127.0.0.1:3792` by default) and identifies each bot from its token (`tbb1.<bot>.<hmac>`), never from headers, query strings or caller-supplied names. Tokens cannot impersonate another bot. Administration runs on a local `0600` Unix socket, not over MCP.
-- **Embedded-chat credential and MCP secrets.** With the optional embedded chat, its device credential stays in the service worker and is injected only for the Threebot origin and the panel surface (a profile-wide scope only if you explicitly enable the compatibility mode). The MCP guide asks the bridge for a bot's token only on your click in the panel — never from the embedded page — and keeps it in memory only: masked until **Mostrar**, cleared after 2 minutes or when the panel is hidden, never persisted or logged.
+- **Embedded-chat credential and MCP secrets.** With the optional embedded chat, its device credential stays in the service worker and is injected only for the Threebot origin and the panel surface (a profile-wide scope only if you explicitly enable the compatibility mode). The MCP guide asks the bridge for a bot's token only on your click in the panel — never from the embedded page — and keeps it in memory only: masked until **Mostrar**, re-masked after 30 seconds or when hidden, cleared after 10 minutes or as soon as Threebot confirms `mybrowser` is registered, never persisted or logged.
 - **Uploads and script audit.** Upload sources default to the bot's own `library/` folder and the bridge's `recordings/` folder; private files (for example `.env` or keys) are rejected, and totals are capped at 5 files / 4 MiB. Every `mybrowser_evaluate` call, allowed or not, is audited with the script's SHA-256.
 
 ## Browser compatibility
@@ -151,9 +151,10 @@ Browser extension (Chrome / Brave / Edge)
 ```bash
 npm test                                    # unit, bridge and service-worker regression tests
 npm run test:e2e                            # headless Chromium end-to-end suite
+npm run pair                                # generate a one-time tbsetup1.… connection code
+npm run doctor                              # socket/data permissions and Tailscale Serve :10007 check
 node bridge/cli.mts status                  # bridge status, connected devices and enabled bots
 node bridge/cli.mts devices list            # paired browsers
-node bridge/cli.mts doctor                  # socket/data permissions and Tailscale Serve :10007 check
 ```
 
 `doctor` exits non-zero if any check fails; its `tailscale_serve_10007_tailnet_only` check is meant for the remote Tailscale setup and is expected to fail on a local-only machine.
