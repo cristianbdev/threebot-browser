@@ -4,6 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import { resolveAdminSocketPath, resolveStateDir } from "./adapters/store-json.mts";
 import { formatShortCode } from "../shared/setup-code.mts";
+import { normalizeBotSlugInput } from "../shared/bot-slug.mts";
 
 const ADMIN_SOCK = resolveAdminSocketPath();
 const DATA_DIR = resolveStateDir();
@@ -52,6 +53,16 @@ async function mustAdmin(method: string, route: string, body?: unknown): Promise
 const argv = process.argv.slice(2);
 const [cmd, arg, arg2] = argv;
 
+function resolveHumanSlug(raw: string | undefined): string {
+  const slug = normalizeBotSlugInput(raw);
+  if (!slug) {
+    console.error("Identificador de Bot inválido.");
+    process.exit(2);
+  }
+  if (raw !== slug) console.log(`note: using "${slug}"`);
+  return slug;
+}
+
 function parseTtlFlag(): string {
   const idx = argv.indexOf("--ttl");
   if (idx === -1) return "24h";
@@ -82,11 +93,13 @@ if (cmd === "pair") {
   console.log(`Threebot URL: ${data.threebotUrl || "http://127.0.0.1:3780/"}`);
   console.log(`Scopes: ${(data.scopes as string[]).join(",")}`);
   console.log(`One-time code (redeem within ${ttl}; max 5 tries). The TTL is only the window to redeem this code once. After pairing, the device stays paired until revoked.`);
+  console.log(`La próxima vez, desde cualquier carpeta: npm --prefix ${path.resolve(import.meta.dirname, "..")} run pair`);
   process.exit(0);
 }
 
-if (cmd === "bot-token" && arg) {
-  const data = await mustAdmin("POST", "/bots/token", { botSlug: arg });
+if (cmd === "bot-token") {
+  const botSlug = resolveHumanSlug(arg);
+  const data = await mustAdmin("POST", "/bots/token", { botSlug });
   console.log(`MCP URL: http://127.0.0.1:${MCP_PORT}/mcp`);
   console.log(`Bot: ${data.botSlug}`);
   console.log(`Authorization header: Bearer ${data.token}`);
@@ -127,7 +140,8 @@ if (cmd === "devices") {
 
 if (cmd === "bots") {
   if ((arg === "enable" || arg === "disable") && arg2) {
-    const data = await mustAdmin("POST", `/bots/${arg}`, { botSlug: arg2 });
+    const botSlug = resolveHumanSlug(arg2);
+    const data = await mustAdmin("POST", `/bots/${arg}`, { botSlug });
     if (arg === "enable") {
       console.log(`MCP URL: http://127.0.0.1:${MCP_PORT}/mcp`);
       console.log(`Bot: ${data.botSlug}`);
@@ -143,7 +157,8 @@ if (cmd === "bots") {
 
 // Backwards-compatible alias from Phase 0.
 if (cmd === "enable-bot" && arg) {
-  const data = await mustAdmin("POST", "/bots/enable", { botSlug: arg });
+  const botSlug = resolveHumanSlug(arg);
+  const data = await mustAdmin("POST", "/bots/enable", { botSlug });
   console.log(`MCP URL: http://127.0.0.1:${MCP_PORT}/mcp`);
   console.log(`Bot: ${data.botSlug}`);
   console.log(`Bearer token (save in Threebot Settings → Apps, shown once): ${data.token}`);
@@ -152,9 +167,10 @@ if (cmd === "enable-bot" && arg) {
 
 if (cmd === "doctor") {
   const checks: Array<Record<string, unknown>> = [];
+  let statusData: any = null;
   try {
-    const data = await mustAdmin("GET", "/status");
-    checks.push({ check: "admin_unix_socket", ok: data.ok === true });
+    statusData = await mustAdmin("GET", "/status");
+    checks.push({ check: "admin_unix_socket", ok: statusData.ok === true });
   } catch {
     checks.push({ check: "admin_unix_socket", ok: false });
   }
@@ -184,8 +200,21 @@ if (cmd === "doctor") {
     checks.push({ check: "tailscale_serve_10007_tailnet_only", ok: false, error: String(err) });
   }
   const allOk = checks.every((c) => c.ok);
-  console.log(JSON.stringify({ ok: allOk, checks }, null, 2));
+  const notices: string[] = [];
+  const migration = statusData?.slugMigration;
+  if (migration && Array.isArray(migration.notices)) {
+    for (const notice of migration.notices) {
+      const slug = typeof notice?.slug === "string" ? notice.slug : "";
+      if (!slug) continue;
+      if (notice.kind === "revoked_normalized") {
+        notices.push(`${slug} quedó revocado por la migración; npm run bot-token -- ${slug}… o bots enable ${slug} para reactivarlo.`);
+      } else if (notice.kind === "bot_record_removed") {
+        notices.push(`Se eliminó un registro de token de Bot con slug no canónico (${slug}); usa npm run bot-token -- ${slug} si necesitas uno nuevo.`);
+      }
+    }
+  }
+  console.log(JSON.stringify({ ok: allOk, checks, ...(notices.length ? { notices } : {}) }, null, 2));
   process.exit(allOk ? 0 : 1);
 }
 
-console.log("Usage: node bridge/cli.mts <pair [--ttl 1h|24h|7d] | bot-token <slug> | mcp-secret --rotate | status | devices <list|grant|revoke ...> | bots <enable|disable> <slug> | doctor>");
+console.log("Usage: npm run pair [-- --ttl 1h|24h|7d] | npm run bot-token -- <slug> | node bridge/cli.mts mcp-secret --rotate | status | devices <list|grant|revoke ...> | bots <enable|disable> <slug> | doctor");

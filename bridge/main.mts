@@ -5,7 +5,7 @@ import { ToolExecutor } from "./core/tools.mts";
 import { JsonFileStore, resolveAdminSocketPath, resolveStateDir } from "./adapters/store-json.mts";
 import { ExtensionWsServer } from "./adapters/ws-server.mts";
 import { LoopbackMcpServer } from "./adapters/mcp-http.mts";
-import { AdminSocketServer, InMemoryBotRegistry } from "./adapters/admin-socket.mts";
+import { AdminSocketServer, InMemoryBotRegistry, migrateBotSlugStateOnLoad } from "./adapters/admin-socket.mts";
 import { CdpRelay } from "./adapters/cdp-relay.mts";
 import { PwExecutor } from "./adapters/pw-executor.mts";
 import { ScreenRecorder } from "./adapters/screen-recorder.mts";
@@ -26,13 +26,20 @@ const devices = new DeviceManager({
   onChange: () => store.saveDevices(devices.listDevices()),
 });
 const tasks = new TaskManager();
-const mcpMaster = store.loadOrCreateMcpMasterSecret();
-const bots = new InMemoryBotRegistry(
+const loadedMcpMaster = store.loadOrCreateMcpMasterSecret();
+const slugMigration = migrateBotSlugStateOnLoad(
+  store,
   store.loadBots(),
+  loadedMcpMaster.secret,
+  loadedMcpMaster.revokedSlugs,
+);
+const mcpMaster = { secret: loadedMcpMaster.secret };
+const bots = new InMemoryBotRegistry(
+  slugMigration.bots,
   (list) => store.saveBots(list),
   mcpMaster.secret,
   (secret, revokedSlugs) => store.saveMcpMasterSecret(secret, revokedSlugs),
-  mcpMaster.revokedSlugs,
+  slugMigration.revokedSlugs,
 );
 const mcpSeenAt = new Map<string, number>();
 
@@ -72,6 +79,9 @@ const adminServer = new AdminSocketServer({
     dataDir: DATA_DIR,
     mcpSeenAt: Object.fromEntries(mcpSeenAt),
     cdpRelaySessions: relay.sessionCount(),
+    ...(slugMigration.migrated
+      ? { slugMigration: { migrated: true, notices: slugMigration.notices } }
+      : {}),
   }),
 });
 

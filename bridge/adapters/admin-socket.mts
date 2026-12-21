@@ -9,12 +9,70 @@ import type { TaskManager } from "../core/tasks.mts";
 import type { ExtensionWsServer } from "./ws-server.mts";
 import { PROTOCOL_VERSION } from "../../shared/browser-protocol.mts";
 import { encodeSetupCode, normalizeBridgeWssUrl, normalizeThreebotUrl } from "../../shared/setup-code.mts";
-
-const STRICT_BOT_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
-const DERIVED_TOKEN_RE = /^tbb1\.([a-z0-9][a-z0-9._-]{0,63})\.([0-9a-f]{64})$/i;
+import { DERIVED_BOT_TOKEN_RE, isBotSlug, normalizeBotSlugInput } from "../../shared/bot-slug.mts";
 
 function hmacBotToken(secret: string, botSlug: string): string {
   return createHmac("sha256", secret).update(`threebot-mcp-v1:${botSlug}`).digest("hex");
+}
+
+export interface SlugMigrationNotice {
+  kind: "revoked_normalized" | "bot_record_removed";
+  slug: string;
+}
+
+export interface SlugMigrationResult {
+  bots: BotTokenRecord[];
+  revokedSlugs: string[];
+  notices: SlugMigrationNotice[];
+  migrated: boolean;
+}
+
+/**
+ * v0.9.0 (Ada §3.3): one-shot idempotent migration on bridge load.
+ * - revokedDerivedSlugs: lowercase + dedupe + discard invalid (fail closed: Tester revokes tester).
+ * - BotTokenRecord with a non-canonical slug is removed (never renamed).
+ * Persists only when something actually changed, so a second load is a no-op.
+ */
+export function migrateBotSlugStateOnLoad(
+  store: JsonFileStore,
+  rawBots: BotTokenRecord[],
+  masterSecret: string,
+  rawRevoked: string[],
+): SlugMigrationResult {
+  const notices: SlugMigrationNotice[] = [];
+  const revokedSlugs: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawRevoked) {
+    if (typeof raw !== "string") continue;
+    const slug = normalizeBotSlugInput(raw);
+    if (!slug || seen.has(slug)) continue;
+    seen.add(slug);
+    revokedSlugs.push(slug);
+    if (raw !== slug) notices.push({ kind: "revoked_normalized", slug });
+  }
+  const revokedChanged = JSON.stringify(revokedSlugs) !== JSON.stringify(rawRevoked);
+  const bots = rawBots.filter((b) => b && typeof b.botSlug === "string" && isBotSlug(b.botSlug));
+  const removed = rawBots.filter((b) => !bots.includes(b));
+
+  if (removed.length > 0) {
+    store.saveBots(bots);
+    for (const b of removed) {
+      const slug = typeof b?.botSlug === "string" ? b.botSlug.slice(0, 80) : "(invalid)";
+      store.appendAudit({ event: "bots.slug_migrated", outcome: "ok", botSlug: slug, detail: "invalid_bot_record_removed" });
+      notices.push({ kind: "bot_record_removed", slug });
+    }
+  }
+  if (revokedChanged) {
+    store.saveMcpMasterSecret(masterSecret, revokedSlugs);
+    if (notices.some((n) => n.kind === "revoked_normalized")) {
+      for (const n of notices.filter((x) => x.kind === "revoked_normalized")) {
+        store.appendAudit({ event: "bots.slug_migrated", outcome: "ok", botSlug: n.slug, detail: "revoked_slug_normalized" });
+      }
+    } else {
+      store.appendAudit({ event: "bots.slug_migrated", outcome: "ok", detail: "revoked_slugs_normalized" });
+    }
+  }
+  return { bots, revokedSlugs, notices, migrated: removed.length > 0 || revokedChanged };
 }
 
 export interface BotRegistry {
@@ -46,11 +104,17 @@ export class InMemoryBotRegistry implements BotRegistry {
       ? initialMasterSecret
       : randomBytes(32).toString("hex");
     this.onSecretChange = onSecretChange;
-    for (const b of initial) this.bots.set(b.botSlug, { ...b });
-    for (const s of initialRevokedDerivedSlugs) this.revokedDerivedSlugs.add(s);
+    for (const b of initial) {
+      if (b && typeof b.botSlug === "string" && isBotSlug(b.botSlug)) this.bots.set(b.botSlug, { ...b });
+    }
+    // Fail closed: a legacy revocation with uppercase/spaces still revokes its canonical slug.
+    for (const s of initialRevokedDerivedSlugs) {
+      const canonical = normalizeBotSlugInput(s);
+      if (canonical) this.revokedDerivedSlugs.add(canonical);
+    }
   }
   deriveBotToken(botSlug: string): { botSlug: string; token: string } {
-    if (!STRICT_BOT_SLUG_RE.test(botSlug) || botSlug === "." || botSlug === "..") {
+    if (!isBotSlug(botSlug)) {
       throw new Error("invalid botSlug");
     }
     if (this.revokedDerivedSlugs.delete(botSlug)) {
@@ -60,7 +124,7 @@ export class InMemoryBotRegistry implements BotRegistry {
     return { botSlug, token: `tbb1.${botSlug}.${mac}` };
   }
   peekDerivedBotToken(botSlug: string): { botSlug: string; token: string } | { revoked: true } {
-    if (!STRICT_BOT_SLUG_RE.test(botSlug) || botSlug === "." || botSlug === "..") {
+    if (!isBotSlug(botSlug)) {
       throw new Error("invalid botSlug");
     }
     if (this.revokedDerivedSlugs.has(botSlug)) return { revoked: true };
@@ -68,11 +132,11 @@ export class InMemoryBotRegistry implements BotRegistry {
     return { botSlug, token: `tbb1.${botSlug}.${mac}` };
   }
   verifyDerivedBotToken(token: string): string | null {
-    const m = DERIVED_TOKEN_RE.exec(token);
+    const m = DERIVED_BOT_TOKEN_RE.exec(token);
     if (!m) return null;
     const slug = m[1]!;
-    const mac = m[2]!.toLowerCase();
-    if (slug === "." || slug === ".." || this.revokedDerivedSlugs.has(slug)) return null;
+    const mac = m[2]!;
+    if (this.revokedDerivedSlugs.has(slug)) return null;
     const expected = hmacBotToken(this.masterSecret, slug);
     return safeHexEqual(expected, mac) ? slug : null;
   }
@@ -85,6 +149,7 @@ export class InMemoryBotRegistry implements BotRegistry {
     return [...this.bots.values()].map((b) => ({ ...b }));
   }
   enable(botSlug: string): { botSlug: string; token: string } {
+    if (!isBotSlug(botSlug)) throw new Error("invalid botSlug");
     if (this.revokedDerivedSlugs.delete(botSlug)) {
       this.onSecretChange?.(this.masterSecret, [...this.revokedDerivedSlugs]);
     }
@@ -95,12 +160,14 @@ export class InMemoryBotRegistry implements BotRegistry {
     return { botSlug, token };
   }
   disable(botSlug: string): boolean {
-    const had = this.bots.delete(botSlug);
+    const slug = normalizeBotSlugInput(botSlug);
+    if (!slug) return false;
+    const had = this.bots.delete(slug);
     if (had) this.onChange?.(this.list());
     // ARGUS-42: also revoke derived tbb1.<slug>.* tokens on disable.
-    const newlyRevoked = STRICT_BOT_SLUG_RE.test(botSlug) && !this.revokedDerivedSlugs.has(botSlug);
+    const newlyRevoked = !this.revokedDerivedSlugs.has(slug);
     if (newlyRevoked) {
-      this.revokedDerivedSlugs.add(botSlug);
+      this.revokedDerivedSlugs.add(slug);
       this.onSecretChange?.(this.masterSecret, [...this.revokedDerivedSlugs]);
     }
     return had || newlyRevoked;
@@ -128,8 +195,6 @@ export interface AdminSocketOptions {
   mcpPort?: number;
   getPorts?: () => { wsPort: number; mcpPort: number };
 }
-
-const SLUG_RE = /^[a-z0-9._-]+$/i;
 
 /**
  * Administration over a 0600 Unix socket only (ADA-01). The MCP HTTP listener never
@@ -284,8 +349,8 @@ export class AdminSocketServer {
         return;
       }
       const body = (await this.readJson(req)) ?? {};
-      const botSlug = typeof body.botSlug === "string" ? body.botSlug.trim() : "";
-      if (!botSlug || !STRICT_BOT_SLUG_RE.test(botSlug) || botSlug === "." || botSlug === "..") {
+      const botSlug = typeof body.botSlug === "string" ? body.botSlug : "";
+      if (!isBotSlug(botSlug)) {
         this.sendJson(res, 400, { error: "invalid botSlug" });
         return;
       }
@@ -308,8 +373,8 @@ export class AdminSocketServer {
 
     if (route === "POST /bots/enable") {
       const body = (await this.readJson(req)) ?? {};
-      const botSlug = typeof body.botSlug === "string" ? body.botSlug.trim() : "";
-      if (!botSlug || !SLUG_RE.test(botSlug)) {
+      const botSlug = typeof body.botSlug === "string" ? body.botSlug : "";
+      if (!isBotSlug(botSlug)) {
         this.sendJson(res, 400, { error: "invalid botSlug" });
         return;
       }
@@ -321,8 +386,13 @@ export class AdminSocketServer {
 
     if (route === "POST /bots/disable") {
       const body = (await this.readJson(req)) ?? {};
-      const botSlug = typeof body.botSlug === "string" ? body.botSlug.trim() : "";
-      if (!botSlug || !this.opts.bots.disable(botSlug)) {
+      const rawSlug = typeof body.botSlug === "string" ? body.botSlug : "";
+      const botSlug = normalizeBotSlugInput(rawSlug);
+      if (!botSlug) {
+        this.sendJson(res, 400, { error: "invalid botSlug" });
+        return;
+      }
+      if (!this.opts.bots.disable(botSlug)) {
         this.sendJson(res, 404, { error: "bot not enabled" });
         return;
       }

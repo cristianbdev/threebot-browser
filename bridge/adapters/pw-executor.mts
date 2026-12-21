@@ -255,6 +255,10 @@ function mapConfirmErrorCode(code: string): BridgeErrorCode {
   return code as BridgeErrorCode;
 }
 
+type OverlayRect = { x: number; y: number; width: number; height: number };
+type OverlayUpdatePayload = { label?: string; kind?: string; x?: number; y?: number; rect?: OverlayRect };
+type OverlayUpdate = (payload?: OverlayUpdatePayload) => void;
+
 export class PwExecutor implements BrowserHands {
   private tasks: TaskManager;
   private wsServer: ExtensionWsServer;
@@ -262,6 +266,7 @@ export class PwExecutor implements BrowserHands {
   private recorder: ScreenRecorder | null;
   private opts: PwExecutorOptions;
   private states = new Map<string, TaskState>();
+  private activitySeq = 0;
 
   constructor(opts: PwExecutorOptions) {
     this.opts = opts;
@@ -569,20 +574,64 @@ export class PwExecutor implements BrowserHands {
     throw new HandsError("cdp_error", "playwright-core aún no identifica la pestaña solicitada en el relay.");
   }
 
-  private notifyOverlay(
-    gated: GatedTask,
-    tabId: number,
-    payload: { label: string; kind?: string; x?: number; y?: number; rect?: { x: number; y: number; width: number; height: number } },
-  ): void {
-    this.wsServer.sendToDevice(gated.deviceId, {
-      type: "overlay.action",
-      taskId: gated.taskId,
-      tabId,
-      ...payload,
-    });
+  private nextActivityId(): string {
+    this.activitySeq += 1;
+    return `a${this.activitySeq.toString(36)}`;
   }
 
-  private async revealTarget(gated: GatedTask, tabId: number, loc: Locator, label: string, kind: string): Promise<void> {
+  /**
+   * v0.9.0 (Ada §5.2): every tool activity emits overlay.action with an activityId
+   * exactly once at start and ALWAYS overlay.done in finally (success, exception,
+   * timeout, snapshot_required or duplicate_operation). The SW settles to standby on done.
+   */
+  private async withActivity<T>(
+    gated: GatedTask,
+    tabId: number,
+    start: { label: string; kind: string },
+    fn: (update: OverlayUpdate) => Promise<T>,
+  ): Promise<T> {
+    const activityId = this.nextActivityId();
+    let last: { label: string; kind: string; x?: number; y?: number; rect?: OverlayRect } = {
+      label: start.label,
+      kind: start.kind,
+    };
+    const update: OverlayUpdate = (payload = {}) => {
+      if (typeof payload.label === "string" && payload.label) last.label = payload.label;
+      if (typeof payload.kind === "string" && payload.kind) last.kind = payload.kind;
+      if (typeof payload.x === "number" && Number.isFinite(payload.x)) last.x = payload.x;
+      if (typeof payload.y === "number" && Number.isFinite(payload.y)) last.y = payload.y;
+      if (payload.rect && typeof payload.rect === "object") last.rect = payload.rect;
+      this.wsServer.sendToDevice(gated.deviceId, {
+        type: "overlay.action",
+        taskId: gated.taskId,
+        tabId,
+        activityId,
+        label: last.label.slice(0, 64),
+        kind: last.kind.slice(0, 24),
+        ...(typeof last.x === "number" ? { x: last.x } : {}),
+        ...(typeof last.y === "number" ? { y: last.y } : {}),
+        ...(last.rect ? { rect: last.rect } : {}),
+      });
+    };
+    update();
+    let outcome: "ok" | "error" = "ok";
+    try {
+      return await fn(update);
+    } catch (err) {
+      outcome = "error";
+      throw err;
+    } finally {
+      this.wsServer.sendToDevice(gated.deviceId, {
+        type: "overlay.done",
+        taskId: gated.taskId,
+        tabId,
+        activityId,
+        outcome,
+      });
+    }
+  }
+
+  private async revealTarget(update: OverlayUpdate, loc: Locator, label: string, kind: string): Promise<void> {
     try {
       await loc.evaluate((el: Element) => {
         const r = el.getBoundingClientRect();
@@ -593,11 +642,11 @@ export class PwExecutor implements BrowserHands {
         }
       }, { timeout: 600 });
     } catch { /* non-fatal */ }
-    let box: { x: number; y: number; width: number; height: number } | null = null;
+    let box: OverlayRect | null = null;
     try {
       box = await loc.boundingBox({ timeout: 500 });
     } catch { /* non-fatal */ }
-    this.notifyOverlay(gated, tabId, {
+    update({
       label,
       kind,
       ...(box ? { x: box.x + box.width / 2, y: box.y + box.height / 2, rect: box } : {}),
@@ -810,40 +859,41 @@ export class PwExecutor implements BrowserHands {
       return { ok: true, payload };
     }
 
-    this.notifyOverlay(gated, tabId, { label: "Leyendo página…", kind: "snapshot" });
-    let fullTree: string;
-    try {
-      fullTree = await page.ariaSnapshot({ mode: "ai", timeout: this.opts.snapshotTimeoutMs ?? DEFAULT_SNAPSHOT_TIMEOUT_MS });
-    } catch (err) {
-      throw this.mapPlaywrightError(err, gated.taskId);
-    }
-    // Defensive filter (Vera P1): strip any overlay region block if CDP ever includes it.
-    fullTree = fullTree.replace(/^[ \t]*- region "Estado de Threebot Browser"[^\n]*(?:\n(?:[ \t]{2,}[^\n]*))*/gm, "").trim();
-    const { text: boundedText, truncated } = truncateUtf8(fullTree, MAX_SNAPSHOT_BYTES);
-    const refs = parseAriaRefs(boundedText);
-    const sensitiveRefs = await this.findSensitiveRefs(page, refs);
-    const text = redactAriaTree(boundedText, sensitiveRefs);
-    state.snapshotCounter += 1;
-    const snapshotId = `snap_${Date.now().toString(36)}_${state.snapshotCounter}`;
-    let title = last?.title ?? "";
-    try { title = sanitizeUntrustedTitle(await page.title()); } catch { /* keep last */ }
-    const record: SnapshotRecord = {
-      snapshotId, url, title, ariaTree: text, refs, sensitiveRefs, hasSensitive: sensitiveRefs.size > 0, at: Date.now(), truncated,
-    };
-    state.snapshots.set(tabId, record);
-    // Satisfies any post-handback or post-ambiguous-outcome fresh-snapshot requirement.
-    this.tasks.clearSnapshotRequired(gated.taskId, gated.epoch);
-    const payload: Record<string, unknown> = {
-      taskId: gated.taskId,
-      snapshotId,
-      url,
-      title,
-      untrusted: true,
-      ariaTree: text,
-      pendingDialog: null,
-      ...(truncated ? { truncated: true, truncatedNotice: `ariaTree truncado a ${MAX_SNAPSHOT_BYTES} bytes; usa refs del árbol visible o acota con mybrowser_act.` } : {}),
-    };
-    return { ok: true, payload };
+    return this.withActivity(gated, tabId, { label: "Leyendo página…", kind: "snapshot" }, async () => {
+      let fullTree: string;
+      try {
+        fullTree = await page.ariaSnapshot({ mode: "ai", timeout: this.opts.snapshotTimeoutMs ?? DEFAULT_SNAPSHOT_TIMEOUT_MS });
+      } catch (err) {
+        throw this.mapPlaywrightError(err, gated.taskId);
+      }
+      // Defensive filter (Vera P1): strip any overlay region block if CDP ever includes it.
+      fullTree = fullTree.replace(/^[ \t]*- region "Estado de Threebot Browser"[^\n]*(?:\n(?:[ \t]{2,}[^\n]*))*/gm, "").trim();
+      const { text: boundedText, truncated } = truncateUtf8(fullTree, MAX_SNAPSHOT_BYTES);
+      const refs = parseAriaRefs(boundedText);
+      const sensitiveRefs = await this.findSensitiveRefs(page, refs);
+      const text = redactAriaTree(boundedText, sensitiveRefs);
+      state.snapshotCounter += 1;
+      const snapshotId = `snap_${Date.now().toString(36)}_${state.snapshotCounter}`;
+      let title = last?.title ?? "";
+      try { title = sanitizeUntrustedTitle(await page.title()); } catch { /* keep last */ }
+      const record: SnapshotRecord = {
+        snapshotId, url, title, ariaTree: text, refs, sensitiveRefs, hasSensitive: sensitiveRefs.size > 0, at: Date.now(), truncated,
+      };
+      state.snapshots.set(tabId, record);
+      // Satisfies any post-handback or post-ambiguous-outcome fresh-snapshot requirement.
+      this.tasks.clearSnapshotRequired(gated.taskId, gated.epoch);
+      const payload: Record<string, unknown> = {
+        taskId: gated.taskId,
+        snapshotId,
+        url,
+        title,
+        untrusted: true,
+        ariaTree: text,
+        pendingDialog: null,
+        ...(truncated ? { truncated: true, truncatedNotice: `ariaTree truncado a ${MAX_SNAPSHOT_BYTES} bytes; usa refs del árbol visible o acota con mybrowser_act.` } : {}),
+      };
+      return { ok: true, payload };
+    });
   }
 
   private mapDispatchedError(err: unknown, gated: GatedTask): HandsError {
@@ -914,8 +964,18 @@ export class PwExecutor implements BrowserHands {
     const { page, tabId } = await this.pageForTab(state, task, typeof args.tab === "number" ? args.tab : undefined);
     const timeoutMs = clampTimeout(args.timeoutMs, this.opts.actionTimeoutMs ?? DEFAULT_ACTION_TIMEOUT_MS);
     const urlNow = () => stripUrlForSummary(page.url());
+    const startLabel = action === "navigate" ? "Navegando…"
+      : action === "scroll" ? "Desplazando…"
+      : action === "type" ? "Escribiendo…"
+      : action === "select" ? "Seleccionando…"
+      : action === "hover" ? "Señalando…"
+      : action === "click" ? "Haciendo clic…"
+      : action === "press" ? "Pulsando tecla…"
+      : action === "dialog" ? "Resolviendo diálogo…"
+      : "Actuando…";
 
-    try {
+    return this.withActivity(gated, tabId, { label: startLabel, kind: action || "act" }, async (update) => {
+      try {
       if (action === "dialog") {
         const pending = state.pendingDialogs.get(page);
         if (!pending) throw new HandsError("invalid_arguments", "No hay ningún diálogo JS pendiente en esta pestaña.");
@@ -1027,7 +1087,7 @@ export class PwExecutor implements BrowserHands {
         const inputType = String(attrs.type ?? "").toLowerCase();
         const visibleTypeEligible = text.length > 0 && text.length <= 120
           && (inputType === "" || inputType === "text" || inputType === "search" || inputType === "email" || inputType === "url" || inputType === "tel");
-        await this.revealTarget(gated, tabId, loc, "Escribiendo…", "type");
+        await this.revealTarget(update, loc, "Escribiendo…", "type");
         let raced;
         try {
           const doType = async () => {
@@ -1064,7 +1124,7 @@ export class PwExecutor implements BrowserHands {
           accessibleName,
           consequential: args.consequential === true,
         });
-        await this.revealTarget(gated, tabId, loc, "Seleccionando…", "select");
+        await this.revealTarget(update, loc, "Seleccionando…", "select");
         let raced;
         try {
           raced = await this.runWithDialogRace(state, page, loc.selectOption(values, { timeout: timeoutMs }));
@@ -1085,7 +1145,7 @@ export class PwExecutor implements BrowserHands {
           accessibleName,
           consequential: args.consequential === true,
         });
-        await this.revealTarget(gated, tabId, loc, "Señalando…", "hover");
+        await this.revealTarget(update, loc, "Señalando…", "hover");
         try {
           await loc.hover({ timeout: timeoutMs });
         } catch (err) {
@@ -1133,7 +1193,7 @@ export class PwExecutor implements BrowserHands {
             isFileInput,
             consequential: args.consequential === true,
           });
-          await this.revealTarget(gated, tabId, loc, "Haciendo clic…", "click");
+          await this.revealTarget(update, loc, "Haciendo clic…", "click");
           try {
             raced = await this.runWithDialogRace(state, page, loc.click({ timeout: timeoutMs }));
           } catch (err) {
@@ -1165,9 +1225,10 @@ export class PwExecutor implements BrowserHands {
       }
 
       throw new HandsError("invalid_arguments", `Acción no soportada: ${String(action)}`);
-    } catch (err) {
-      throw this.mapPlaywrightError(err, gated.taskId);
-    }
+      } catch (err) {
+        throw this.mapPlaywrightError(err, gated.taskId);
+      }
+    });
   }
 
   // ---------------------------------------------------------------- screenshot
@@ -1572,60 +1633,60 @@ export class PwExecutor implements BrowserHands {
       grantAction: "evaluate",
       consequential: true,
     });
-    this.notifyOverlay(gated, tabId, { label: "Ejecutando código…", kind: "evaluate" });
-
-    let rawResult: unknown;
-    try {
-      // ARGUS-27: route BOTH isolated and main worlds through CDP Runtime.evaluate with native V8 `timeout`.
-      const extRes = await this.wsServer.request(
-        gated.deviceId,
-        "cmd",
-        {
-          cmd: {
-            taskId: gated.taskId,
-            epoch: gated.epoch,
-            op: "evalScript",
-            args: { tabId, world, expression, timeoutMs },
+    return this.withActivity(gated, tabId, { label: "Ejecutando código…", kind: "evaluate" }, async () => {
+      let rawResult: unknown;
+      try {
+        // ARGUS-27: route BOTH isolated and main worlds through CDP Runtime.evaluate with native V8 `timeout`.
+        const extRes = await this.wsServer.request(
+          gated.deviceId,
+          "cmd",
+          {
+            cmd: {
+              taskId: gated.taskId,
+              epoch: gated.epoch,
+              op: "evalScript",
+              args: { tabId, world, expression, timeoutMs },
+            },
           },
-        },
-        timeoutMs + 3000,
-      );
-      if (!extRes.ok) throw new HandsError(mapConfirmErrorCode(extRes.error.code), extRes.error.message);
-      rawResult = extRes.data?.value !== undefined
-        ? extRes.data.value
-        : (extRes.data?.unserializableValue ?? extRes.data?.description ?? null);
-    } catch (err) {
-      throw this.mapDispatchedError(err, gated);
-    }
+          timeoutMs + 3000,
+        );
+        if (!extRes.ok) throw new HandsError(mapConfirmErrorCode(extRes.error.code), extRes.error.message);
+        rawResult = extRes.data?.value !== undefined
+          ? extRes.data.value
+          : (extRes.data?.unserializableValue ?? extRes.data?.description ?? null);
+      } catch (err) {
+        throw this.mapDispatchedError(err, gated);
+      }
 
-    const sensitiveValues = await this.collectSensitivePageValues(gated, tabId);
-    let serialized: string;
-    try {
-      serialized = rawResult === undefined ? "undefined" : JSON.stringify(rawResult);
-    } catch {
-      serialized = String(rawResult);
-    }
-    const redactedText = redactSecretText(serialized ?? "null", sensitiveValues);
-    const { text: bounded, truncated, bytes } = truncateUtf8Text(redactedText, MAX_EVAL_OUTPUT_BYTES);
-    let parsedValue: unknown = bounded;
-    if (!truncated) {
-      try { parsedValue = JSON.parse(bounded); } catch { parsedValue = bounded; }
-    }
-    return {
-      ok: true,
-      payload: {
+      const sensitiveValues = await this.collectSensitivePageValues(gated, tabId);
+      let serialized: string;
+      try {
+        serialized = rawResult === undefined ? "undefined" : JSON.stringify(rawResult);
+      } catch {
+        serialized = String(rawResult);
+      }
+      const redactedText = redactSecretText(serialized ?? "null", sensitiveValues);
+      const { text: bounded, truncated, bytes } = truncateUtf8Text(redactedText, MAX_EVAL_OUTPUT_BYTES);
+      let parsedValue: unknown = bounded;
+      if (!truncated) {
+        try { parsedValue = JSON.parse(bounded); } catch { parsedValue = bounded; }
+      }
+      return {
         ok: true,
-        taskId: gated.taskId,
-        tab: tabId,
-        world,
-        scriptSha256,
-        url: stripUrlForSummary(page.url()),
-        host: hostOf(page.url()) || host,
-        bytes,
-        truncated,
-        ...(truncated ? { valueText: bounded } : { value: parsedValue }),
-      },
-    };
+        payload: {
+          ok: true,
+          taskId: gated.taskId,
+          tab: tabId,
+          world,
+          scriptSha256,
+          url: stripUrlForSummary(page.url()),
+          host: hostOf(page.url()) || host,
+          bytes,
+          truncated,
+          ...(truncated ? { valueText: bounded } : { value: parsedValue }),
+        },
+      };
+    });
   }
 
   // ---------------------------------------------------------------- file upload (direct / chooser / drop)
@@ -1670,112 +1731,114 @@ export class PwExecutor implements BrowserHands {
       grantAction: "upload",
       consequential: true,
     });
-    await this.revealTarget(gated, tabId, loc, "Subiendo archivo…", "upload");
-
     const pwPayloads = staged.map((f) => ({ name: f.name, mimeType: f.mimeType, buffer: f.buffer }));
     const dropPayloads = staged.map((f) => ({ name: f.name, mimeType: f.mimeType, base64: f.buffer.toString("base64") }));
 
-    let delivery: "direct" | "associated_input" | "chooser" | "drop";
-    let verifiedCount = staged.length;
+    return this.withActivity(gated, tabId, { label: "Subiendo archivo…", kind: "upload" }, async (update) => {
+      await this.revealTarget(update, loc, "Subiendo archivo…", "upload");
 
-    const dispatchDrop = async (targetLoc: Locator) => {
-      const res = await targetLoc.evaluate((el: Element, items: Array<{ name: string; mimeType: string; base64: string }>) => {
-        const dt = new DataTransfer();
-        for (const item of items) {
-          const bin = atob(item.base64);
-          const bytes = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-          dt.items.add(new File([bytes], item.name, { type: item.mimeType }));
-        }
-        const mk = (type: string) => {
-          const ev = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt });
-          return ev;
-        };
-        el.dispatchEvent(mk("dragenter"));
-        el.dispatchEvent(mk("dragover"));
-        el.dispatchEvent(mk("drop"));
-        return dt.files.length;
-      }, dropPayloads);
-      return Number(res) || staged.length;
-    };
+      let delivery: "direct" | "associated_input" | "chooser" | "drop";
+      let verifiedCount = staged.length;
 
-    try {
-      await loc.waitFor({ state: "attached", timeout: timeoutMs });
-      const probe = await loc.evaluate((el: Element) => {
-        const tag = el.tagName.toLowerCase();
-        const isFileInput = tag === "input" && (el.getAttribute("type") || "").toLowerCase() === "file";
-        let associatedId: string | null = null;
-        if (!isFileInput) {
-          if (tag === "label") {
-            const forId = el.getAttribute("for");
-            if (forId) {
-              const target = document.getElementById(forId);
-              if (target && target.tagName.toLowerCase() === "input" && (target.getAttribute("type") || "").toLowerCase() === "file") {
-                associatedId = forId;
+      const dispatchDrop = async (targetLoc: Locator) => {
+        const res = await targetLoc.evaluate((el: Element, items: Array<{ name: string; mimeType: string; base64: string }>) => {
+          const dt = new DataTransfer();
+          for (const item of items) {
+            const bin = atob(item.base64);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            dt.items.add(new File([bytes], item.name, { type: item.mimeType }));
+          }
+          const mk = (type: string) => {
+            const ev = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt });
+            return ev;
+          };
+          el.dispatchEvent(mk("dragenter"));
+          el.dispatchEvent(mk("dragover"));
+          el.dispatchEvent(mk("drop"));
+          return dt.files.length;
+        }, dropPayloads);
+        return Number(res) || staged.length;
+      };
+
+      try {
+        await loc.waitFor({ state: "attached", timeout: timeoutMs });
+        const probe = await loc.evaluate((el: Element) => {
+          const tag = el.tagName.toLowerCase();
+          const isFileInput = tag === "input" && (el.getAttribute("type") || "").toLowerCase() === "file";
+          let associatedId: string | null = null;
+          if (!isFileInput) {
+            if (tag === "label") {
+              const forId = el.getAttribute("for");
+              if (forId) {
+                const target = document.getElementById(forId);
+                if (target && target.tagName.toLowerCase() === "input" && (target.getAttribute("type") || "").toLowerCase() === "file") {
+                  associatedId = forId;
+                }
               }
             }
+            const nested = el.querySelector('input[type="file"]');
+            if (!associatedId && nested) {
+              if (!nested.id) nested.setAttribute("data-tb-upload-target", "1");
+              associatedId = nested.id ? `#${CSS.escape(nested.id)}` : 'input[type="file"][data-tb-upload-target="1"]';
+            }
           }
-          const nested = el.querySelector('input[type="file"]');
-          if (!associatedId && nested) {
-            if (!nested.id) nested.setAttribute("data-tb-upload-target", "1");
-            associatedId = nested.id ? `#${CSS.escape(nested.id)}` : 'input[type="file"][data-tb-upload-target="1"]';
-          }
-        }
-        return { isFileInput, associatedSelector: associatedId ? (associatedId.startsWith("#") || associatedId.startsWith("input") ? associatedId : `#${CSS.escape(associatedId)}`) : null };
-      });
-
-      if (mode === "drop") {
-        verifiedCount = await dispatchDrop(loc);
-        delivery = "drop";
-      } else if (mode === "direct" || (mode === "auto" && probe.isFileInput)) {
-        if (!probe.isFileInput) {
-          throw new HandsError("not_actionable", "El elemento destino no es un <input type=\"file\">; usa mode='auto', 'chooser' o 'drop'.");
-        }
-        await loc.setInputFiles(pwPayloads, { timeout: timeoutMs });
-        verifiedCount = await loc.evaluate((el: Element) => ((el as HTMLInputElement).files?.length ?? 0));
-        delivery = "direct";
-      } else if (mode === "auto" && probe.associatedSelector) {
-        const assoc = page.locator(probe.associatedSelector).first();
-        await assoc.setInputFiles(pwPayloads, { timeout: timeoutMs });
-        verifiedCount = await assoc.evaluate((el: Element) => {
-          el.removeAttribute("data-tb-upload-target");
-          return (el as HTMLInputElement).files?.length ?? 0;
+          return { isFileInput, associatedSelector: associatedId ? (associatedId.startsWith("#") || associatedId.startsWith("input") ? associatedId : `#${CSS.escape(associatedId)}`) : null };
         });
-        delivery = "associated_input";
-      } else if (mode === "chooser" || mode === "auto") {
-        const chooserTimeout = Math.min(timeoutMs, 3500);
-        const chooserPromise = page.waitForEvent("filechooser", { timeout: chooserTimeout }).catch(() => null);
-        await loc.click({ timeout: timeoutMs });
-        const chooser = await chooserPromise;
-        if (chooser) {
-          await chooser.setFiles(pwPayloads, { timeout: timeoutMs });
-          verifiedCount = staged.length;
-          delivery = "chooser";
-        } else if (mode === "auto") {
+
+        if (mode === "drop") {
           verifiedCount = await dispatchDrop(loc);
           delivery = "drop";
+        } else if (mode === "direct" || (mode === "auto" && probe.isFileInput)) {
+          if (!probe.isFileInput) {
+            throw new HandsError("not_actionable", "El elemento destino no es un <input type=\"file\">; usa mode='auto', 'chooser' o 'drop'.");
+          }
+          await loc.setInputFiles(pwPayloads, { timeout: timeoutMs });
+          verifiedCount = await loc.evaluate((el: Element) => ((el as HTMLInputElement).files?.length ?? 0));
+          delivery = "direct";
+        } else if (mode === "auto" && probe.associatedSelector) {
+          const assoc = page.locator(probe.associatedSelector).first();
+          await assoc.setInputFiles(pwPayloads, { timeout: timeoutMs });
+          verifiedCount = await assoc.evaluate((el: Element) => {
+            el.removeAttribute("data-tb-upload-target");
+            return (el as HTMLInputElement).files?.length ?? 0;
+          });
+          delivery = "associated_input";
+        } else if (mode === "chooser" || mode === "auto") {
+          const chooserTimeout = Math.min(timeoutMs, 3500);
+          const chooserPromise = page.waitForEvent("filechooser", { timeout: chooserTimeout }).catch(() => null);
+          await loc.click({ timeout: timeoutMs });
+          const chooser = await chooserPromise;
+          if (chooser) {
+            await chooser.setFiles(pwPayloads, { timeout: timeoutMs });
+            verifiedCount = staged.length;
+            delivery = "chooser";
+          } else if (mode === "auto") {
+            verifiedCount = await dispatchDrop(loc);
+            delivery = "drop";
+          } else {
+            throw new HandsError("not_actionable", "No se abrió ningún selector de archivos antes del tiempo límite; apunta al control de subida o usa mode='drop'.");
+          }
         } else {
-          throw new HandsError("not_actionable", "No se abrió ningún selector de archivos antes del tiempo límite; apunta al control de subida o usa mode='drop'.");
+          throw new HandsError("invalid_arguments", `Modo de subida no soportado: ${String(mode)}`);
         }
-      } else {
-        throw new HandsError("invalid_arguments", `Modo de subida no soportado: ${String(mode)}`);
+      } catch (err) {
+        throw this.mapDispatchedError(err, gated);
       }
-    } catch (err) {
-      throw this.mapDispatchedError(err, gated);
-    }
 
-    return {
-      ok: true,
-      payload: {
+      return {
         ok: true,
-        taskId: gated.taskId,
-        tab: tabId,
-        delivery,
-        verifiedCount,
-        url: stripUrlForSummary(page.url()),
-        host: hostOf(page.url()) || host,
-        files: staged.map((f) => ({ name: f.name, mimeType: f.mimeType, bytes: f.bytes, sha256: f.sha256 })),
-      },
-    };
+        payload: {
+          ok: true,
+          taskId: gated.taskId,
+          tab: tabId,
+          delivery,
+          verifiedCount,
+          url: stripUrlForSummary(page.url()),
+          host: hostOf(page.url()) || host,
+          files: staged.map((f) => ({ name: f.name, mimeType: f.mimeType, bytes: f.bytes, sha256: f.sha256 })),
+        },
+      };
+    });
   }
 }

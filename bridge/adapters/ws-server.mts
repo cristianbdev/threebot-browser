@@ -19,6 +19,7 @@ import {
   type TaskState,
   type TaskSummary,
 } from "../../shared/browser-protocol.mts";
+import { isBotSlug, normalizeBotSlugInput } from "../../shared/bot-slug.mts";
 import { deviceScopesOf, type DeviceManager } from "../core/devices.mts";
 import type { TaskManager } from "../core/tasks.mts";
 import type { JsonFileStore } from "./store-json.mts";
@@ -63,9 +64,33 @@ interface PendingRequest {
   timer: NodeJS.Timeout;
 }
 
-const SLUG_RE = /^[a-z0-9._-]+$/i;
-const STRICT_BOT_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const LOOPBACK_RE = /^(127\.0\.0\.1|::1|::ffff:127\.0\.0\.1|\[::1\])$/;
+
+function filterEnabledSlugs(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const slug of raw) {
+    if (typeof slug !== "string" || !isBotSlug(slug) || seen.has(slug)) continue;
+    seen.add(slug);
+    out.push(slug);
+  }
+  return out;
+}
+
+function normalizeBlockedSlugs(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const rawSlug of raw) {
+    if (typeof rawSlug !== "string") continue;
+    const slug = normalizeBotSlugInput(rawSlug);
+    if (!slug || seen.has(slug)) continue;
+    seen.add(slug);
+    out.push(slug);
+  }
+  return out;
+}
 
 /** Hooks for the B1 CDP relay + playwright-core executor (registered after construction). */
 export interface CdpBridgeHandlers {
@@ -260,7 +285,8 @@ export class ExtensionWsServer {
     if (!this.hasBrowserScope(deviceId)) return false;
     const p = this.deviceBots.get(deviceId);
     if (!p) return false;
-    if (p.allowAll) return !p.blocked.has(botSlug);
+    if (p.blocked.has(botSlug)) return false;
+    if (p.allowAll) return true;
     return p.enabled.has(botSlug);
   }
 
@@ -444,8 +470,8 @@ export class ExtensionWsServer {
       ...next.blocked,
     ]);
     for (const slug of seenSlugs) {
-      const wasAllowed = prev ? (prev.allowAll ? !prev.blocked.has(slug) : prev.enabled.has(slug)) : false;
-      const nowAllowed = next.allowAll ? !next.blocked.has(slug) : next.enabled.has(slug);
+      const wasAllowed = prev ? (!prev.blocked.has(slug) && (prev.allowAll || prev.enabled.has(slug))) : false;
+      const nowAllowed = !next.blocked.has(slug) && (next.allowAll || next.enabled.has(slug));
       if (wasAllowed && !nowAllowed) {
         const records = this.opts.tasks.recordsForBot(slug).filter((r) => r.deviceId === deviceId);
         // ARGUS-37: only end this bot's tasks on the device that blocked it, keeping other devices intact.
@@ -548,12 +574,8 @@ export class ExtensionWsServer {
                 isPlainObject(t) && typeof t.taskId === "string")
             : [];
           const reconciled = this.opts.tasks.reconcileOnReconnect(authedDeviceId, extTasks);
-          const enabled = Array.isArray(msg.botsEnabled)
-            ? msg.botsEnabled.filter((s): s is string => typeof s === "string" && SLUG_RE.test(s))
-            : [];
-          const blocked = Array.isArray(msg.botsBlocked)
-            ? msg.botsBlocked.filter((s): s is string => typeof s === "string" && SLUG_RE.test(s))
-            : [];
+          const enabled = filterEnabledSlugs(msg.botsEnabled);
+          const blocked = normalizeBlockedSlugs(msg.botsBlocked);
           const allowAll = msg.allowAllBots === true;
           this.applyDeviceBots(authedDeviceId, enabled, { allowAll, blocked });
           this.opts.store?.appendAudit({ event: "ws.hello", deviceId: authedDeviceId, outcome: "ok" });
@@ -610,12 +632,8 @@ export class ExtensionWsServer {
       }
 
       if (msg.type === "device.bots") {
-        const enabled = Array.isArray(msg.enabled)
-          ? msg.enabled.filter((s): s is string => typeof s === "string" && SLUG_RE.test(s) && s.length <= 64)
-          : [];
-        const blocked = Array.isArray(msg.blocked)
-          ? msg.blocked.filter((s): s is string => typeof s === "string" && SLUG_RE.test(s) && s.length <= 64)
-          : [];
+        const enabled = filterEnabledSlugs(msg.enabled);
+        const blocked = normalizeBlockedSlugs(msg.blocked);
         const allowAll = msg.allowAll === true;
         this.applyDeviceBots(deviceId, enabled, { allowAll, blocked });
         // Answer with the same type so the extension learns the mcpSeenAt signal (row 3).
@@ -706,7 +724,7 @@ export class ExtensionWsServer {
           reply({ id: msg.id, ok: false, error: bridgeError("scope_missing", "This device does not have the browser scope.") });
           return;
         }
-        const bot = typeof msg.bot === "string" && SLUG_RE.test(msg.bot) ? msg.bot : "";
+        const bot = typeof msg.bot === "string" && isBotSlug(msg.bot) ? msg.bot : "";
         const tabId = typeof msg.tabId === "number" && Number.isSafeInteger(msg.tabId) && msg.tabId >= 0 ? msg.tabId : null;
         const origin = typeof msg.origin === "string" ? msg.origin : "";
         const clientMessageId = typeof msg.clientMessageId === "string" && msg.clientMessageId ? msg.clientMessageId : null;
@@ -801,8 +819,8 @@ export class ExtensionWsServer {
       deny("scope_missing", "This device does not have the browser scope.");
       return;
     }
-    // 2. Strict bot slug (unvalidated input is never written to the audit log).
-    if (typeof msg.botSlug !== "string" || !STRICT_BOT_SLUG_RE.test(rawSlug) || rawSlug === "." || rawSlug === "..") {
+    // 2. Canonical bot slug (unvalidated input is never written to the audit log).
+    if (typeof msg.botSlug !== "string" || !isBotSlug(rawSlug)) {
       deny("invalid_arguments", "botSlug is invalid.");
       return;
     }
