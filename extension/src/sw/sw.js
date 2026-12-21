@@ -257,6 +257,8 @@ async function loadState() {
     config = { ...config, ...loc.tbConfig };
     if (!Array.isArray(config.blockedBots)) config.blockedBots = [];
     if (!Array.isArray(config.savedGrants)) config.savedGrants = [];
+    // ARGUS-43: drop any legacy upload+all grants on load.
+    config.savedGrants = config.savedGrants.filter((g) => !(g && g.action === "upload" && g.scope === "all"));
     if (typeof config.allowAllBots !== "boolean") config.allowAllBots = true;
   }
   if (sess && sess.tbTasks) {
@@ -1076,7 +1078,7 @@ function hasActiveGrant(task, action, tabOrigin) {
   if (taskSessionGrants.get(task.taskId)?.has(action)) return true;
   return config.savedGrants.some((g) => {
     if (g.botSlug !== task.botSlug || g.action !== action) return false;
-    if (g.scope === "all") return true;
+    if (g.scope === "all") return action !== "upload";
     return g.scope === "origin" && Boolean(tabOrigin) && g.origin === tabOrigin;
   });
 }

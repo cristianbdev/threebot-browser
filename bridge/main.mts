@@ -21,11 +21,13 @@ const devices = new DeviceManager({
   onChange: () => store.saveDevices(devices.listDevices()),
 });
 const tasks = new TaskManager();
+const mcpMaster = store.loadOrCreateMcpMasterSecret();
 const bots = new InMemoryBotRegistry(
   store.loadBots(),
   (list) => store.saveBots(list),
-  store.loadOrCreateMcpMasterSecret(),
-  (secret) => store.saveMcpMasterSecret(secret),
+  mcpMaster.secret,
+  (secret, revokedSlugs) => store.saveMcpMasterSecret(secret, revokedSlugs),
+  mcpMaster.revokedSlugs,
 );
 const mcpSeenAt = new Map<string, number>();
 

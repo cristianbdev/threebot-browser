@@ -28,13 +28,15 @@ export interface BotRegistry {
 export class InMemoryBotRegistry implements BotRegistry {
   private bots = new Map<string, BotTokenRecord>();
   private masterSecret: string;
+  private revokedDerivedSlugs = new Set<string>();
   private onChange?: (bots: BotTokenRecord[]) => void;
-  private onSecretChange?: (secret: string) => void;
+  private onSecretChange?: (secret: string, revokedSlugs: string[]) => void;
   constructor(
     initial: BotTokenRecord[] = [],
     onChange?: (bots: BotTokenRecord[]) => void,
     initialMasterSecret?: string | null,
-    onSecretChange?: (secret: string) => void,
+    onSecretChange?: (secret: string, revokedSlugs: string[]) => void,
+    initialRevokedDerivedSlugs: string[] = [],
   ) {
     this.onChange = onChange;
     this.masterSecret = (initialMasterSecret && /^[0-9a-f]{64}$/.test(initialMasterSecret))
@@ -42,10 +44,14 @@ export class InMemoryBotRegistry implements BotRegistry {
       : randomBytes(32).toString("hex");
     this.onSecretChange = onSecretChange;
     for (const b of initial) this.bots.set(b.botSlug, { ...b });
+    for (const s of initialRevokedDerivedSlugs) this.revokedDerivedSlugs.add(s);
   }
   deriveBotToken(botSlug: string): { botSlug: string; token: string } {
     if (!STRICT_BOT_SLUG_RE.test(botSlug) || botSlug === "." || botSlug === "..") {
       throw new Error("invalid botSlug");
+    }
+    if (this.revokedDerivedSlugs.delete(botSlug)) {
+      this.onSecretChange?.(this.masterSecret, [...this.revokedDerivedSlugs]);
     }
     const mac = hmacBotToken(this.masterSecret, botSlug);
     return { botSlug, token: `tbb1.${botSlug}.${mac}` };
@@ -55,18 +61,22 @@ export class InMemoryBotRegistry implements BotRegistry {
     if (!m) return null;
     const slug = m[1]!;
     const mac = m[2]!.toLowerCase();
-    if (slug === "." || slug === "..") return null;
+    if (slug === "." || slug === ".." || this.revokedDerivedSlugs.has(slug)) return null;
     const expected = hmacBotToken(this.masterSecret, slug);
     return safeHexEqual(expected, mac) ? slug : null;
   }
   rotateMasterSecret(): void {
     this.masterSecret = randomBytes(32).toString("hex");
-    this.onSecretChange?.(this.masterSecret);
+    this.revokedDerivedSlugs.clear();
+    this.onSecretChange?.(this.masterSecret, []);
   }
   list(): BotTokenRecord[] {
     return [...this.bots.values()].map((b) => ({ ...b }));
   }
   enable(botSlug: string): { botSlug: string; token: string } {
+    if (this.revokedDerivedSlugs.delete(botSlug)) {
+      this.onSecretChange?.(this.masterSecret, [...this.revokedDerivedSlugs]);
+    }
     const token = generateOpaqueToken();
     const rec: BotTokenRecord = { botSlug, tokenHash: sha256Hex(token), createdAt: Date.now() };
     this.bots.set(botSlug, rec);
@@ -76,7 +86,13 @@ export class InMemoryBotRegistry implements BotRegistry {
   disable(botSlug: string): boolean {
     const had = this.bots.delete(botSlug);
     if (had) this.onChange?.(this.list());
-    return had;
+    // ARGUS-42: also revoke derived tbb1.<slug>.* tokens on disable.
+    const newlyRevoked = STRICT_BOT_SLUG_RE.test(botSlug) && !this.revokedDerivedSlugs.has(botSlug);
+    if (newlyRevoked) {
+      this.revokedDerivedSlugs.add(botSlug);
+      this.onSecretChange?.(this.masterSecret, [...this.revokedDerivedSlugs]);
+    }
+    return had || newlyRevoked;
   }
   findByTokenHash(hash: string): BotTokenRecord | null {
     for (const rec of this.bots.values()) {

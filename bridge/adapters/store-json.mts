@@ -89,17 +89,24 @@ export class JsonFileStore {
     this.atomicWriteJson(path.join(this.dir, "bots.json"), { version: 2, bots });
   }
 
-  loadOrCreateMcpMasterSecret(): string {
-    const existing = this.readJson("mcp-secret.json", null as string | null, (parsed) =>
-      typeof parsed?.secret === "string" && /^[0-9a-f]{64}$/.test(parsed.secret) ? parsed.secret : null);
+  loadOrCreateMcpMasterSecret(): { secret: string; revokedSlugs: string[] } {
+    const existing = this.readJson("mcp-secret.json", null as { secret: string; revokedSlugs: string[] } | null, (parsed) =>
+      typeof parsed?.secret === "string" && /^[0-9a-f]{64}$/.test(parsed.secret)
+        ? {
+            secret: parsed.secret,
+            revokedSlugs: Array.isArray(parsed.revokedSlugs)
+              ? parsed.revokedSlugs.filter((s: unknown): s is string => typeof s === "string")
+              : [],
+          }
+        : null);
     if (existing) return existing;
     const fresh = randomBytes(32).toString("hex");
-    this.saveMcpMasterSecret(fresh);
-    return fresh;
+    this.saveMcpMasterSecret(fresh, []);
+    return { secret: fresh, revokedSlugs: [] };
   }
 
-  saveMcpMasterSecret(secret: string): void {
-    this.atomicWriteJson(path.join(this.dir, "mcp-secret.json"), { version: 1, secret, updatedAt: Date.now() });
+  saveMcpMasterSecret(secret: string, revokedSlugs: string[] = []): void {
+    this.atomicWriteJson(path.join(this.dir, "mcp-secret.json"), { version: 1, secret, revokedSlugs, updatedAt: Date.now() });
   }
 
   appendAudit(entry: Omit<AuditEntry, "ts">): void {
