@@ -744,6 +744,9 @@ async function clearThreebotCredentialForOriginChange() {
   config.threebotCredential = null;
   config.threebotDeviceId = null;
   config.threebotCredentialOrigin = null;
+  // ARGUS-48: invalidate any in-flight Threebot pairing nonce from the previous origin.
+  pendingPairNonce = null;
+  try { await chrome.storage.session.remove("tbPendingPairNonce"); } catch { /* ignore */ }
   try {
     await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: DNR_RULE_IDS });
   } catch { /* rules will also be removed by installThreebotDnrRule */ }
