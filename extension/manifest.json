@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Threebot Browser",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Side panel with embedded Threebot chat and supervised per-task browser control.",
   "minimum_chrome_version": "120",
   "permissions": [
@@ -23,7 +23,8 @@
   ],
   "optional_host_permissions": [
     "https://*/*",
-    "http://*/*"
+    "http://*/*",
+    "wss://*/*"
   ],
   "externally_connectable": {
     "matches": [

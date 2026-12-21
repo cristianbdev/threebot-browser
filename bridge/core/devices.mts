@@ -135,7 +135,11 @@ export class DeviceManager {
     code: string;
     origin: string;
     deviceName: string;
-  }): { ok: true; device: DeviceRecord; token: string } | { ok: false; reason: "invalid" | "expired" | "burned" } {
+    /** v0.8.0: if present, the code is redeemed first, then origin(THREEBOT_URL) must match;
+     * on mismatch the code is burned and no device is created. */
+    expectedThreebotOrigin?: string;
+    threebotOrigin?: string;
+  }): { ok: true; device: DeviceRecord; token: string } | { ok: false; reason: "invalid" | "expired" | "burned" | "threebot_mismatch" } {
     const t = this.now();
     const normalized = normalizePairingCode(args.code);
     if (!normalized || this.pairings.length === 0) {
@@ -157,6 +161,11 @@ export class DeviceManager {
       }
       if (safeHexEqual(p.codeHash, candidateHash)) {
         p.used = true;
+        // v0.8.0 (Ada §2.3): validate the code FIRST (it is now burned), then compare the
+        // expected Threebot origin with the bridge's own THREEBOT_URL. No oracle without a code.
+        if (typeof args.expectedThreebotOrigin === "string" && args.expectedThreebotOrigin !== args.threebotOrigin) {
+          return { ok: false, reason: "threebot_mismatch" };
+        }
         const deviceId = `dev_${randomBytes(8).toString("hex")}`;
         const token = generateOpaqueToken();
         const device: DeviceRecord = {

@@ -24,6 +24,7 @@ import {
   sanitizeUntrustedTitle,
   stripUrlForSummary,
 } from "./policy.js";
+import { normalizeThreebotUrl } from "./setup-code.js";
 
 const DEFAULT_BRIDGE_WSS = "ws://127.0.0.1:3791/ws";
 const DEFAULT_THREEBOT_URL = "http://127.0.0.1:3780/";
@@ -133,6 +134,9 @@ let wsState = "idle_disconnected";
 let wsError = null;
 let lastHelloAt = 0;
 let wsScopes = [];
+let welcomeFeatures = [];
+let threebotUrlChanged = false;
+let pendingThreebotUrl = null;
 let wsReconnectAttempt = 0;
 let wsReconnectTimer = null;
 let wsKeepaliveTimer = null;
@@ -332,6 +336,9 @@ function getPublicState() {
     hostPermissionMissing: hostPermMissing,
     theme: config.theme,
     scopes: [...wsScopes],
+    welcomeFeatures: [...welcomeFeatures],
+    threebotUrlChanged,
+    threebotUrlSuggestion: pendingThreebotUrl || null,
     threebotPaired: Boolean(config.threebotCredential),
     threebotDeviceId: config.threebotDeviceId || null,
     compatAllTabs: Boolean(config.compatAllTabs),
@@ -1858,7 +1865,16 @@ function ensureWsConnection(force = false) {
     if (ws) disconnectWsPolicy();
     return;
   }
-  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    if (!force) return;
+    // v0.8.0: a forced reconnect (e.g. re-pairing with a new bridge) must replace the
+    // existing socket instead of silently keeping the old bridge connection.
+    const old = ws;
+    ws = null;
+    clearWsTimers();
+    cancelAllConfirmations("denied");
+    try { old.close(1000, "reconnect_forced"); } catch { /* ignore */ }
+  }
   clearWsTimers();
   wsState = wsReconnectAttempt > 0 ? "reconnecting" : "connecting";
   wsError = null;
@@ -1902,7 +1918,7 @@ function ensureWsConnection(force = false) {
     let msg;
     try { msg = JSON.parse(String(ev.data)); } catch { return; }
     await ready;
-    if ((msg.type === "task.sharedCreated" || msg.type === "task.updateAck") && msg.id && pendingWsRequests.has(msg.id)) {
+    if ((msg.type === "task.sharedCreated" || msg.type === "task.updateAck" || msg.type === "bot.mcpConfig") && msg.id && pendingWsRequests.has(msg.id)) {
       const pending = pendingWsRequests.get(msg.id);
       pendingWsRequests.delete(msg.id);
       pending.resolve(msg);
@@ -1914,10 +1930,23 @@ function ensureWsConnection(force = false) {
       wsState = "connected";
       wsError = null;
       wsScopes = Array.isArray(msg.scopes) ? msg.scopes : [];
+      welcomeFeatures = Array.isArray(msg.features)
+        ? msg.features.filter((f) => typeof f === "string" && f.length <= 64).slice(0, 32)
+        : [];
       if (msg.mcpSeenAt) mcpSeenAt = sanitizeMcpSeenAt(msg.mcpSeenAt);
       if (typeof msg.threebotUrl === "string") {
-        config.threebotUrl = msg.threebotUrl;
-        await saveConfig();
+        // ADA-08: threebotUrl is fixed at pairing (validated). A later welcome with a
+        // different origin never overwrites config.threebotUrl; it marks threebotUrlChanged
+        // so the user must confirm explicitly (resolveThreebotUrlChange).
+        const checked = normalizeThreebotUrl(msg.threebotUrl);
+        const currentOrigin = originOfUrl(config.threebotUrl);
+        if (checked.ok && originOfUrl(checked.url) !== currentOrigin) {
+          threebotUrlChanged = true;
+          pendingThreebotUrl = checked.url;
+        } else if (checked.ok && pendingThreebotUrl && originOfUrl(pendingThreebotUrl) === originOfUrl(checked.url)) {
+          threebotUrlChanged = false;
+          pendingThreebotUrl = null;
+        }
       }
       const bridgeTasks = Array.isArray(msg.tasks) ? msg.tasks : [];
       const bridgeById = new Map(bridgeTasks.filter((t) => t && typeof t.taskId === "string").map((t) => [t.taskId, t]));
@@ -2070,10 +2099,11 @@ function ensureWsConnection(force = false) {
   sock.addEventListener("error", () => { /* close handles reconnect */ });
 }
 
-async function pairWithBridge({ bridgeWssUrl, code, deviceName }) {
+async function pairWithBridge({ bridgeWssUrl, code, deviceName, expectedThreebotOrigin }) {
   if (!isAllowedBridgeUrl(bridgeWssUrl)) {
     return { ok: false, error: "URL del bridge inválida: usa wss:// para servidores remotos o ws://127.0.0.1 para local." };
   }
+  const expectedOrigin = typeof expectedThreebotOrigin === "string" && expectedThreebotOrigin ? expectedThreebotOrigin : null;
   return new Promise((resolve) => {
     let settled = false;
     const finish = (res) => { if (!settled) { settled = true; resolve(res); } };
@@ -2093,6 +2123,7 @@ async function pairWithBridge({ bridgeWssUrl, code, deviceName }) {
         v: PROTOCOL_VERSION, type: "pair", code,
         deviceName: deviceName || "Threebot Browser",
         extVersion: chrome.runtime.getManifest().version,
+        ...(expectedOrigin ? { expectedThreebotOrigin: expectedOrigin } : {}),
       }));
     });
     sock.addEventListener("message", async (ev) => {
@@ -2100,12 +2131,27 @@ async function pairWithBridge({ bridgeWssUrl, code, deviceName }) {
       try { msg = JSON.parse(String(ev.data)); } catch { return; }
       if (msg.type === "paired" && msg.deviceId && msg.token) {
         clearTimeout(timer);
+        // v0.8.0: paired.threebotUrl is validated and fixed at pairing; a mismatch with the
+        // code's expected origin never gets persisted.
+        const checked = typeof msg.threebotUrl === "string" ? normalizeThreebotUrl(msg.threebotUrl) : { ok: false, error: "threebot_invalid" };
+        if (!checked.ok) {
+          try { sock.close(1000, "invalid_threebot_url"); } catch { /* ignore */ }
+          finish({ ok: false, error: "El puente devolvió una dirección de Threebot inválida." });
+          return;
+        }
+        if (expectedOrigin && originOfUrl(checked.url) !== expectedOrigin) {
+          try { sock.close(1000, "threebot_mismatch"); } catch { /* ignore */ }
+          finish({ ok: false, error: "La dirección de Threebot no coincide con el código. Genera uno nuevo en el puente." });
+          return;
+        }
         config.bridgeWssUrl = bridgeWssUrl;
         config.deviceId = msg.deviceId;
         config.token = msg.token;
         config.deviceName = deviceName || "Threebot Browser";
         wsScopes = Array.isArray(msg.scopes) ? msg.scopes : [];
-        if (msg.threebotUrl) config.threebotUrl = msg.threebotUrl;
+        config.threebotUrl = checked.url;
+        threebotUrlChanged = false;
+        pendingThreebotUrl = null;
         await saveConfig();
         try { sock.close(1000, "paired"); } catch { /* ignore */ }
         logEvent("pair", `Dispositivo conectado (${msg.deviceId})`);
@@ -2118,6 +2164,7 @@ async function pairWithBridge({ bridgeWssUrl, code, deviceName }) {
       if (settled) return;
       let errMsg = "No se pudo emparejar con el bridge.";
       if (ev.code === 4429) errMsg = "Código quemado tras demasiados intentos. Genera uno nuevo en el servidor.";
+      else if (ev.code === 4409) errMsg = "El código no coincide con este servidor de Threebot. Genera uno nuevo en el puente.";
       else if (ev.code === 4401) errMsg = ev.reason === "expired" ? "Código caducado. Genera uno nuevo en el servidor." : "Código inválido o ya usado.";
       else if (ev.code === 4403) errMsg = "Esta extensión no está autorizada para este bridge.";
       finish({ ok: false, error: errMsg });
@@ -2181,9 +2228,53 @@ async function handlePanelMessage(msg) {
       config.deviceId = null;
       config.token = null;
       config.enabledBots = [];
+      welcomeFeatures = [];
+      threebotUrlChanged = false;
+      pendingThreebotUrl = null;
       await saveConfig();
       disconnectWsPolicy();
       logEvent("pair", "Vinculación local olvidada.");
+      return { ok: true };
+    }
+    case "requestBotMcpConfig": {
+      // v0.8.0 (Ada §3.3): only an explicit panel click (gesture attested by the panel) may
+      // ask the bridge for a bot's MCP config. The response goes straight back to the
+      // caller and is NEVER stored, logged, broadcast or exposed via getPublicState.
+      if (msg.gesture !== true) {
+        return { ok: false, error: { code: "invalid_arguments", retryable: false, message: "Se requiere un clic explícito en el panel." } };
+      }
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        return { ok: false, error: { code: "device_offline", retryable: true, message: "Sin conexión con el puente." } };
+      }
+      if (!welcomeFeatures.includes("bot.mcpConfig")) {
+        return { ok: false, error: { code: "operation_not_allowed", retryable: false, message: "Actualiza el puente para ver los datos aquí." } };
+      }
+      const botSlug = typeof msg.botSlug === "string" ? msg.botSlug : "";
+      if (!/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(botSlug)) {
+        return { ok: false, error: { code: "invalid_arguments", retryable: false, message: "Identificador de Bot inválido." } };
+      }
+      const ack = await wsRequestBridge("bot.mcpConfig", { botSlug }, 8000);
+      if (!ack) {
+        return { ok: false, error: { code: "timeout", retryable: true, message: "No pudimos comprobarlo ahora. Inténtalo de nuevo." } };
+      }
+      return ack;
+    }
+    case "resolveThreebotUrlChange": {
+      if (msg.accept === true && pendingThreebotUrl) {
+        const checked = normalizeThreebotUrl(pendingThreebotUrl);
+        if (!checked.ok) return { ok: false, error: "invalid_threebot_url" };
+        config.threebotUrl = checked.url;
+        threebotUrlChanged = false;
+        pendingThreebotUrl = null;
+        await saveConfig();
+        await installThreebotDnrRule();
+        logEvent("embed", "Dirección de Threebot actualizada con confirmación explícita.");
+        broadcastState();
+        return { ok: true, threebotUrl: config.threebotUrl };
+      }
+      threebotUrlChanged = false;
+      pendingThreebotUrl = null;
+      broadcastState();
       return { ok: true };
     }
     case "enableBot": {
@@ -2277,9 +2368,14 @@ async function handlePanelMessage(msg) {
         if (changed) { disconnectWsPolicy(); }
       }
       let dnrAffected = false;
-      if (typeof msg.threebotUrl === "string" && /^https?:\/\//.test(msg.threebotUrl) && msg.threebotUrl !== config.threebotUrl) {
-        config.threebotUrl = msg.threebotUrl;
-        dnrAffected = true;
+      if (typeof msg.threebotUrl === "string") {
+        const checked = normalizeThreebotUrl(msg.threebotUrl);
+        if (checked.ok && checked.url !== config.threebotUrl) {
+          config.threebotUrl = checked.url;
+          threebotUrlChanged = false;
+          pendingThreebotUrl = null;
+          dnrAffected = true;
+        }
       }
       if (typeof msg.compatAllTabs === "boolean" && msg.compatAllTabs !== config.compatAllTabs) {
         config.compatAllTabs = msg.compatAllTabs;

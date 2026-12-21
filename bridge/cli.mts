@@ -3,12 +3,11 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { resolveAdminSocketPath, resolveStateDir } from "./adapters/store-json.mts";
+import { formatShortCode } from "../shared/setup-code.mts";
 
 const ADMIN_SOCK = resolveAdminSocketPath();
 const DATA_DIR = resolveStateDir();
 const MCP_PORT = Number(process.env.THREEBOT_BROWSER_MCP_PORT ?? 3792);
-const WS_PORT = Number(process.env.THREEBOT_BROWSER_WS_PORT ?? 3791);
-const PUBLIC_WSS = process.env.THREEBOT_BROWSER_PUBLIC_WSS_URL ?? "";
 
 function adminRequest(method: string, route: string, body?: unknown): Promise<{ status: number; data: any }> {
   return new Promise((resolve, reject) => {
@@ -66,12 +65,23 @@ function parseTtlFlag(): string {
 
 if (cmd === "pair") {
   const ttl = parseTtlFlag();
+  // ADA-06: the bridge admin socket is the single source of truth for URLs and the setup code.
   const data = await mustAdmin("POST", "/pair", { scopes: ["browser"], ttl });
-  console.log(`Bridge URL (local): ws://127.0.0.1:${WS_PORT}/ws`);
-  if (PUBLIC_WSS) console.log(`Bridge WSS (remote): ${PUBLIC_WSS}`);
+  if (typeof data.setupCode === "string" && data.setupCode) {
+    // Full connection code alone on its own line (copy-paste friendly).
+    console.log(data.setupCode);
+  } else {
+    if (data.setupCodeError === "threebot_url_loopback_with_public_wss") {
+      console.log("No connection code: THREEBOT_BROWSER_PUBLIC_WSS_URL is remote but THREEBOT_URL points to loopback. Configure THREEBOT_URL with the public address of your Threebot (for example https://your-server.ts.net:10005/).");
+    } else {
+      console.log(`No connection code: ${data.setupCodeError || "invalid_configuration"}`);
+    }
+  }
+  console.log(`Short code (only if Threebot and the browser are on this same computer): ${formatShortCode(data.code)}`);
+  console.log(`Bridge URL: ${data.bridgeWssUrl || `ws://127.0.0.1:${process.env.THREEBOT_BROWSER_WS_PORT ?? 3791}/ws`}`);
+  console.log(`Threebot URL: ${data.threebotUrl || "http://127.0.0.1:3780/"}`);
   console.log(`Scopes: ${(data.scopes as string[]).join(",")}`);
-  console.log(`One-time code (redeem within ${ttl}; max 5 tries): ${data.code}`);
-  console.log("The TTL is only the window to redeem this code once. After pairing, the device stays paired until revoked.");
+  console.log(`One-time code (redeem within ${ttl}; max 5 tries). The TTL is only the window to redeem this code once. After pairing, the device stays paired until revoked.`);
   process.exit(0);
 }
 

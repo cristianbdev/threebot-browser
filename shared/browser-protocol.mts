@@ -36,9 +36,13 @@ export const VIRTUAL_BROWSER_CONTEXT_ID = "tb-default";
 export const CLOSE_CODES = {
   AUTH_FAILED: 4401,
   FORBIDDEN_ORIGIN_OR_REVOKED: 4403,
+  THREEBOT_MISMATCH: 4409,
   PROTOCOL_MISMATCH: 4426,
   RATE_LIMITED: 4429,
 } as const;
+
+/** Capabilities announced by the bridge in `welcome.features` (v0.8.0, additive). */
+export const BRIDGE_FEATURES = ["bot.mcpConfig", "pair.expectedThreebot"] as const;
 
 export type DeviceScope = "browser";
 export const DEVICE_SCOPES: readonly DeviceScope[] = ["browser"];
@@ -96,6 +100,7 @@ export type BridgeErrorCode =
   | "t3_unavailable"
   | "t3_rejected"
   | "scope_missing"
+  | "bot_revoked"
   | "payload_too_large"
   | "protocol_mismatch"
   | "rate_limited"
@@ -121,6 +126,8 @@ export interface BridgeError {
   message: string;
   /** Present on origin_changed so the panel can ask before sharing the new origin. */
   currentOrigin?: string;
+  /** Present on rate_limited: milliseconds until the next attempt is allowed. */
+  retryAfterMs?: number;
 }
 
 export function bridgeError(code: BridgeErrorCode, message: string, extra?: Partial<BridgeError>): BridgeError {
@@ -154,6 +161,7 @@ export const MESSAGE_TYPES = [
   "confirm.request", "confirm.result",
   "cdp.send", "cdp.result", "cdp.event", "cdp.detach",
   "record.frame", "record.stopped",
+  "bot.mcpConfig",
 ] as const;
 export type MessageType = (typeof MESSAGE_TYPES)[number];
 const MESSAGE_TYPE_SET = new Set<string>(MESSAGE_TYPES);

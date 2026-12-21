@@ -8,6 +8,7 @@ import type { BotTokenRecord, JsonFileStore } from "./store-json.mts";
 import type { TaskManager } from "../core/tasks.mts";
 import type { ExtensionWsServer } from "./ws-server.mts";
 import { PROTOCOL_VERSION } from "../../shared/browser-protocol.mts";
+import { encodeSetupCode, normalizeBridgeWssUrl, normalizeThreebotUrl } from "../../shared/setup-code.mts";
 
 const STRICT_BOT_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const DERIVED_TOKEN_RE = /^tbb1\.([a-z0-9][a-z0-9._-]{0,63})\.([0-9a-f]{64})$/i;
@@ -21,6 +22,8 @@ export interface BotRegistry {
   enable(botSlug: string): { botSlug: string; token: string };
   disable(botSlug: string): boolean;
   deriveBotToken?(botSlug: string): { botSlug: string; token: string };
+  /** v0.8.0 (ADA-07): side-effect-free derived token lookup; never reactivates a revoked slug. */
+  peekDerivedBotToken?(botSlug: string): { botSlug: string; token: string } | { revoked: true };
   verifyDerivedBotToken?(token: string): string | null;
   rotateMasterSecret?(): void;
 }
@@ -53,6 +56,14 @@ export class InMemoryBotRegistry implements BotRegistry {
     if (this.revokedDerivedSlugs.delete(botSlug)) {
       this.onSecretChange?.(this.masterSecret, [...this.revokedDerivedSlugs]);
     }
+    const mac = hmacBotToken(this.masterSecret, botSlug);
+    return { botSlug, token: `tbb1.${botSlug}.${mac}` };
+  }
+  peekDerivedBotToken(botSlug: string): { botSlug: string; token: string } | { revoked: true } {
+    if (!STRICT_BOT_SLUG_RE.test(botSlug) || botSlug === "." || botSlug === "..") {
+      throw new Error("invalid botSlug");
+    }
+    if (this.revokedDerivedSlugs.has(botSlug)) return { revoked: true };
     const mac = hmacBotToken(this.masterSecret, botSlug);
     return { botSlug, token: `tbb1.${botSlug}.${mac}` };
   }
@@ -110,6 +121,12 @@ export interface AdminSocketOptions {
   bots: BotRegistry;
   store?: JsonFileStore;
   extraStatus?: () => Record<string, unknown>;
+  /** v0.8.0: bridge's own Threebot URL and optional public bridge WSS (ADA-06). */
+  threebotUrl?: string;
+  publicWssUrl?: string;
+  wsPort?: number;
+  mcpPort?: number;
+  getPorts?: () => { wsPort: number; mcpPort: number };
 }
 
 const SLUG_RE = /^[a-z0-9._-]+$/i;
@@ -209,7 +226,16 @@ export class AdminSocketServer {
       }
       try {
         const pair = this.opts.devices.createPairingCode(ttlMs, scopes);
-        this.sendJson(res, 200, { ...pair, scopes, ttlMs });
+        const setup = this.buildSetupCode(pair.code, pair.expiresAt);
+        this.sendJson(res, 200, {
+          ...pair,
+          scopes,
+          ttlMs,
+          threebotUrl: setup.threebotUrl,
+          bridgeWssUrl: setup.bridgeWssUrl,
+          setupCode: setup.setupCode,
+          ...(setup.setupCodeError ? { setupCodeError: setup.setupCodeError } : {}),
+        });
       } catch (err) {
         this.sendJson(res, 400, { error: err instanceof Error ? err.message : "invalid pairing" });
       }
@@ -308,6 +334,38 @@ export class AdminSocketServer {
     }
 
     this.sendJson(res, 404, { error: "not found" });
+  }
+
+  private buildSetupCode(code: string, expiresAt: number): {
+    threebotUrl: string;
+    bridgeWssUrl: string;
+    setupCode: string | null;
+    setupCodeError: string | null;
+  } {
+    const threebotUrl = this.opts.threebotUrl ?? "http://127.0.0.1:3780/";
+    const ports = this.opts.getPorts?.() ?? {
+      wsPort: this.opts.wsPort ?? this.opts.wsServer.getPort() ?? 3791,
+      mcpPort: this.opts.mcpPort ?? 3792,
+    };
+    const publicWss = (this.opts.publicWssUrl ?? "").trim();
+    const bridgeWssUrl = publicWss || `ws://127.0.0.1:${ports.wsPort}/ws`;
+    try {
+      const setupCode = encodeSetupCode({
+        threebotUrl,
+        bridgeWssUrl,
+        code,
+        exp: Math.floor(expiresAt / 1000),
+      });
+      return { threebotUrl, bridgeWssUrl, setupCode, setupCodeError: null };
+    } catch (err) {
+      let setupCodeError = err instanceof Error ? err.message : "invalid_setup_config";
+      if (setupCodeError === "mixed_loopback") {
+        const t = normalizeThreebotUrl(threebotUrl);
+        const b = normalizeBridgeWssUrl(bridgeWssUrl);
+        if (t.ok && t.loop && b.ok && !b.loop) setupCodeError = "threebot_url_loopback_with_public_wss";
+      }
+      return { threebotUrl, bridgeWssUrl, setupCode: null, setupCodeError };
+    }
   }
 
   private readJson(req: http.IncomingMessage): Promise<any> {

@@ -624,3 +624,326 @@
   flex: 1 1 0;
   justify-content: center;
 }
+
+/* ---------------------------------------------------------------- v0.8.0 onboarding & MCP guide */
+
+.tb-strip-onboarding {
+  align-items: stretch;
+}
+
+.tb-strip-onboarding .tb-strip-row {
+  justify-content: space-between;
+}
+
+.tb-onboarding-brand {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--tb-muted);
+  align-self: center;
+}
+
+.tb-onboarding {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 24px 20px;
+  background: var(--tb-bg);
+  color: var(--tb-fg);
+}
+
+.tb-onboarding-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+  max-width: 520px;
+  margin: 0 auto;
+  font-size: 16px;
+  line-height: 1.5;
+}
+
+.tb-onboarding-icon {
+  display: block;
+  width: 40px;
+  height: 40px;
+  align-self: center;
+  border-radius: 10px;
+}
+
+.tb-onboarding-progress {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--tb-muted);
+}
+
+.tb-onboarding-title {
+  margin: 0;
+  font-size: 22px;
+  line-height: 28px;
+  font-weight: 600;
+  outline: none;
+}
+
+.tb-onboarding-title:focus-visible {
+  outline: 2px solid var(--tb-focus);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+
+.tb-onboarding-lead {
+  margin: 0;
+  font-size: 16px;
+  line-height: 24px;
+  color: var(--tb-fg);
+}
+
+.tb-onboarding .tb-hint {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.tb-onboarding .tb-field {
+  font-size: 14px;
+  line-height: 20px;
+  gap: 6px;
+  color: var(--tb-fg);
+  font-weight: 500;
+}
+
+.tb-onboarding .tb-field input,
+.tb-onboarding .tb-field textarea {
+  font-size: 16px;
+  line-height: 24px;
+  min-height: 44px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--tb-border-strong);
+  background: var(--tb-elevated);
+  color: var(--tb-fg);
+  font-weight: 400;
+}
+
+.tb-onboarding .tb-field textarea {
+  resize: vertical;
+  overflow-wrap: anywhere;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 14px;
+}
+
+.tb-onboarding .tb-error,
+.tb-onboarding .tb-warn {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.tb-choice-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tb-choice-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  width: 100%;
+  min-height: 72px;
+  padding: 16px;
+  border-radius: 12px;
+  border: 1px solid var(--tb-border-strong);
+  background: var(--tb-elevated);
+  color: var(--tb-fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tb-choice-card:hover {
+  border-color: var(--tb-focus);
+  background: var(--tb-card);
+}
+
+.tb-choice-title {
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 600;
+}
+
+.tb-choice-sub {
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--tb-muted);
+}
+
+.tb-onboarding-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 4px;
+}
+
+.tb-btn-block {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 16px;
+  border-radius: 12px;
+  font-size: 16px;
+  line-height: 24px;
+  justify-content: center;
+}
+
+.tb-onboarding .tb-btn-link {
+  min-height: 44px;
+  font-size: 14px;
+  line-height: 20px;
+  align-self: flex-start;
+}
+
+.tb-onboarding-back {
+  align-self: flex-start;
+}
+
+.tb-onboarding-advanced {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--tb-border);
+  background: var(--tb-card);
+}
+
+.tb-command-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.tb-command {
+  flex: 1 1 180px;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--tb-elevated);
+  border: 1px solid var(--tb-border);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.tb-setup-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--tb-border-strong);
+  background: var(--tb-card);
+}
+
+.tb-setup-host {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 14px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+
+.tb-setup-host span {
+  color: var(--tb-muted);
+}
+
+.tb-warn-strong {
+  border-width: 2px;
+  font-weight: 600;
+}
+
+.tb-url-change {
+  margin: 8px 10px 0;
+}
+
+/* MCP config guide card (in normal flow above the chat) */
+.tb-mcp-card {
+  max-height: 55vh;
+  overflow-y: auto;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.tb-mcp-title {
+  margin: 0;
+  font-size: 16px;
+  line-height: 22px;
+  font-weight: 600;
+}
+
+.tb-mcp-card .tb-hint {
+  font-size: 12.5px;
+}
+
+.tb-mcp-steps {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.tb-mcp-table {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tb-mcp-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--tb-card);
+  border: 1px solid var(--tb-border);
+}
+
+.tb-mcp-label {
+  flex: 1 1 100%;
+  font-size: 11.5px;
+  color: var(--tb-muted);
+}
+
+.tb-mcp-value {
+  flex: 1 1 140px;
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.tb-mcp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tb-mcp-manual {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tb-mcp-card .tb-btn {
+  min-height: 32px;
+}
+
+.tb-mcp-card .tb-field input {
+  min-height: 32px;
+}

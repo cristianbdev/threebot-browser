@@ -61,6 +61,9 @@ export interface SwState {
   hostPermissionMissing: boolean;
   theme: string;
   scopes: string[];
+  welcomeFeatures: string[];
+  threebotUrlChanged: boolean;
+  threebotUrlSuggestion: string | null;
   threebotPaired: boolean;
   threebotDeviceId: string | null;
   compatAllTabs: boolean;
@@ -90,6 +93,9 @@ export const INITIAL_STATE: SwState = {
   hostPermissionMissing: false,
   theme: "auto",
   scopes: [],
+  welcomeFeatures: [],
+  threebotUrlChanged: false,
+  threebotUrlSuggestion: null,
   threebotPaired: false,
   threebotDeviceId: null,
   compatAllTabs: false,

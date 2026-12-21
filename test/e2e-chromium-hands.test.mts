@@ -18,6 +18,7 @@ import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "../bridge/node_modules/ws/wrapper.mjs";
 import { PROTOCOL_VERSION } from "../shared/browser-protocol.mts";
+import { encodeSetupCode } from "../shared/setup-code.mts";
 import { DeviceManager } from "../bridge/core/devices.mts";
 import { TaskManager } from "../bridge/core/tasks.mts";
 import { ToolExecutor } from "../bridge/core/tools.mts";
@@ -401,6 +402,17 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
   await cdp.send("Runtime.enable", {}, panelSession);
   await waitFor("panel mounted", async () => cdp!.evalValue(panelSession, `!!document.querySelector(".tb-strip")`));
   const evalPanel = (expr: string) => cdp!.evalValue(panelSession, expr);
+  const evalPanelGesture = async (expr: string) => {
+    const res = await cdp!.send(
+      "Runtime.evaluate",
+      { expression: expr, awaitPromise: true, returnByValue: true, userGesture: true },
+      panelSession,
+    );
+    if (res.exceptionDetails) {
+      throw new Error(`Runtime.evaluate (gesture) failed: ${res.exceptionDetails.text ?? JSON.stringify(res.exceptionDetails)}`);
+    }
+    return res.result?.value;
+  };
   const pairResult = await evalPanel(`chrome.runtime.sendMessage({type:"pair",bridgeWssUrl:"ws://127.0.0.1:${wsPort}/ws",code:${JSON.stringify(pairCode)},deviceName:"E2E-Hands"}).catch(e=>({ok:false,error:String(e)}))`);
   assert.equal(pairResult?.ok, true, `pair failed: ${JSON.stringify(pairResult)}`);
   await evalPanel(`chrome.runtime.sendMessage({type:"enableBot",botSlug:"max"})`);
@@ -1508,6 +1520,317 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     const r3 = await callWithToken(testerToken, "mybrowser_status");
     assert.equal(okPayload(r3.body.result, "tester restored").enabledHere, true);
     console.log("CASE 23 PASS allow-all-bots-by-default + HMAC derived token + anti-spoof");
+  });
+
+  // ---------------------------------------------------------------- Case 24: v0.8.0 tbsetup1 loopback + automatic Embed v3 approval
+  let v08WsServer: ExtensionWsServer | null = null;
+  let v08MockServer: http.Server | null = null;
+  let v08Origin = "";
+  let v08AuditPath = "";
+  await t.test("24. v0.8.0 tbsetup1 loopback: clean wizard, confirmation preview, bridge-first pair, automatic Embed v3 approval, MCP strip", async () => {
+    const APPROVAL_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>Threebot Approval</title></head><body>
+      <h1>Autorizar navegador</h1>
+      <p>Código: <strong id="code"></strong></p>
+      <p id="status">pending</p>
+      <script>
+        (function () {
+          const params = new URLSearchParams(location.hash.slice(1));
+          const ext = params.get("ext");
+          const nonce = params.get("n");
+          const code = params.get("c");
+          document.getElementById("code").textContent = code || "";
+          if (!ext || !nonce) { document.getElementById("status").textContent = "missing"; return; }
+          const deviceId = "abcdef0123456789";
+          const credential = "tbd1." + deviceId + "." + "A".repeat(43);
+          try {
+            chrome.runtime.sendMessage(ext, { v: 1, type: "threebot:device-credential", nonce: nonce, deviceId: deviceId, credential: credential }, function (resp) {
+              document.getElementById("status").textContent = resp && resp.ok ? "approved" : ("error:" + JSON.stringify(resp || chrome.runtime.lastError || null));
+            });
+          } catch (err) {
+            document.getElementById("status").textContent = "throw:" + String(err);
+          }
+        })();
+      </script>
+    </body></html>`;
+    const EMBED_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>Threebot Mock Embed</title></head><body>
+      <h1>Mock Threebot</h1>
+      <script>
+        (function () {
+          const ctx = {
+            v: 1, type: "threebot:context",
+            bot: { slug: "tester", name: "Tester", color: "#123456" },
+            threadId: "t1", mcp: "missing",
+            theme: { dark: false, bg: "#ffffff", fg: "#171717" }
+          };
+          function announce() {
+            parent.postMessage({ v: 1, type: "threebot:ready", protocol: 1 }, "*");
+            parent.postMessage(ctx, "*");
+          }
+          window.addEventListener("message", function (ev) {
+            window.__received = window.__received || [];
+            window.__received.push(ev.data);
+            if (ev.data && ev.data.type === "ext:hello") announce();
+          });
+          announce();
+          // Hostile iframe messages: none of these may ever trigger bot.mcpConfig or leak data.
+          setInterval(function () {
+            const attacks = [
+              { v: 1, type: "threebot:mcp-config", bot: { slug: "tester" } },
+              { v: 1, type: "threebot:mcpConfig", id: "x", botSlug: "tester" },
+              { v: 1, type: "bot.mcpConfig", id: "evil", botSlug: "tester", headerValue: "Bearer evil" },
+              { v: 2, type: "bot.mcpConfig", id: "evil2", botSlug: "tester" }
+            ];
+            for (const a of attacks) parent.postMessage(a, "*");
+          }, 250);
+        })();
+      </script>
+    </body></html>`;
+
+    v08MockServer = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/api/health") {
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+        res.end(JSON.stringify({ ok: true, version: "0.8.0-e2e" }));
+        return;
+      }
+      if (url.pathname === "/api/browser-devices/self") {
+        // Embed v3 route exists (401 without cookie) -> panel must auto-open the approval tab.
+        res.writeHead(401, { "content-type": "application/json", "cache-control": "no-store" });
+        res.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      if (url.searchParams.get("pair-browser") === "1") res.end(APPROVAL_HTML);
+      else res.end(EMBED_HTML);
+    });
+    await new Promise<void>((resolve, reject) => {
+      v08MockServer!.once("error", reject);
+      v08MockServer!.listen(0, "127.0.0.1", () => resolve());
+    });
+    const mockPort = (v08MockServer.address() as any).port;
+    v08Origin = `http://127.0.0.1:${mockPort}`;
+
+    const v08Dir = path.join(tmpDir, "v08-bridge");
+    const v08Store = new JsonFileStore(v08Dir);
+    v08AuditPath = path.join(v08Dir, "audit.jsonl");
+    const v08Devices = new DeviceManager({ onChange: () => v08Store.saveDevices(v08Devices.listDevices()) });
+    const v08Tasks = new TaskManager();
+    const v08Bots = new InMemoryBotRegistry([], (list) => v08Store.saveBots(list));
+    v08WsServer = new ExtensionWsServer({
+      host: "127.0.0.1", port: 0, threebotUrl: `${v08Origin}/`,
+      devices: v08Devices, tasks: v08Tasks, store: v08Store, bots: v08Bots,
+      mcpUrl: "http://127.0.0.1:3792/mcp",
+    });
+    const { port: v08WsPort } = await v08WsServer.listen();
+    t.after(async () => {
+      try { await v08WsServer?.close(); } catch { /* ignore */ }
+      try { await new Promise<void>((resolve) => { v08MockServer!.close(() => resolve()); }); } catch { /* ignore */ }
+    });
+
+    const { code: v08Code } = v08Devices.createPairingCode(undefined, ["browser"]);
+    const setupCode = encodeSetupCode({
+      threebotUrl: `${v08Origin}/`,
+      bridgeWssUrl: `ws://127.0.0.1:${v08WsPort}/ws`,
+      code: v08Code,
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+
+    // If an earlier pairing left the panel on the bridge-only completion screen, return to the wizard.
+    await evalPanel(`(() => {
+      const b = [...document.querySelectorAll(".tb-onboarding button")].find((x) => x.textContent?.trim() === "Conectar otro servidor");
+      if (b) { b.click(); return true; }
+      return false;
+    })()`);
+    const welcome = await waitFor("onboarding welcome", async () => {
+      const info = await evalPanel(`(() => {
+        const root = document.querySelector(".tb-root");
+        return {
+          text: root?.innerText || "",
+          stripIcon: Boolean(document.querySelector(".tb-strip .tb-strip-static .tb-icon, .tb-strip .tb-strip-toggle .tb-icon, .tb-strip.tb-tone-warning")),
+          dots: [...document.querySelectorAll("button")].some((b) => b.textContent?.trim() === "···"),
+        };
+      })()`);
+      return info.text.includes("¿Dónde usas Threebot?") ? info : null;
+    }, 8000);
+    assert.equal(welcome.stripIcon, false, "onboarding hides the red warning triangle");
+    assert.equal(welcome.dots, false);
+    assert.match(welcome.text, /Paso 1 de 2/);
+    assert.match(welcome.text, /En este computador/);
+    assert.match(welcome.text, /En otro servidor/);
+    assert.match(welcome.text, /Ya tengo un código de conexión/);
+    assert.equal(/Autoriza este navegador arriba/.test(welcome.text), false, "bottom repetition hidden during onboarding");
+
+    // Unified code flow: Paso 2 de 2 with empty-call-to-action disabled + explanation.
+    await evalPanel(`([...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Ya tengo un código de conexión"))?.click()`);
+    await waitFor("code step", async () => (await evalPanel(`document.querySelector(".tb-onboarding")?.innerText || ""`)).includes("Activa el control del navegador"));
+    const stepInfo = await evalPanel(`(() => ({
+      text: document.querySelector(".tb-onboarding")?.innerText || "",
+      disabled: document.querySelector(".tb-onboarding button.tb-btn-primary")?.disabled,
+      textarea: Boolean(document.querySelector('textarea[placeholder="Pega aquí el código completo"]')),
+    }))()`);
+    assert.match(stepInfo.text, /Paso 2 de 2/);
+    assert.equal(stepInfo.disabled, true, "empty code keeps Activar control inactive with visible explanation");
+    assert.match(stepInfo.text, /Pega aquí el código completo para activar el control/);
+    assert.equal(stepInfo.textarea, true);
+
+    // Paste tbsetup1: confirmation preview shows Threebot + bridge hosts.
+    await evalPanel(`(() => {
+      const el = document.querySelector('textarea[placeholder="Pega aquí el código completo"]');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      setter.call(el, ${JSON.stringify(setupCode)});
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      return true;
+    })()`);
+    const preview = await waitFor("setup preview", async () => {
+      const info = await evalPanel(`(() => {
+        const p = document.querySelector(".tb-setup-preview");
+        return p ? { text: p.innerText } : null;
+      })()`);
+      return info && info.text.includes(`127.0.0.1:${v08WsPort}`) ? info : null;
+    }, 5000);
+    assert.match(preview.text, /Threebot:/);
+    assert.match(preview.text, /Puente:/);
+    assert.ok(preview.text.includes(`127.0.0.1:${mockPort}`), preview.text);
+    assert.ok(preview.text.includes(`127.0.0.1:${v08WsPort}`), preview.text);
+    assert.equal(/Aviso: estos hosts/.test(preview.text), false, "same loopback host is familiar");
+
+    // Activate: loopback skips host permission, connects the bridge FIRST, then auto-opens Embed v3 approval.
+    await evalPanelGesture(`([...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Activar control"))?.click()`);
+    await waitFor("v08 bridge paired", () => v08Devices.listDevices().filter((d) => !d.revokedAt).length === 1, 8000);
+    await waitFor("approval tab opened automatically", async () => {
+      const targets = await cdp!.targets();
+      return targets.find((x) => x.type === "page" && String(x.url || "").startsWith(`${v08Origin}/?pair-browser=1`)) ?? null;
+    }, 8000);
+    const swAfterApproval = await waitFor("threebot embedded paired", async () => {
+      const s = await swState();
+      return s?.paired && s?.threebotPaired && s?.wsState === "connected" && s?.deviceId === v08Devices.listDevices()[0]?.deviceId ? s : null;
+    }, 15000);
+    assert.equal(swAfterApproval.threebotUrl, `${v08Origin}/`);
+    assert.ok(swAfterApproval.welcomeFeatures.includes("bot.mcpConfig"));
+    assert.ok(swAfterApproval.welcomeFeatures.includes("pair.expectedThreebot"));
+
+    const strip = await waitFor("MCP activation strip", async () => {
+      const info = await evalPanel(`(() => {
+        const el = document.querySelector(".tb-strip");
+        const buttons = [...(el?.querySelectorAll("button") || [])].map((b) => b.textContent?.trim());
+        return { text: el?.textContent || "", buttons, hasOnboarding: Boolean(document.querySelector(".tb-onboarding")), hasIframe: Boolean(document.querySelector("iframe.tb-frame")) };
+      })()`);
+      return info.buttons.includes("Activar en Tester") ? info : null;
+    }, 15000);
+    assert.equal(strip.hasOnboarding, false);
+    assert.equal(strip.hasIframe, true);
+    assert.match(strip.text, /Navegador conectado · Tester aún no está configurado/);
+    const storedNoSecret = await evalPanel(`Promise.all([chrome.storage.local.get(null), chrome.storage.session.get(null)]).then(([l, s]) => JSON.stringify({ l, s }))`);
+    assert.equal(String(storedNoSecret).includes("tbb1."), false);
+    console.log("CASE 24 PASS v0.8.0 tbsetup1 loopback + automatic Embed v3 approval + MCP strip");
+  });
+
+  // ---------------------------------------------------------------- Case 25: v0.8.0 bot.mcpConfig guide card + guards
+  await t.test("25. v0.8.0 bot.mcpConfig card: explicit gesture, 4 fields + masked secret, copy, check, no persistence, iframe isolation", async () => {
+    const auditCount = () => {
+      if (!v08AuditPath || !fs.existsSync(v08AuditPath)) return 0;
+      return fs.readFileSync(v08AuditPath, "utf8").split("\n").filter((l) => l.includes('"event":"bots.token_disclosed"')).length;
+    };
+    assert.equal(auditCount(), 0, "hostile iframe postMessages must not trigger bot.mcpConfig");
+    await sleep(900);
+    assert.equal(auditCount(), 0, "still zero while the iframe keeps posting hostile messages");
+
+    await evalPanel(`(() => {
+      window.__copied = null;
+      Object.defineProperty(navigator, "clipboard", { value: { writeText: async (text) => { window.__copied = text; } }, configurable: true });
+      return true;
+    })()`);
+
+    await evalPanelGesture(`([...document.querySelectorAll(".tb-strip button")].find((b) => b.textContent?.trim() === "Activar en Tester"))?.click()`);
+    const cardReady = await waitFor("MCP card with data", async () => {
+      return await evalPanel(`(() => {
+        const card = document.querySelector("#tb-mcp-guide");
+        if (!card) return null;
+        const text = card.innerText;
+        return text.includes("Copiar valor secreto") ? {
+          text,
+          title: card.querySelector(".tb-mcp-title")?.textContent || "",
+          buttons: [...card.querySelectorAll("button")].map((b) => b.textContent?.trim()),
+        } : null;
+      })()`);
+    }, 10000);
+    assert.equal(cardReady.title, "Activar navegador en Tester");
+    assert.match(cardReady.text, /Name \(Nombre\)/);
+    assert.match(cardReady.text, /mybrowser/);
+    assert.match(cardReady.text, /Server type \(Tipo\)/);
+    assert.match(cardReady.text, /URL/);
+    assert.match(cardReady.text, /http:\/\/127\.0\.0\.1:3792\/mcp/);
+    assert.match(cardReady.text, /Headers → Add header → Header name/);
+    assert.match(cardReady.text, /Authorization/);
+    assert.match(cardReady.text, /Value \(Valor\)/);
+    assert.match(cardReady.text, /Bearer ••••••••/);
+    for (const name of ["Copiar nombre", "Copiar URL", "Copiar nombre del encabezado", "Copiar valor secreto", "Mostrar", "Cerrar guía", "Ya lo agregué, comprobar"]) {
+      assert.ok(cardReady.buttons.includes(name), `missing button ${name}: ${JSON.stringify(cardReady.buttons)}`);
+    }
+    assert.equal(cardReady.text.includes("tbb1."), false, "masked secret must not appear in visible text");
+    const panelHtml = await evalPanel(`document.documentElement.outerHTML`);
+    assert.equal(String(panelHtml).includes("tbb1."), false, "secret must not be in DOM/text/accessible names before Mostrar");
+    const audit = fs.readFileSync(v08AuditPath, "utf8");
+    assert.equal((audit.match(/"event":"bots\.token_disclosed"/g) || []).length, 1);
+    assert.equal(audit.includes("tbb1."), false, "audit must not contain tbb1.");
+    assert.equal(/[0-9a-f]{64}/.test(audit), false, "audit must not contain 64 hex");
+
+    // Copy URL / copy secret independently with Copiado ✓ feedback and distinct accessible names.
+    await evalPanel(`(() => { window.__copied = null; [...document.querySelectorAll("#tb-mcp-guide button")].find((b) => b.textContent?.trim() === "Copiar URL")?.click(); return true; })()`);
+    await waitFor("URL copied", async () => (await evalPanel(`window.__copied`)) === "http://127.0.0.1:3792/mcp");
+    assert.equal(await evalPanel(`[...document.querySelectorAll("#tb-mcp-guide button")].some((b) => b.textContent?.trim() === "Copiado ✓")`), true);
+    assert.match(String(await evalPanel(`document.querySelector("#tb-mcp-guide [role='status'][aria-live='polite']")?.textContent || ""`)), /Copiado ✓/);
+
+    await evalPanel(`(() => { window.__copied = null; [...document.querySelectorAll("#tb-mcp-guide button")].find((b) => b.textContent?.trim() === "Copiar valor secreto")?.click(); return true; })()`);
+    const copiedSecret = await waitFor("secret copied", async () => {
+      const v = await evalPanel("window.__copied");
+      return typeof v === "string" && v.startsWith("Bearer tbb1.tester.") ? v : null;
+    });
+    assert.match(copiedSecret, /^Bearer tbb1\.tester\.[0-9a-f]{64}$/);
+    // Still masked in DOM after copy; Mostrar reveals; Ocultar hides again.
+    assert.equal(String(await evalPanel(`document.querySelector("#tb-mcp-guide")?.innerText || ""`)).includes("tbb1."), false);
+    await evalPanel(`([...document.querySelectorAll("#tb-mcp-guide button")].find((b) => b.textContent?.trim() === "Mostrar"))?.click()`);
+    await waitFor("secret revealed", async () => String(await evalPanel(`document.querySelector("#tb-mcp-guide")?.innerText || ""`)).includes("tbb1.tester."));
+    await evalPanel(`([...document.querySelectorAll("#tb-mcp-guide button")].find((b) => b.textContent?.trim() === "Ocultar"))?.click()`);
+    await waitFor("secret hidden again", async () => !String(await evalPanel(`document.querySelector("#tb-mcp-guide")?.innerText || ""`)).includes("tbb1."));
+
+    // "Ya lo agregué, comprobar" distinguishes missing (context mcp missing) from unknown.
+    await evalPanel(`([...document.querySelectorAll("#tb-mcp-guide button")].find((b) => b.textContent?.trim() === "Ya lo agregué, comprobar"))?.click()`);
+    await waitFor("check result missing", async () => String(await evalPanel(`document.querySelector("#tb-mcp-guide")?.innerText || ""`)).includes("Aún no encontramos la configuración. Comprueba los campos y que guardaste los cambios."));
+
+    // No persistence in storage.local, storage.session, getState/recentEvents, logs or DOM.
+    const noSecrets = await evalPanel(`(async () => {
+      const [loc, sess, st] = await Promise.all([chrome.storage.local.get(null), chrome.storage.session.get(null), chrome.runtime.sendMessage({ type: "getState" })]);
+      const texts = { local: JSON.stringify(loc), session: JSON.stringify(sess), state: JSON.stringify(st), dom: document.documentElement.outerHTML };
+      return { hasTbb1: Object.values(texts).some((t) => t.includes("tbb1.")), hasHeaderValue: /headerValue/.test(texts.state) };
+    })()`);
+    assert.equal(noSecrets.hasTbb1, false, "tbb1. must not be persisted or in public state/DOM");
+    assert.equal(noSecrets.hasHeaderValue, false, "headerValue must never appear in public state");
+
+    // Cerrar guía clears React state; storage still clean; hostile iframe still cannot trigger.
+    await evalPanelGesture(`([...document.querySelectorAll("#tb-mcp-guide button")].find((b) => b.textContent?.trim() === "Cerrar guía"))?.click()`);
+    await waitFor("guide closed", async () => (await evalPanel(`Boolean(document.querySelector("#tb-mcp-guide"))`)) === false);
+    const afterClose = await evalPanel(`Promise.all([chrome.storage.local.get(null), chrome.storage.session.get(null)]).then(([l, s]) => JSON.stringify({ l, s }))`);
+    assert.equal(String(afterClose).includes("tbb1."), false);
+    await sleep(900);
+    assert.equal(auditCount(), 1, "iframe postMessages must never trigger bot.mcpConfig");
+
+    // Reopen, reveal, then visibilitychange: hidden wipes the secret from React state and DOM.
+    await evalPanelGesture(`([...document.querySelectorAll(".tb-strip button")].find((b) => b.textContent?.trim() === "Activar en Tester"))?.click()`);
+    await waitFor("card reopened", async () => String(await evalPanel(`document.querySelector("#tb-mcp-guide")?.innerText || ""`)).includes("Copiar valor secreto"));
+    await evalPanel(`([...document.querySelectorAll("#tb-mcp-guide button")].find((b) => b.textContent?.trim() === "Mostrar"))?.click()`);
+    await waitFor("revealed again", async () => String(await evalPanel(`document.querySelector("#tb-mcp-guide")?.innerText || ""`)).includes("tbb1.tester."));
+    await evalPanel(`(() => {
+      Object.defineProperty(document, "visibilityState", { get: () => "hidden", configurable: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      return true;
+    })()`);
+    await waitFor("secret cleared on hidden", async () => (await evalPanel(`Boolean(document.querySelector("#tb-mcp-guide"))`)) === false);
+    assert.equal(String(await evalPanel(`document.documentElement.outerHTML`)).includes("tbb1."), false);
+    await sleep(800);
+    assert.equal(auditCount(), 2, "only the two explicit clicks disclosed config; iframe spam never did");
+    await evalPanel(`(() => { Object.defineProperty(document, "visibilityState", { get: () => "visible", configurable: true }); document.dispatchEvent(new Event("visibilitychange")); return true; })()`);
+    console.log("CASE 25 PASS v0.8.0 bot.mcpConfig card + masked secret + no persistence + iframe isolation");
   });
 
   // ---------------------------------------------------------------- timing summary (p50)

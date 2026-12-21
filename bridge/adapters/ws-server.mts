@@ -2,6 +2,7 @@ import http from "node:http";
 import { randomUUID } from "node:crypto";
 import { WebSocketServer, type WebSocket } from "ws";
 import {
+  BRIDGE_FEATURES,
   CLOSE_CODES,
   HELLO_TIMEOUT_MS,
   MAX_WS_PAYLOAD_BYTES,
@@ -14,12 +15,14 @@ import {
   isPlainObject,
   isValidEnvelope,
   type BridgeError,
+  type BridgeErrorCode,
   type TaskState,
   type TaskSummary,
 } from "../../shared/browser-protocol.mts";
 import { deviceScopesOf, type DeviceManager } from "../core/devices.mts";
 import type { TaskManager } from "../core/tasks.mts";
 import type { JsonFileStore } from "./store-json.mts";
+import type { BotRegistry } from "./admin-socket.mts";
 
 export interface ConnectedDevice {
   deviceId: string;
@@ -43,6 +46,12 @@ export interface WsServerOptions {
   pingIntervalMs?: number;
   pongTimeoutMs?: number;
   allowTestOrigin?: boolean;
+  /** v0.8.0: bot registry for the authenticated bot.mcpConfig request (ADA-07). */
+  bots?: BotRegistry;
+  /** v0.8.0: loopback MCP URL advertised in bot.mcpConfig (may be resolved lazily). */
+  mcpUrl?: string | (() => string);
+  /** v0.8.0: clock hook for deterministic rate-limit tests. */
+  now?: () => number;
 }
 
 export type ExtensionResult =
@@ -55,6 +64,8 @@ interface PendingRequest {
 }
 
 const SLUG_RE = /^[a-z0-9._-]+$/i;
+const STRICT_BOT_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const LOOPBACK_RE = /^(127\.0\.0\.1|::1|::ffff:127\.0\.0\.1|\[::1\])$/;
 
 /** Hooks for the B1 CDP relay + playwright-core executor (registered after construction). */
 export interface CdpBridgeHandlers {
@@ -90,6 +101,7 @@ export class ExtensionWsServer {
   private sweepTimer: NodeJS.Timeout | null = null;
   private cdpHandlers: CdpBridgeHandlers = {};
   private recordHandlers: RecordBridgeHandlers = {};
+  private botMcpRate = new Map<string, number[]>();
 
   setCdpHandlers(handlers: CdpBridgeHandlers): void {
     this.cdpHandlers = { ...this.cdpHandlers, ...handlers };
@@ -104,8 +116,26 @@ export class ExtensionWsServer {
     this.server = http.createServer((req, res) => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       if (req.method === "GET" && url.pathname === "/health") {
+        // ADA-10: loopback Host allowlist (same rule as mcp-http.mts) prevents DNS rebinding.
+        const port = this.boundPort();
+        const allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
+        const host = req.headers.host ?? "";
+        const remote = req.socket.remoteAddress ?? "";
+        if (!LOOPBACK_RE.test(remote) || !allowedHosts.has(host)) {
+          this.opts.store?.appendAudit({ event: "ws.health_rejected", outcome: "denied" });
+          res.writeHead(403, { "content-type": "application/json", "cache-control": "no-store" });
+          res.end(JSON.stringify({ error: "forbidden" }));
+          return;
+        }
+        const activeDevices = this.opts.devices.listDevices().filter((d) => !d.revokedAt).length;
         res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-        res.end(JSON.stringify({ ok: true, protocol: PROTOCOL_VERSION, connectedDevices: this.connected.size }));
+        res.end(JSON.stringify({
+          ok: true,
+          protocol: PROTOCOL_VERSION,
+          connectedDevices: this.connected.size,
+          threebotUrl: this.opts.threebotUrl,
+          setupPending: activeDevices === 0 && this.connected.size === 0,
+        }));
         return;
       }
       res.writeHead(404, { "content-type": "application/json" });
@@ -181,6 +211,17 @@ export class ExtensionWsServer {
 
     const addr = this.server.address();
     return { port: typeof addr === "object" && addr ? addr.port : this.opts.port };
+  }
+
+  private boundPort(): number {
+    const addr = this.server.address();
+    return typeof addr === "object" && addr ? addr.port : this.opts.port;
+  }
+
+  /** Bound TCP port, or null before listen(). Used by the admin socket for setup codes. */
+  getPort(): number | null {
+    const addr = this.server.address();
+    return typeof addr === "object" && addr ? addr.port : null;
   }
 
   async close(): Promise<void> {
@@ -455,10 +496,19 @@ export class ExtensionWsServer {
         if (msg.type === "pair") {
           const code = typeof msg.code === "string" ? msg.code : "";
           const deviceName = typeof msg.deviceName === "string" ? msg.deviceName : "Browser";
-          const res = this.opts.devices.redeemPairingCode({ code, origin, deviceName });
+          const expectedThreebotOrigin = typeof msg.expectedThreebotOrigin === "string" ? msg.expectedThreebotOrigin : undefined;
+          let threebotOrigin: string | undefined;
+          try { threebotOrigin = new URL(this.opts.threebotUrl).origin; } catch { threebotOrigin = undefined; }
+          const res = this.opts.devices.redeemPairingCode({
+            code,
+            origin,
+            deviceName,
+            ...(expectedThreebotOrigin !== undefined ? { expectedThreebotOrigin, threebotOrigin } : {}),
+          });
           if (!res.ok) {
             this.opts.store?.appendAudit({ event: "pair.redeem", outcome: "denied", detail: res.reason });
-            ws.close(res.reason === "burned" ? CLOSE_CODES.RATE_LIMITED : CLOSE_CODES.AUTH_FAILED, res.reason);
+            if (res.reason === "threebot_mismatch") ws.close(CLOSE_CODES.THREEBOT_MISMATCH, "threebot_mismatch");
+            else ws.close(res.reason === "burned" ? CLOSE_CODES.RATE_LIMITED : CLOSE_CODES.AUTH_FAILED, res.reason);
             return;
           }
           this.opts.store?.appendAudit({ event: "pair.redeem", deviceId: res.device.deviceId, outcome: "ok" });
@@ -512,6 +562,7 @@ export class ExtensionWsServer {
             type: "welcome",
             serverTime: Date.now(),
             threebotUrl: this.opts.threebotUrl,
+            features: [...BRIDGE_FEATURES],
             scopes: deviceScopesOf(check.device),
             allowAllBots: allowAll,
             botsEnabled: enabled,
@@ -639,6 +690,11 @@ export class ExtensionWsServer {
         return;
       }
 
+      if (msg.type === "bot.mcpConfig") {
+        this.handleBotMcpConfig(ws, deviceId, msg);
+        return;
+      }
+
       if (msg.type === "task.sharedCreated") {
         // Embed v3: the extension created a shared task locally (user gesture checked in
         // the panel) and reports it here; the bridge mirrors it idempotently by
@@ -695,6 +751,108 @@ export class ExtensionWsServer {
         this.cleanupConnection(authedDeviceId);
         this.opts.store?.appendAudit({ event: "ws.closed", deviceId: authedDeviceId, outcome: "ok" });
       }
+    });
+  }
+
+  private resolveMcpUrl(): string {
+    const configured = this.opts.mcpUrl;
+    if (typeof configured === "function") return configured();
+    if (typeof configured === "string" && configured) return configured;
+    return "http://127.0.0.1:3792/mcp";
+  }
+
+  private checkBotMcpRate(deviceId: string): { ok: true } | { ok: false; retryAfterMs: number } {
+    const now = (this.opts.now ?? Date.now)();
+    const MINUTE_MS = 60_000;
+    const HOUR_MS = 3_600_000;
+    const list = (this.botMcpRate.get(deviceId) ?? []).filter((t) => now - t < HOUR_MS);
+    const inLastMinute = list.filter((t) => now - t < MINUTE_MS);
+    if (inLastMinute.length >= 5) {
+      return { ok: false, retryAfterMs: Math.max(1, MINUTE_MS - (now - inLastMinute[0]!)) };
+    }
+    if (list.length >= 30) {
+      return { ok: false, retryAfterMs: Math.max(1, HOUR_MS - (now - list[0]!)) };
+    }
+    list.push(now);
+    this.botMcpRate.set(deviceId, list);
+    return { ok: true };
+  }
+
+  /** v0.8.0 (Ada §3.2): authenticated bot.mcpConfig with exact 7-check order. */
+  private handleBotMcpConfig(ws: WebSocket, deviceId: string, msg: Record<string, any>): void {
+    const id = typeof msg.id === "string" ? msg.id : "";
+    const rawSlug = typeof msg.botSlug === "string" ? msg.botSlug : "";
+    const reply = (payload: Record<string, unknown>) =>
+      this.sendJson(ws, { v: PROTOCOL_VERSION, type: "bot.mcpConfig", id, ...payload });
+    const deny = (code: BridgeErrorCode, message: string, botSlug?: string, extra?: Partial<BridgeError>) => {
+      this.opts.store?.appendAudit({
+        event: "bots.token_disclosed",
+        deviceId,
+        ...(botSlug ? { botSlug } : {}),
+        outcome: "denied",
+        detail: code,
+      });
+      reply({ ok: false, error: { ...bridgeError(code, message), ...(extra ?? {}) } });
+    };
+
+    // 1. Authenticated device with scope browser, read fresh from the registry.
+    const device = this.opts.devices.getDevice(deviceId);
+    if (!device || device.revokedAt || !deviceScopesOf(device).includes("browser")) {
+      deny("scope_missing", "This device does not have the browser scope.");
+      return;
+    }
+    // 2. Strict bot slug (unvalidated input is never written to the audit log).
+    if (typeof msg.botSlug !== "string" || !STRICT_BOT_SLUG_RE.test(rawSlug) || rawSlug === "." || rawSlug === "..") {
+      deny("invalid_arguments", "botSlug is invalid.");
+      return;
+    }
+    const botSlug = rawSlug;
+    // 3. Bot allowed on this device.
+    if (!this.isBotAllowedOnDevice(deviceId, botSlug)) {
+      deny("bot_not_enabled", `${botSlug} is blocked in this browser.`, botSlug);
+      return;
+    }
+    // 4. Registry supports derived tokens.
+    const registry = this.opts.bots;
+    if (!registry || typeof registry.peekDerivedBotToken !== "function") {
+      deny("operation_not_allowed", "Derived bot tokens are not supported by this bridge.", botSlug);
+      return;
+    }
+    // 5. Not revoked (ADA-07: side-effect-free peek, never reactivates).
+    let derived: { botSlug: string; token: string } | { revoked: true };
+    try {
+      derived = registry.peekDerivedBotToken(botSlug);
+    } catch {
+      deny("invalid_arguments", "botSlug is invalid.");
+      return;
+    }
+    if ("revoked" in derived) {
+      deny("bot_revoked", "This bot was disabled on the server; re-enable it there.", botSlug);
+      return;
+    }
+    // 6. Per-device rate limit (5/min and 30/hour, in memory).
+    const rate = this.checkBotMcpRate(deviceId);
+    if (!rate.ok) {
+      deny("rate_limited", "Too many bot MCP config requests.", botSlug, { retryAfterMs: rate.retryAfterMs });
+      return;
+    }
+    // 7. Emit response and audit (never the token nor its MAC).
+    this.opts.store?.appendAudit({
+      event: "bots.token_disclosed",
+      deviceId,
+      botSlug,
+      outcome: "ok",
+      detail: "via=device",
+    });
+    reply({
+      ok: true,
+      botSlug,
+      serverName: "mybrowser",
+      transport: "http",
+      mcpUrl: this.resolveMcpUrl(),
+      mcpUrlScope: "bridge-host",
+      headerName: "Authorization",
+      headerValue: `Bearer ${derived.token}`,
     });
   }
 
