@@ -298,8 +298,9 @@ function isFamiliarSetupPair(threebotUrl: string, bridgeWssUrl: string): boolean
   }
   const th = t.hostname.toLowerCase();
   const bh = b.hostname.toLowerCase();
-  if (isLoopbackHost(th) && isLoopbackHost(bh)) return true;
-  return th === bh && (th === "localhost" || th.endsWith(".ts.net"));
+  // ARGUS-45: only loopback is local. A *.ts.net host can be exposed by anyone via
+  // Funnel, so remote hosts always keep the reinforced warning + reminder.
+  return isLoopbackHost(th) && isLoopbackHost(bh);
 }
 
 function evaluateCodeInput(raw: string, probe: LocalProbeState): CodeInputState {
@@ -1907,6 +1908,9 @@ export function App() {
           <p className="tb-card-title"><strong>El puente indica otra dirección de Threebot</strong></p>
           <p className="tb-hint">Dirección actual: {sw.threebotUrl}</p>
           <p className="tb-hint">Dirección nueva: {sw.threebotUrlSuggestion}</p>
+          <p className="tb-hint">
+            Si aceptas, se cerrará la autorización actual del panel y se pedirá autorizar el nuevo servidor de Threebot.
+          </p>
           <div className="tb-action-row">
             <button type="button" className="tb-btn tb-btn-primary" onClick={() => void resolveThreebotUrlChange(true)}>
               Usar nueva dirección
@@ -2279,7 +2283,7 @@ export function App() {
                     )}
                     {codeState.reinforcedWarning && (
                       <p className="tb-warn tb-warn-strong" role="alert">
-                        Aviso: estos hosts no son de este computador ni de tu tailnet (*.ts.net). Pega solo códigos generados en tu propio servidor.
+                        Aviso: estos hosts no están en este computador; cualquier dirección remota (también *.ts.net) puede pertenecer a otra persona. Pega solo códigos generados en tu propio servidor.
                       </p>
                     )}
                   </div>

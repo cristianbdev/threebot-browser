@@ -31,12 +31,30 @@ const storageLocal = {
     theme: "auto",
     threebotCredential: null,
     threebotDeviceId: null,
+    threebotCredentialOrigin: null,
     compatAllTabs: false,
   },
 };
+const CRED = "tbd1.abcdef0123456789." + "A".repeat(43);
+const CRED_CASES = new Set([
+  "cred_repair_new_bridge",
+  "cred_resolve_welcome_change",
+  "cred_update_settings",
+  "cred_origin_mismatch",
+  "cred_migration_legacy",
+  "cred_same_origin_keeps",
+]);
+if (CRED_CASES.has(which)) {
+  storageLocal.tbConfig.threebotUrl = "https://old.example/";
+  storageLocal.tbConfig.threebotCredential = CRED;
+  storageLocal.tbConfig.threebotDeviceId = "abcdef0123456789";
+  if (which === "cred_migration_legacy") delete storageLocal.tbConfig.threebotCredentialOrigin;
+  else storageLocal.tbConfig.threebotCredentialOrigin = which === "cred_origin_mismatch" ? "https://other.example" : "https://old.example";
+}
 const storageSession = {};
 const storageWrites = [];
 let dnrUpdates = 0;
+const activeDnrRules = new Map();
 
 globalThis.chrome = {
   debugger: {
@@ -87,8 +105,12 @@ globalThis.chrome = {
     id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   },
   declarativeNetRequest: {
-    updateSessionRules: async () => { dnrUpdates += 1; },
-    getSessionRules: async () => [],
+    updateSessionRules: async (opts = {}) => {
+      dnrUpdates += 1;
+      for (const id of opts.removeRuleIds ?? []) activeDnrRules.delete(id);
+      for (const rule of opts.addRules ?? []) activeDnrRules.set(rule.id, rule);
+    },
+    getSessionRules: async () => [...activeDnrRules.values()],
   },
   permissions: {
     contains: async () => true,
@@ -289,6 +311,105 @@ if (which === "welcome_change") {
   assert.equal(res.error.code, "operation_not_allowed");
   assert.equal(sock.sent.some((m) => m.type === "bot.mcpConfig"), false);
   console.log("SWV08_OK mcp_feature_missing");
+} else if (CRED_CASES.has(which)) {
+  const assertNoCredential = () => {
+    const cfg = storageLocal.tbConfig;
+    assert.equal(cfg.threebotCredential, null, "threebotCredential must be cleared");
+    assert.equal(cfg.threebotDeviceId, null, "threebotDeviceId must be cleared");
+    assert.equal(cfg.threebotCredentialOrigin, null, "threebotCredentialOrigin must be cleared");
+    assert.equal(activeDnrRules.size, 0, "all DNR rules must be removed");
+  };
+  if (which === "cred_origin_mismatch") {
+    await sleep(30);
+    const status = await runtimeMessage({ type: "getEmbedStatus" });
+    assert.equal(status.ok, true);
+    assert.equal(status.dnrReady, false);
+    assert.equal(status.dnrReason, "credential_origin_mismatch");
+    assert.equal(status.rules.length, 0, "mismatched credential must leave 0 DNR rules");
+    assert.equal(activeDnrRules.size, 0);
+    assert.equal(storageLocal.tbConfig.threebotCredentialOrigin, "https://other.example");
+    console.log("SWV08_OK", which, JSON.stringify({ dnrReason: status.dnrReason, rules: status.rules.length }));
+  } else if (which === "cred_migration_legacy") {
+    await waitFor("migrated dnr rules", () => activeDnrRules.size === 2, 2000);
+    assert.equal(storageLocal.tbConfig.threebotCredentialOrigin, "https://old.example");
+    const status = await runtimeMessage({ type: "getEmbedStatus" });
+    assert.equal(status.dnrReady, true);
+    assert.equal(status.rules.length, 2);
+    console.log("SWV08_OK", which, JSON.stringify({ origin: storageLocal.tbConfig.threebotCredentialOrigin, rules: status.rules.length }));
+  } else if (which === "cred_update_settings") {
+    await waitFor("initial dnr rules", () => activeDnrRules.size === 2, 2000);
+    const res = await runtimeMessage({ type: "updateSettings", threebotUrl: "https://new.example/" });
+    assert.equal(res.ok, true);
+    const state = await getState();
+    assert.equal(state.threebotUrl, "https://new.example/");
+    assert.equal(state.threebotPaired, false);
+    assertNoCredential();
+    assert.equal(storageLocal.tbConfig.threebotUrl, "https://new.example/");
+    console.log("SWV08_OK", which, JSON.stringify({ threebotPaired: state.threebotPaired, rules: activeDnrRules.size }));
+  } else if (which === "cred_resolve_welcome_change") {
+    await waitFor("initial dnr rules", () => activeDnrRules.size === 2, 2000);
+    const sock = FakeWS.instances.find((s) => s.url.includes("3791")) || lastSocket();
+    await waitFor("hello socket open", () => sock.readyState === 1 && sock.sent.some((m) => m.type === "hello"));
+    sock.deliver({
+      type: "welcome", scopes: ["browser"], features: ["bot.mcpConfig", "pair.expectedThreebot"],
+      threebotUrl: "https://new.example/", tasks: [],
+    });
+    await sleep(10);
+    let state = await getState();
+    assert.equal(state.threebotUrlChanged, true);
+    assert.equal(state.threebotUrl, "https://old.example/");
+    assert.equal(state.threebotPaired, true, "suggestion alone must not clear the credential yet");
+    const res = await runtimeMessage({ type: "resolveThreebotUrlChange", accept: true });
+    assert.equal(res.ok, true);
+    assert.equal(res.threebotPaired, false);
+    state = await getState();
+    assert.equal(state.threebotUrl, "https://new.example/");
+    assert.equal(state.threebotPaired, false);
+    assertNoCredential();
+    assert.equal(storageLocal.tbConfig.threebotUrl, "https://new.example/");
+    console.log("SWV08_OK", which, JSON.stringify({ threebotPaired: state.threebotPaired, rules: activeDnrRules.size }));
+  } else if (which === "cred_repair_new_bridge") {
+    await waitFor("initial dnr rules", () => activeDnrRules.size === 2, 2000);
+    const req = runtimeMessage({
+      type: "pair",
+      bridgeWssUrl: "wss://new-bridge.example/ws",
+      code: "ABCDEFGHJK",
+      deviceName: "Cred",
+      expectedThreebotOrigin: "https://new.example",
+    });
+    const pairSock = await waitFor("pair socket", () => FakeWS.instances.find((s) => s.readyState === 1 && s.sent.some((m) => m.type === "pair")));
+    pairSock.deliver({ type: "paired", deviceId: "dev_new", token: "tok_new", scopes: ["browser"], threebotUrl: "https://new.example/" });
+    const res = await req;
+    assert.equal(res.ok, true, JSON.stringify(res));
+    const state = await getState();
+    assert.equal(state.threebotUrl, "https://new.example/");
+    assert.equal(state.threebotPaired, false);
+    assertNoCredential();
+    assert.equal(storageLocal.tbConfig.threebotUrl, "https://new.example/");
+    console.log("SWV08_OK", which, JSON.stringify({ threebotUrl: state.threebotUrl, threebotPaired: state.threebotPaired, rules: activeDnrRules.size }));
+  } else if (which === "cred_same_origin_keeps") {
+    await waitFor("initial dnr rules", () => activeDnrRules.size === 2, 2000);
+    const req = runtimeMessage({
+      type: "pair",
+      bridgeWssUrl: "wss://new-bridge.example/ws",
+      code: "ABCDEFGHJK",
+      deviceName: "Cred",
+      expectedThreebotOrigin: "https://old.example",
+    });
+    const pairSock = await waitFor("pair socket", () => FakeWS.instances.find((s) => s.readyState === 1 && s.sent.some((m) => m.type === "pair")));
+    pairSock.deliver({ type: "paired", deviceId: "dev_new", token: "tok_new", scopes: ["browser"], threebotUrl: "https://old.example/" });
+    const res = await req;
+    assert.equal(res.ok, true, JSON.stringify(res));
+    const state = await getState();
+    assert.equal(state.threebotUrl, "https://old.example/");
+    assert.equal(state.threebotPaired, true, "same-origin re-pair keeps the credential");
+    assert.equal(storageLocal.tbConfig.threebotCredential, CRED);
+    assert.equal(storageLocal.tbConfig.threebotCredentialOrigin, "https://old.example");
+    assert.equal(activeDnrRules.size, 2, "same-origin re-pair keeps DNR rules");
+    console.log("SWV08_OK", which, JSON.stringify({ threebotPaired: state.threebotPaired, rules: activeDnrRules.size }));
+  } else {
+    throw new Error(`unknown cred case ${which}`);
+  }
 } else {
   throw new Error(`unknown case ${which}`);
 }

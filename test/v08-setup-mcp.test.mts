@@ -909,6 +909,43 @@ test("v0.8.0 SW harness: ADA-08 fixed threebotUrl, explicit confirmation, pair v
   }
 });
 
+test("v0.8.0 ARGUS-44 regressions: credential origin pinned; origin change/mismatch clears credential and leaves 0 DNR rules", () => {
+  const harness = path.join(ROOT, "test", "fixtures", "sw-v08-harness.mjs");
+  const cases = [
+    "cred_repair_new_bridge",
+    "cred_resolve_welcome_change",
+    "cred_update_settings",
+    "cred_origin_mismatch",
+    "cred_migration_legacy",
+    "cred_same_origin_keeps",
+  ];
+  for (const which of cases) {
+    let output = "";
+    try {
+      output = execFileSync(process.execPath, [harness, ROOT, which], { encoding: "utf8", timeout: 30_000 });
+    } catch (err: any) {
+      throw new Error(`SW harness ${which} failed:\n${err.stdout ?? ""}\n${err.stderr ?? ""}`);
+    }
+    assert.match(output, new RegExp(`^SWV08_OK ${which}`, "m"), `${which}: ${output}`);
+  }
+});
+
+test("v0.8.0 ARGUS-45: *.ts.net remote hosts are not treated as familiar; both hosts + reminder stay visible", () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "extension/src/panel/App.tsx"), "utf8");
+  const fnStart = appSrc.indexOf("function isFamiliarSetupPair(");
+  assert.ok(fnStart >= 0);
+  const fnEnd = appSrc.indexOf("function evaluateCodeInput(", fnStart);
+  assert.ok(fnEnd > fnStart);
+  const familiarFn = appSrc.slice(fnStart, fnEnd).replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+  assert.equal(/ts\.net/i.test(familiarFn), false, "ARGUS-45: isFamiliarSetupPair must not trust *.ts.net");
+  assert.match(familiarFn, /isLoopbackHost\(th\)\s*&&\s*isLoopbackHost\(bh\)/);
+  assert.equal(appSrc.includes("ni de tu tailnet"), false, "warning must not imply *.ts.net belongs to your tailnet");
+  assert.equal(appSrc.includes("Pega solo códigos generados en tu propio servidor"), true);
+  // Both Threebot and bridge hosts are always rendered in the confirmation preview.
+  assert.match(appSrc, /Threebot:<\/span> <strong>\{hostLabel\(codeState\.threebotUrl\)\}<\/strong>/);
+  assert.match(appSrc, /Puente:<\/span> <strong>\{hostLabel\(codeState\.bridgeWssUrl\)\}<\/strong>/);
+});
+
 test("v0.8.0 static guards: embedBridge message list stays closed and panel never forwards MCP config to the iframe", () => {
   const embedSrc = fs.readFileSync(path.join(ROOT, "extension/src/panel/embedBridge.ts"), "utf8");
   assert.equal(/mcp.?config/i.test(embedSrc), false, "embedBridge must not know about MCP config messages");

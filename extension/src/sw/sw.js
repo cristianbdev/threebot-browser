@@ -72,6 +72,9 @@ let config = {
   // never exposed to the panel or page JS — DNR injects it from the SW.
   threebotCredential: null,
   threebotDeviceId: null,
+  // ARGUS-44: origin that issued threebotCredential. The credential is never injected
+  // into a different threebotUrl origin.
+  threebotCredentialOrigin: null,
   // D5 opt-in: only when the user explicitly enables it in panel settings.
   compatAllTabs: false,
 };
@@ -264,6 +267,11 @@ async function loadState() {
     // ARGUS-43: drop any legacy upload+all grants on load.
     config.savedGrants = config.savedGrants.filter((g) => !(g && g.action === "upload" && g.scope === "all"));
     if (typeof config.allowAllBots !== "boolean") config.allowAllBots = true;
+    // ARGUS-44 migration from v0.7: pin a legacy credential to the configured origin once.
+    if (config.threebotCredential && !config.threebotCredentialOrigin) {
+      config.threebotCredentialOrigin = originOfUrl(config.threebotUrl);
+      await saveConfig();
+    }
   }
   if (sess && sess.tbTasks) {
     tasks = sess.tbTasks;
@@ -608,6 +616,12 @@ async function installThreebotDnrRule() {
     try { url = new URL(config.threebotUrl); } catch { return { ready: false, reason: "bad_threebot_url" }; }
     const host = url.hostname;
     if (!host || (url.protocol !== "https:" && url.protocol !== "http:")) return { ready: false, reason: "bad_threebot_url" };
+    // ARGUS-44: never inject the device credential into an origin other than the one that
+    // issued it. Mismatch removes every DNR rule and asks for a fresh Threebot approval.
+    if (!config.threebotCredentialOrigin || config.threebotCredentialOrigin !== url.origin) {
+      await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: DNR_RULE_IDS });
+      return { ready: false, reason: "credential_origin_mismatch" };
+    }
     const permitted = await hasHostPermissionForUrl(config.threebotUrl);
     hostPermMissing = !permitted;
     if (!permitted) {
@@ -718,10 +732,21 @@ async function shareTabFromPanel(req) {
 async function forgetThreebotDevice() {
   config.threebotCredential = null;
   config.threebotDeviceId = null;
+  config.threebotCredentialOrigin = null;
   await saveConfig();
   const dnr = await installThreebotDnrRule();
   broadcastState();
   return { ok: true, dnrReady: dnr.ready };
+}
+
+/** ARGUS-44: drop the Threebot credential and its DNR rules before switching origins. */
+async function clearThreebotCredentialForOriginChange() {
+  config.threebotCredential = null;
+  config.threebotDeviceId = null;
+  config.threebotCredentialOrigin = null;
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: DNR_RULE_IDS });
+  } catch { /* rules will also be removed by installThreebotDnrRule */ }
 }
 
 // ---------------------------------------------------------------- in-page overlay (isolated CDP world)
@@ -879,7 +904,8 @@ async function syncBotMetaFromPanel(bot) {
     try {
       const base = new URL(config.threebotUrl);
       const resolved = new URL(next.avatarUrl, base.origin);
-      if (resolved.origin === base.origin) {
+      // ARGUS-44: never send the credential to an origin that did not issue it.
+      if (resolved.origin === base.origin && config.threebotCredentialOrigin === base.origin) {
         const res = await fetch(resolved.href, {
           headers: { "x-threebot-device": config.threebotCredential },
         });
@@ -2144,6 +2170,11 @@ async function pairWithBridge({ bridgeWssUrl, code, deviceName, expectedThreebot
           finish({ ok: false, error: "La dirección de Threebot no coincide con el código. Genera uno nuevo en el puente." });
           return;
         }
+        // ARGUS-44: switching to a different Threebot origin invalidates the current
+        // credential and DNR rules; the panel will request a fresh Threebot approval.
+        if (originOfUrl(checked.url) !== originOfUrl(config.threebotUrl)) {
+          await clearThreebotCredentialForOriginChange();
+        }
         config.bridgeWssUrl = bridgeWssUrl;
         config.deviceId = msg.deviceId;
         config.token = msg.token;
@@ -2263,6 +2294,10 @@ async function handlePanelMessage(msg) {
       if (msg.accept === true && pendingThreebotUrl) {
         const checked = normalizeThreebotUrl(pendingThreebotUrl);
         if (!checked.ok) return { ok: false, error: "invalid_threebot_url" };
+        if (originOfUrl(checked.url) !== originOfUrl(config.threebotUrl)) {
+          // ARGUS-44: never carry the old credential/DNR rules to another Threebot origin.
+          await clearThreebotCredentialForOriginChange();
+        }
         config.threebotUrl = checked.url;
         threebotUrlChanged = false;
         pendingThreebotUrl = null;
@@ -2270,7 +2305,7 @@ async function handlePanelMessage(msg) {
         await installThreebotDnrRule();
         logEvent("embed", "Dirección de Threebot actualizada con confirmación explícita.");
         broadcastState();
-        return { ok: true, threebotUrl: config.threebotUrl };
+        return { ok: true, threebotUrl: config.threebotUrl, threebotPaired: Boolean(config.threebotCredential) };
       }
       threebotUrlChanged = false;
       pendingThreebotUrl = null;
@@ -2345,6 +2380,7 @@ async function handlePanelMessage(msg) {
       if (!m || m[1] !== deviceId) return { ok: false, error: "Credencial inválida." };
       config.threebotCredential = credential;
       config.threebotDeviceId = deviceId;
+      config.threebotCredentialOrigin = originOfUrl(config.threebotUrl);
       pendingPairNonce = null;
       try { await chrome.storage.session.remove("tbPendingPairNonce"); } catch { /* ignore */ }
       await saveConfig();
@@ -2371,6 +2407,10 @@ async function handlePanelMessage(msg) {
       if (typeof msg.threebotUrl === "string") {
         const checked = normalizeThreebotUrl(msg.threebotUrl);
         if (checked.ok && checked.url !== config.threebotUrl) {
+          if (originOfUrl(checked.url) !== originOfUrl(config.threebotUrl)) {
+            // ARGUS-44: changing threebotUrl to another origin clears credential + DNR.
+            await clearThreebotCredentialForOriginChange();
+          }
           config.threebotUrl = checked.url;
           threebotUrlChanged = false;
           pendingThreebotUrl = null;
@@ -2810,6 +2850,7 @@ chrome.runtime.onMessageExternal.addListener((msg, sender, sendResponse) => {
     }
     config.threebotCredential = credential;
     config.threebotDeviceId = msg.deviceId;
+    config.threebotCredentialOrigin = originOfUrl(config.threebotUrl);
     pendingPairNonce = null;
     try { await chrome.storage.session.remove("tbPendingPairNonce"); } catch { /* ignore */ }
     await saveConfig();
