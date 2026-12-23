@@ -2,14 +2,15 @@
 
 Give your Threebot bots supervised hands in your own everyday browser.
 
+> **Upstream status:** This repository is the working prototype that validated the architecture, security model, and UX end-to-end. Following the green light in [swk-tools/threebot#497](https://github.com/swk-tools/threebot/issues/497), this is now being upstreamed natively into `swk-tools/threebot` under `extensions/browser/` (**My Browser**, `Settings → Labs`). Until those PRs land, you can run this standalone prototype today.
+
 Threebot Browser is an extension for Chrome, Brave and Edge plus a small local bridge. A bot can open pages, read them, click, type and fill forms in a tab group of its own — or, with the optional embedded chat, in a tab you explicitly share. You watch every step, approve anything risky, take control at any time, and stop everything with one click.
 
 ## 60-second demo
 
-Watch the full end-to-end walkthrough (shared tab, live navigation, human takeover, form filling with session recording, consequential action & file-upload confirmations with SHA-256 hash, screenshot and JS output back in chat):
+https://github.com/user-attachments/assets/b2379527-7cff-43f0-9271-799db1d93998
 
-- **Demo video (MP4):** [Download / watch `threebot-browser-demo.mp4` (v1.0.0 release)](https://github.com/cristianbdev/threebot-browser/releases/download/v1.0.0/threebot-browser-demo.mp4)
-- **Prebuilt extension (optional):** [`threebot-browser-v1.0.0-ext.zip`](https://github.com/cristianbdev/threebot-browser/releases/download/v1.0.0/threebot-browser-v1.0.0-ext.zip) (or build from source below)
+- **Prebuilt extension (optional):** [`threebot-browser-v1.0.0-ext.zip`](https://github.com/cristianbdev/threebot-browser/releases/download/v1.0.0/threebot-browser-v1.0.0-ext.zip) · [v1.0.0 release](https://github.com/cristianbdev/threebot-browser/releases/tag/v1.0.0) (or build from source below)
 
 ## What you can do
 
