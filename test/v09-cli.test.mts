@@ -10,9 +10,9 @@ import { JsonFileStore } from "../bridge/adapters/store-json.mts";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-test("S10 package.json exposes npm run pair/doctor/bridge/bot-token and version 0.9.1", () => {
+test("S10 package.json exposes npm run pair/doctor/bridge/bot-token and version 1.0.0", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-  assert.equal(pkg.version, "0.9.1");
+  assert.equal(pkg.version, "1.0.0");
   assert.equal(pkg.scripts.pair, "node bridge/cli.mts pair");
   assert.equal(pkg.scripts.doctor, "node bridge/cli.mts doctor");
   assert.equal(pkg.scripts.bridge, "node bridge/main.mts");
@@ -67,7 +67,7 @@ test("S10 CLI: pair prints absolute npm --prefix line; bot-token normalizes huma
     THREEBOT_BROWSER_ADMIN_SOCK: path.join(tmpDir, "admin.sock"),
   };
   const pairOut = execFileSync(process.execPath, ["bridge/cli.mts", "pair"], { cwd: ROOT, env: cliEnv, encoding: "utf8", timeout: 10_000 });
-  assert.match(pairOut, new RegExp(`La próxima vez, desde cualquier carpeta: npm --prefix ${ROOT.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} run pair`));
+  assert.match(pairOut, new RegExp(`Next time, from any folder: npm --prefix ${ROOT.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} run pair`));
 
   const tokenOut = execFileSync(process.execPath, ["bridge/cli.mts", "bot-token", " Tester "], { cwd: ROOT, env: cliEnv, encoding: "utf8", timeout: 10_000 });
   assert.match(tokenOut, /note: using "tester"/);
@@ -81,6 +81,6 @@ test("S10 CLI: pair prints absolute npm --prefix line; bot-token normalizes huma
   const doctor = spawnSync(process.execPath, ["bridge/cli.mts", "doctor"], { cwd: ROOT, env: cliEnv, encoding: "utf8", timeout: 15_000 });
   const doctorJson = JSON.parse(doctor.stdout.slice(doctor.stdout.indexOf("{")));
   assert.ok(Array.isArray(doctorJson.notices), `expected migration notices: ${doctor.stdout}`);
-  assert.ok(doctorJson.notices.some((n: string) => n.includes("tester quedó revocado por la migración")), doctor.stdout);
-  assert.ok(doctorJson.notices.some((n: string) => n.includes("slug no canónico (Tester)")), doctor.stdout);
+  assert.ok(doctorJson.notices.some((n: string) => n.includes("tester remains revoked after slug migration")), doctor.stdout);
+  assert.ok(doctorJson.notices.some((n: string) => n.includes("non-canonical slug (Tester)")), doctor.stdout);
 });

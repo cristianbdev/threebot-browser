@@ -93,7 +93,7 @@ if (cmd === "pair") {
   console.log(`Threebot URL: ${data.threebotUrl || "http://127.0.0.1:3780/"}`);
   console.log(`Scopes: ${(data.scopes as string[]).join(",")}`);
   console.log(`One-time code (redeem within ${ttl}; max 5 tries). The TTL is only the window to redeem this code once. After pairing, the device stays paired until revoked.`);
-  console.log(`La próxima vez, desde cualquier carpeta: npm --prefix ${path.resolve(import.meta.dirname, "..")} run pair`);
+  console.log(`Next time, from any folder: npm --prefix ${path.resolve(import.meta.dirname, "..")} run pair`);
   process.exit(0);
 }
 
@@ -207,9 +207,9 @@ if (cmd === "doctor") {
       const slug = typeof notice?.slug === "string" ? notice.slug : "";
       if (!slug) continue;
       if (notice.kind === "revoked_normalized") {
-        notices.push(`${slug} quedó revocado por la migración; npm run bot-token -- ${slug}… o bots enable ${slug} para reactivarlo.`);
+        notices.push(`${slug} remains revoked after slug migration; run "npm run bot-token -- ${slug}" or "bots enable ${slug}" to re-enable it.`);
       } else if (notice.kind === "bot_record_removed") {
-        notices.push(`Se eliminó un registro de token de Bot con slug no canónico (${slug}); usa npm run bot-token -- ${slug} si necesitas uno nuevo.`);
+        notices.push(`Removed legacy Bot token record with non-canonical slug (${slug}); run "npm run bot-token -- ${slug}" if you need a new one.`);
       }
     }
   }

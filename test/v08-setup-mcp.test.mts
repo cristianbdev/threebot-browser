@@ -960,14 +960,14 @@ test("v0.8.0 static guards: embedBridge message list stays closed and panel neve
   for (const match of appSrc.matchAll(/postToThreebot\([\s\S]*?\}\);/g)) {
     assert.equal(/headerValue|tbb1\.|mcpConfig|mcpUrl/.test(match[0]), false, "MCP data must never be posted to the iframe");
   }
-  // Manifest advertises optional wss:// for remote WebSocket DNR (ADA-09) and version 0.9.1.
+  // Manifest advertises optional wss:// for remote WebSocket DNR (ADA-09) and version 1.0.0.
   const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "extension/manifest.json"), "utf8"));
-  assert.equal(manifest.version, "0.9.1");
+  assert.equal(manifest.version, "1.0.0");
   assert.ok(Array.isArray(manifest.optional_host_permissions));
   assert.ok(manifest.optional_host_permissions.includes("https://*/*"));
   assert.ok(manifest.optional_host_permissions.includes("wss://*/*"));
   const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
   const extPkg = JSON.parse(fs.readFileSync(path.join(ROOT, "extension/package.json"), "utf8"));
-  assert.equal(rootPkg.version, "0.9.1");
-  assert.equal(extPkg.version, "0.9.1");
+  assert.equal(rootPkg.version, "1.0.0");
+  assert.equal(extPkg.version, "1.0.0");
 });
