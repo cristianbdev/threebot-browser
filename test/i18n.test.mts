@@ -120,5 +120,18 @@ test("i18n generated SW module mirrors shared catalogs, matchLocale, resolveLoca
     resolveLocale({ preference: "auto", embedLocale: "ja-JP", browserLocale: "es-CO" }),
   );
   assert.equal(swI18n.t("es", "overlay.sharedWith", { bot: "Max" }), "Compartida con Max");
-  assert.equal(swI18n.t("de", "mcp.guideTitle", { bot: "Max" }), "Set up browser for Max");
+  for (const locale of SUPPORTED_LOCALES) {
+    assert.equal(
+      swI18n.t(locale, "mcp.guideTitle", { bot: "Max" }),
+      t(locale, "mcp.guideTitle", { bot: "Max" }),
+      `SW t() parity for ${locale}`,
+    );
+    if (locale !== "en") {
+      assert.notEqual(
+        swI18n.t(locale, "mcp.guideTitle", { bot: "Max" }),
+        t("en", "mcp.guideTitle", { bot: "Max" }),
+        `${locale} must be translated (not English stub)`,
+      );
+    }
+  }
 });
