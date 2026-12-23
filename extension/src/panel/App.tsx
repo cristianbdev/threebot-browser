@@ -836,6 +836,29 @@ export function App() {
 
   useEffect(() => { postTasks(); }, [sw.tasks, postTasks]);
 
+  // Retry ext:hello while the iframe is allowed but Threebot has not yet replied with
+  // threebot:context (initBrowserEmbed() awaits /api/browser-devices/self asynchronously,
+  // so the single onLoad hello can arrive before Threebot installs its message listener).
+  useEffect(() => {
+    if (!iframeAllowed || !iframeSrc || context !== null || !threebotOrigin) return;
+    let attempts = 0;
+    const sendHello = () => {
+      const iframe = iframeRef.current;
+      if (!iframe?.contentWindow) return;
+      postToThreebot(iframe.contentWindow, threebotOrigin, {
+        v: EMBED_PROTOCOL_VERSION, type: "ext:hello",
+        extensionVersion: chrome.runtime.getManifest().version ?? "",
+        protocol: EMBED_PROTOCOL_VERSION,
+      });
+    };
+    const timer = setInterval(() => {
+      attempts += 1;
+      sendHello();
+      if (attempts >= 12) clearInterval(timer);
+    }, 750);
+    return () => clearInterval(timer);
+  }, [iframeAllowed, iframeSrc, context, threebotOrigin]);
+
   const onIframeLoad = useCallback(() => {
     const iframe = iframeRef.current;
     if (!iframe?.contentWindow || !threebotOrigin) return;

@@ -1,4 +1,4 @@
-# Threebot Browser (v0.9.0)
+# Threebot Browser (v0.9.1)
 
 Give your Threebot bots supervised hands in your own Chromium browser.
 

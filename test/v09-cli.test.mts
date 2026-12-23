@@ -10,9 +10,9 @@ import { JsonFileStore } from "../bridge/adapters/store-json.mts";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-test("S10 package.json exposes npm run pair/doctor/bridge/bot-token and version 0.9.0", () => {
+test("S10 package.json exposes npm run pair/doctor/bridge/bot-token and version 0.9.1", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-  assert.equal(pkg.version, "0.9.0");
+  assert.equal(pkg.version, "0.9.1");
   assert.equal(pkg.scripts.pair, "node bridge/cli.mts pair");
   assert.equal(pkg.scripts.doctor, "node bridge/cli.mts doctor");
   assert.equal(pkg.scripts.bridge, "node bridge/main.mts");

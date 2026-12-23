@@ -104,7 +104,7 @@
       inset: 0;
       pointer-events: none;
       opacity: 0;
-      transition: opacity 220ms ease;
+      transition: opacity 320ms ease;
       box-shadow:
         inset 0 0 0 2px var(--tb-accent, #f59e0b),
         inset 0 0 26px 2px color-mix(in srgb, var(--tb-accent, #f59e0b) 26%, transparent);

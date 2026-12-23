@@ -1705,7 +1705,7 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
       assert.equal(idle.done?.display, "none", "author display:inline-flex must not override [hidden]");
 
       // Trigger a snapshot through the real bridge; the SW enters acting and settles back
-      // to standby within SETTLE_MS (< 1 s) after the snapshot returns.
+      // to standby within SETTLE_MS (~2.4 s, anti-flicker across chained tool calls).
       const snap = await timed("mybrowser_snapshot", () => callTool("mybrowser_snapshot", { task: sharedTaskId }));
       const snapPayload = okPayload(snap, "T-26 snapshot");
       assert.match(snapPayload.ariaTree, /Forms/);
@@ -1713,9 +1713,9 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
       const back = await waitFor("overlay back to Compartida con", async () => {
         const info = await inspectOverlay();
         return info && /Compartida con/i.test(info.text) ? info : null;
-      }, 1000, 25);
+      }, 3500, 50);
       const elapsed = Date.now() - returnedAt;
-      assert.ok(elapsed < 1000, `overlay returned to standby in ${elapsed}ms`);
+      assert.ok(elapsed < 3500, `overlay returned to standby in ${elapsed}ms`);
       assert.equal(back.rec?.display, "none");
       assert.equal(back.done?.display, "none");
       console.log(`T-26 PASS overlay hidden computed display none + standby in ${elapsed}ms`);

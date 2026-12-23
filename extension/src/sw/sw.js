@@ -39,7 +39,7 @@ const WAIT_MAX_MS = 15_000;
 const ICON_URL = "icons/icon128.png";
 const INITIAL_LOAD_TIMEOUT_MS = 10_000;
 const CDP_KEEPALIVE_MS = 20_000;
-const SETTLE_MS = 700;
+const SETTLE_MS = 2400;
 const ACTIVITY_MAX_MS = 60_000;
 const LEGACY_ACTING_MS = 3_000;
 const APPROVAL_TTL_MS = 600_000;
@@ -988,6 +988,20 @@ async function shareTabFromPanel(req) {
   if (active.blocked) return fail("url_blocked");
   if (req.expectedOrigin && active.origin !== req.expectedOrigin) {
     return fail("origin_changed", active.origin ? { currentOrigin: active.origin } : {});
+  }
+  const existing = taskByTab(req.tabId);
+  if (
+    existing
+    && existing.kind === "shared"
+    && existing.state !== "ended"
+    && !stoppingTasks.has(existing.taskId)
+    && existing.botSlug === bot
+    && (!req.expectedOrigin || existing.lockedOrigin === req.expectedOrigin)
+    && existing.lockedOrigin === active.origin
+  ) {
+    // Same bot + same tab + same origin (e.g. fresh chat sharing the already-shared tab):
+    // reuse the live shared task cleanly instead of failing with tab_busy.
+    return { ok: true, id, taskId: existing.taskId, origin: existing.lockedOrigin || active.origin || "" };
   }
   let created;
   try {

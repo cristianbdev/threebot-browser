@@ -397,9 +397,9 @@ if (which === "approval_precred") {
     await flush();
     const doneAt = Date.now();
     sock.deliver({ type: "overlay.done", taskId: TASK_ID, tabId: 7, activityId: "a1", outcome: "ok" });
-    const standby = await waitFor("standby after settle", () => overlayApi.sets.find((e) => e.payload.mode === "standby" && e.at >= doneAt), 2000);
+    const standby = await waitFor("standby after settle", () => overlayApi.sets.find((e) => e.payload.mode === "standby" && e.at >= doneAt), 4000);
     const elapsed = standby.at - doneAt;
-    assert.ok(elapsed >= 640 && elapsed <= 820, `settle must be ~700ms, got ${elapsed}`);
+    assert.ok(elapsed >= 2300 && elapsed <= 2650, `settle must be ~2400ms, got ${elapsed}`);
     const state = await getState();
     assert.equal(state.tasks[0]?.acting, false);
     console.log("SWV09_OK", which, elapsed);
@@ -413,9 +413,9 @@ if (which === "approval_precred") {
     sock.deliver({ type: "overlay.action", taskId: TASK_ID, tabId: 7, activityId: "a2", label: "Dos", kind: "snapshot" });
     await sleep(300);
     sock.deliver({ type: "overlay.done", taskId: TASK_ID, tabId: 7, activityId: "a2", outcome: "ok" });
-    await waitForSet((e) => e.payload.mode === "standby");
+    await waitForSet((e) => e.payload.mode === "standby", 4000);
     const stayedActing = (await getState()).tasks[0]?.acting === true;
-    await waitFor("final standby", async () => (await getState()).tasks[0]?.acting === false, 2000);
+    await waitFor("final standby", async () => (await getState()).tasks[0]?.acting === false, 4000);
     const modes = overlayApi.sets.map((e) => e.payload.mode);
     assert.equal(modes.includes("standby"), true, JSON.stringify(modes));
     assert.equal(modes.filter((m) => m === "standby").length, 1, `no intermediate standby in burst: ${JSON.stringify(modes)}`);
@@ -472,7 +472,7 @@ if (which === "approval_precred") {
     await waitFor("showAction recorded", () => overlayApi.actions.some((a) => a.payload.label === "Uno"), 1000);
     const doneAt = Date.now();
     sock.deliver({ type: "overlay.done", taskId: TASK_ID, tabId: 7, activityId: "a1", outcome: "ok" });
-    await waitForSet((e) => e.payload.mode === "standby" && e.at >= doneAt, 2000);
+    await waitForSet((e) => e.payload.mode === "standby" && e.at >= doneAt, 4000);
     const actionIdx = overlayApi.actions.findIndex((a) => a.payload.label === "Uno");
     const standbyIdx = overlayApi.sets.findIndex((e) => e.payload.mode === "standby" && e.at >= doneAt);
     assert.ok(actionIdx >= 0, "showAction recorded");

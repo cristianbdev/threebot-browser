@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Threebot Browser",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "Side panel with embedded Threebot chat and supervised per-task browser control.",
   "minimum_chrome_version": "120",
   "permissions": [
