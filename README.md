@@ -4,6 +4,13 @@ Give your Threebot bots supervised hands in your own everyday browser.
 
 Threebot Browser is an extension for Chrome, Brave and Edge plus a small local bridge. A bot can open pages, read them, click, type and fill forms in a tab group of its own — or, with the optional embedded chat, in a tab you explicitly share. You watch every step, approve anything risky, take control at any time, and stop everything with one click.
 
+## 60-second demo
+
+Watch the full end-to-end walkthrough (shared tab, live navigation, human takeover, form filling with session recording, consequential action & file-upload confirmations with SHA-256 hash, screenshot and JS output back in chat):
+
+- **Demo video (MP4):** [Download / watch `threebot-browser-demo.mp4` (v1.0.0 release)](https://github.com/cristianbdev/threebot-browser/releases/download/v1.0.0/threebot-browser-demo.mp4)
+- **Prebuilt extension (optional):** [`threebot-browser-v1.0.0-ext.zip`](https://github.com/cristianbdev/threebot-browser/releases/download/v1.0.0/threebot-browser-v1.0.0-ext.zip) (or build from source below)
+
 ## What you can do
 
 - **Let a bot use a real browser.** Open sites in a separate tab group per task, read the accessibility tree, click, type, scroll, fill forms, navigate and answer dialogs.
