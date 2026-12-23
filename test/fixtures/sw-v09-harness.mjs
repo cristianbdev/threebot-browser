@@ -6,6 +6,14 @@ import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
 
+// Keep the harness locale deterministic regardless of the host OS language
+// (default config.locale is "auto", which otherwise follows navigator.language).
+try {
+  Object.defineProperty(globalThis, "navigator", { value: { language: "en-US" }, configurable: true });
+} catch {
+  try { globalThis.navigator.language = "en-US"; } catch { /* ignore */ }
+}
+
 const root = process.argv[2];
 const which = process.argv[3];
 const realNow = Date.now.bind(Date);
@@ -82,7 +90,7 @@ if (which.startsWith("approval_") || which === "upstream_absent" || which === "s
   }
 }
 
-if (which.startsWith("overlay_")) {
+if (which.startsWith("overlay_") || which === "confirm_locale") {
   const shared = {
     taskId: TASK_ID,
     botSlug: "tester",
@@ -113,7 +121,7 @@ globalThis.chrome = {
     detach: async () => {},
     getTargets: async () => [],
     sendCommand: async (target, method, params) => {
-      if (which.startsWith("overlay_")) {
+      if (which.startsWith("overlay_") || which === "confirm_locale") {
         if (method === "Runtime.evaluate" && params?.contextId === overlayCtxId) {
           const expr = String(params.expression || "");
           const setMatch = /__tbOverlay\s*&&\s*globalThis\.__tbOverlay\.setState\((\{.*\})\);?$/s.exec(expr);
@@ -260,6 +268,8 @@ if (which === "approval_precred") {
   const params = parseNonceFromUrl(res.approvalUrl);
   assert.equal(params.c, res.verificationCode);
   let state = await getState();
+  assert.equal(state.dnrReady, true, "dnrReady exposed in public state after DNR rule install");
+  assert.equal(state.locale, "auto", "default locale preference is auto");
   assert.equal(state.threebotPaired, true, "pre-existing credential");
   assert.equal(state.threebotApproval?.attemptId, res.attemptId);
   assert.equal(state.threebotApproval?.status, "pending");
@@ -272,6 +282,15 @@ if (which === "approval_precred") {
   assert.equal(state.threebotApproval?.reason, null);
   assert.equal(typeof state.threebotApproval?.endedAt, "number");
   assert.equal(state.threebotApproval?.verificationCode, res.verificationCode);
+  const upd = await runtimeMessage({ type: "updateSettings", locale: "es" });
+  assert.equal(upd.ok, true);
+  assert.equal((await getState()).locale, "es");
+  const updBack = await runtimeMessage({ type: "updateSettings", locale: "auto" });
+  assert.equal(updBack.ok, true);
+  assert.equal((await getState()).locale, "auto");
+  const synced = await runtimeMessage({ type: "syncLocale", locale: "ja-JP" });
+  assert.equal(synced.ok, true);
+  assert.equal(synced.locale, "ja");
   console.log("SWV09_OK", which);
 } else if (which === "approval_supersede") {
   const first = await runtimeMessage({ type: "beginThreebotPairing" });
@@ -379,7 +398,7 @@ if (which === "approval_precred") {
   assert.equal(disable.ok, true);
   assert.equal(disable.blockedBots.includes("tester"), true);
   console.log("SWV09_OK", which);
-} else if (which.startsWith("overlay_")) {
+} else if (which.startsWith("overlay_") || which === "confirm_locale") {
   const sock = lastSocket();
   await waitFor("ws open", () => sock.readyState === 1 && sock.sent.some((m) => m.type === "hello"));
   // Attach the task tab through the real synthetic root CDP command.
@@ -389,10 +408,38 @@ if (which === "approval_precred") {
   const clearEvents = () => { overlayApi.sets.length = 0; overlayApi.actions.length = 0; };
   const waitForSet = async (predicate, timeoutMs = 3000) => waitFor("setState", () => overlayApi.sets.find(predicate) ?? null, timeoutMs);
 
-  if (which === "overlay_normal") {
+  if (which === "confirm_locale") {
+    const sync = await runtimeMessage({ type: "syncLocale", locale: "es-MX" });
+    assert.equal(sync.ok, true);
+    sock.deliver({
+      type: "cmd", id: "cf-1",
+      cmd: { taskId: TASK_ID, epoch: 1, op: "confirm", args: { tabId: 7, actionLabel: "run script (isolated world, 12 B, sha256:abcdef0123)", consequential: true } },
+    });
+    const conf1 = await waitFor("pending confirmation localized es", async () => (await getState()).pendingConfirmations?.[0] ?? null, 3000);
+    assert.equal(conf1.actionLabel, "ejecutar script (mundo aislado, 12 B, sha256:abcdef0123)");
+    await runtimeMessage({ type: "confirmResult", id: conf1.id, decision: "denied", approved: false });
+    sock.deliver({
+      type: "cmd", id: "cf-2",
+      cmd: { taskId: TASK_ID, epoch: 1, op: "confirm", args: { tabId: 7, actionLabel: 'click on "Normal Button"', consequential: true } },
+    });
+    const conf2 = await waitFor("pending confirmation click localized es", async () => {
+      const list = (await getState()).pendingConfirmations || [];
+      return list.find((c) => c.id !== conf1.id && c.actionLabel === "hacer clic en «Normal Button»") ?? null;
+    }, 3000);
+    await runtimeMessage({ type: "confirmResult", id: conf2.id, decision: "denied", approved: false });
+    await runtimeMessage({ type: "updateSettings", locale: "en" });
+    sock.deliver({
+      type: "cmd", id: "cf-3",
+      cmd: { taskId: TASK_ID, epoch: 1, op: "confirm", args: { tabId: 7, actionLabel: 'type into "Rich Editor"', consequential: true } },
+    });
+    const conf3 = await waitFor("pending confirmation localized en", async () => (await getState()).pendingConfirmations?.[0] ?? null, 3000);
+    assert.equal(conf3.actionLabel, 'type into "Rich Editor"');
+    await runtimeMessage({ type: "confirmResult", id: conf3.id, decision: "denied", approved: false });
+    console.log("SWV09_OK", which);
+  } else if (which === "overlay_normal") {
     clearEvents();
     sock.deliver({ type: "overlay.action", taskId: TASK_ID, tabId: 7, activityId: "a1", label: "Leyendo página…", kind: "snapshot" });
-    const acting = await waitFor("acting state", async () => (await getState()).tasks[0]?.acting === true && overlayApi.sets.find((e) => e.payload.mode === "acting" && e.payload.actionLabel === "Leyendo página…"), 1000);
+    const acting = await waitFor("acting state", async () => (await getState()).tasks[0]?.acting === true && overlayApi.sets.find((e) => e.payload.mode === "acting" && e.payload.actionLabel === "Reading page…"), 1000);
     assert.ok(acting);
     await flush();
     const doneAt = Date.now();
@@ -402,6 +449,13 @@ if (which === "approval_precred") {
     assert.ok(elapsed >= 2300 && elapsed <= 2650, `settle must be ~2400ms, got ${elapsed}`);
     const state = await getState();
     assert.equal(state.tasks[0]?.acting, false);
+    assert.equal(standby.payload.labels?.done, "✓ Done");
+    assert.equal(standby.payload.labels?.sharedWith, "Shared with {bot}");
+    const sync = await runtimeMessage({ type: "syncLocale", locale: "es-MX" });
+    assert.equal(sync.locale, "es");
+    await waitForSet((e) => e.payload.labels?.done === "✓ Listo" && e.payload.labels?.standby === "En espera", 2000);
+    sock.deliver({ type: "overlay.action", taskId: TASK_ID, tabId: 7, activityId: "a-es", label: "Reading page…", kind: "snapshot" });
+    await waitForSet((e) => e.payload.mode === "acting" && e.payload.actionLabel === "Leyendo página…", 2000);
     console.log("SWV09_OK", which, elapsed);
   } else if (which === "overlay_burst") {
     clearEvents();
@@ -459,7 +513,7 @@ if (which === "approval_precred") {
   } else if (which === "overlay_legacy") {
     clearEvents();
     sock.deliver({ type: "overlay.action", taskId: TASK_ID, tabId: 7, label: "Viejo", kind: "snapshot" });
-    await waitForSet((e) => e.payload.mode === "acting" && e.payload.actionLabel === "Viejo");
+    await waitForSet((e) => e.payload.mode === "acting" && e.payload.actionLabel === "Reading page…");
     const actingNow = (await getState()).tasks[0]?.acting;
     assert.equal(actingNow, true);
     await waitForSet((e) => e.payload.mode === "standby", 1500);
@@ -469,11 +523,11 @@ if (which === "approval_precred") {
     clearEvents();
     sock.deliver({ type: "overlay.action", taskId: TASK_ID, tabId: 7, activityId: "a1", label: "Uno", kind: "snapshot" });
     await waitForSet((e) => e.payload.mode === "acting");
-    await waitFor("showAction recorded", () => overlayApi.actions.some((a) => a.payload.label === "Uno"), 1000);
+    await waitFor("showAction recorded", () => overlayApi.actions.some((a) => a.payload.label === "Reading page…"), 1000);
     const doneAt = Date.now();
     sock.deliver({ type: "overlay.done", taskId: TASK_ID, tabId: 7, activityId: "a1", outcome: "ok" });
     await waitForSet((e) => e.payload.mode === "standby" && e.at >= doneAt, 4000);
-    const actionIdx = overlayApi.actions.findIndex((a) => a.payload.label === "Uno");
+    const actionIdx = overlayApi.actions.findIndex((a) => a.payload.label === "Reading page…");
     const standbyIdx = overlayApi.sets.findIndex((e) => e.payload.mode === "standby" && e.at >= doneAt);
     assert.ok(actionIdx >= 0, "showAction recorded");
     assert.ok(standbyIdx >= 0, "standby recorded");

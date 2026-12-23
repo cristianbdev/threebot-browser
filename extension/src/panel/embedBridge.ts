@@ -40,12 +40,13 @@ export interface ThreebotContext {
   bot: { slug: string; name: string; color: string | null; avatarUrl?: string | null } | null;
   threadId: string | null;
   mcp: EmbedMcpState;
+  locale?: string;
   theme?: EmbedTheme;
 }
 
 export type ThreebotMessage =
   | { v: 1; type: "threebot:ready"; appVersion?: string; protocol?: number }
-  | { v: 1; type: "threebot:context"; bot: ThreebotContext["bot"]; threadId: string | null; mcp: EmbedMcpState; theme?: EmbedTheme }
+  | { v: 1; type: "threebot:context"; bot: ThreebotContext["bot"]; threadId: string | null; mcp: EmbedMcpState; locale?: string; theme?: EmbedTheme }
   | { v: 1; type: "threebot:share-request"; id: string; bot: string; threadId: string | null; tabId: number; expectedOrigin: string; clientMessageId: string }
   | { v: 1; type: "threebot:share-cancel"; taskId: string };
 
@@ -111,9 +112,13 @@ export function parseThreebotMessage(data: unknown): ThreebotMessage | null {
       if (parsedBot === undefined) return null;
       if (!(data.threadId === null || typeof data.threadId === "string")) return null;
       if (typeof data.mcp !== "string" || !MCP_STATES.has(data.mcp)) return null;
+      const locale = typeof data.locale === "string" && data.locale.trim() && data.locale.length <= 16
+        ? data.locale.trim()
+        : undefined;
       const theme = parseEmbedTheme(data.theme);
       return {
         v: 1, type: data.type, bot: parsedBot, threadId: data.threadId, mcp: data.mcp as EmbedMcpState,
+        ...(locale ? { locale } : {}),
         ...(theme ? { theme } : {}),
       };
     }

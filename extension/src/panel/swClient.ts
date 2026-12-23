@@ -74,6 +74,8 @@ export interface SwState {
   welcomeFeatures: string[];
   threebotUrlChanged: boolean;
   threebotUrlSuggestion: string | null;
+  dnrReady: boolean;
+  locale: string;
   embedMode: "unknown" | "present" | "absent";
   setupComplete: boolean;
   threebotPaired: boolean;
@@ -109,6 +111,8 @@ export const INITIAL_STATE: SwState = {
   welcomeFeatures: [],
   threebotUrlChanged: false,
   threebotUrlSuggestion: null,
+  dnrReady: false,
+  locale: "auto",
   embedMode: "unknown",
   setupComplete: false,
   threebotPaired: false,

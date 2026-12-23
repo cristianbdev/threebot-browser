@@ -1,5 +1,6 @@
 // Pure panel logic extracted for unit tests (Threebot Browser v0.9.0, Ada §4.2/§4.3, T-17/T-18).
 import { normalizeBotSlugInput } from "../../../shared/bot-slug.mts";
+import { DEFAULT_LOCALE, t } from "../../../shared/i18n/index.mts";
 
 export const MCP_SECRET_TTL_MS = 600_000;
 export const MCP_REVEAL_MAX_MS = 30_000;
@@ -19,16 +20,16 @@ export interface McpDiagnosis {
   shortReason: string;
 }
 
-export function mcpDiagnosis(context: ContextLike | null, mcpSeenAt: Record<string, number>): McpDiagnosis {
+export function mcpDiagnosis(context: ContextLike | null, mcpSeenAt: Record<string, number>, locale: string = DEFAULT_LOCALE): McpDiagnosis {
   if (context === null) {
-    return { ok: false, tone: "neutral", headline: "Comprobando…", detail: "Comprobando disponibilidad…", shortReason: "" };
+    return { ok: false, tone: "neutral", headline: t(locale, "diag.mcp.checkingHeadline"), detail: t(locale, "diag.mcp.checkingDetail"), shortReason: "" };
   }
   if (context.bot === null) {
     return {
       ok: false,
       tone: "neutral",
-      headline: "Navegador conectado · Elige un asistente",
-      detail: "Abre un asistente para comprobarlo.",
+      headline: t(locale, "diag.mcp.chooseHeadline"),
+      detail: t(locale, "diag.mcp.chooseDetail"),
       shortReason: "",
     };
   }
@@ -40,35 +41,38 @@ export function mcpDiagnosis(context: ContextLike | null, mcpSeenAt: Record<stri
       return {
         ok: true,
         tone: "ready",
-        headline: `${name} puede usar el navegador`,
+        headline: t(locale, "diag.mcp.canUse", { name }),
         detail: seenAt
-          ? `mybrowser registrado para ${name} (último uso ${new Date(seenAt).toLocaleTimeString()}).`
-          : `mybrowser registrado para ${name}. Si no ves las herramientas, empieza un chat nuevo.`,
+          ? t(locale, "diag.mcp.registeredSeen", {
+              name,
+              time: new Date(seenAt).toLocaleTimeString(locale),
+            })
+          : t(locale, "diag.mcp.registeredUnseen", { name }),
         shortReason: "",
       };
     case "disabled":
       return {
         ok: false,
         tone: "warning",
-        headline: `El navegador está desactivado para ${name}`,
-        detail: `mybrowser está desactivado para ${name}. Actívalo en Ajustes → Apps de ${name}.`,
-        shortReason: "herramienta desactivada",
+        headline: t(locale, "diag.mcp.disabledHeadline", { name }),
+        detail: t(locale, "diag.mcp.disabledDetail", { name }),
+        shortReason: t(locale, "diag.mcp.disabledReason"),
       };
     case "missing":
       return {
         ok: false,
         tone: "warning",
-        headline: `${name} aún no tiene el navegador activado`,
-        detail: `mybrowser aún no está configurado para ${name}.`,
-        shortReason: "falta registrar herramienta",
+        headline: t(locale, "diag.mcp.missingHeadline", { name }),
+        detail: t(locale, "diag.mcp.missingDetail", { name }),
+        shortReason: t(locale, "diag.mcp.missingReason"),
       };
     default:
       return {
         ok: false,
         tone: "neutral",
-        headline: `No pudimos comprobar el navegador para ${name}`,
-        detail: `No pudimos comprobar si ${name} tiene mybrowser en esta sesión.`,
-        shortReason: "sin confirmar en esta sesión",
+        headline: t(locale, "diag.mcp.unknownHeadline", { name }),
+        detail: t(locale, "diag.mcp.unknownDetail", { name }),
+        shortReason: t(locale, "diag.mcp.unknownReason"),
       };
   }
 }

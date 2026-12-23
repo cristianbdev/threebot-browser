@@ -33,35 +33,35 @@ test("T-15 setupComplete derives from paired && (threebotPaired || embedMode abs
   assert.equal(isBotAllowed(true, [], [], "tester"), true);
 });
 
-test("T-18 diagnosis: bot null is neutral with no error text; registered without mcpSeenAt is ready; missing is actionable", () => {
+test("T-18 diagnosis: default en, bot null neutral, registered ready, missing actionable; es locale preserves natural texts", () => {
   const noBot = mcpDiagnosis({ bot: null, mcp: "missing" }, {});
   assert.equal(noBot.tone, "neutral");
-  assert.equal(noBot.headline, "Navegador conectado · Elige un asistente");
-  assert.equal(noBot.detail, "Abre un asistente para comprobarlo.");
-  assert.equal(/no puede usarlo/i.test(JSON.stringify(noBot)), false);
+  assert.equal(noBot.headline, "Browser connected · Choose an assistant");
+  assert.equal(noBot.detail, "Open an assistant to check.");
+  assert.equal(/can use it/i.test(JSON.stringify(noBot)), false);
   assert.equal(noBot.ok, false);
 
   const registeredNoSeen = mcpDiagnosis({ bot: { slug: "max", name: "Max" }, mcp: "registered" }, {});
   assert.equal(registeredNoSeen.ok, true);
   assert.equal(registeredNoSeen.tone, "ready");
-  assert.equal(registeredNoSeen.headline, "Max puede usar el navegador");
-  assert.match(registeredNoSeen.detail, /Si no ves las herramientas, empieza un chat nuevo/);
-  assert.equal(/falta sesi[oó]n fresca/i.test(JSON.stringify(registeredNoSeen)), false);
+  assert.equal(registeredNoSeen.headline, "Max can use the browser");
+  assert.match(registeredNoSeen.detail, /If you don't see the tools, start a new chat/);
+  assert.equal(/fresh session/i.test(JSON.stringify(registeredNoSeen)), false);
 
   const registeredSeen = mcpDiagnosis({ bot: { slug: "max", name: "Max" }, mcp: "registered" }, { max: Date.now() });
   assert.equal(registeredSeen.ok, true);
   assert.equal(registeredSeen.tone, "ready");
-  assert.match(registeredSeen.detail, /último uso/);
+  assert.match(registeredSeen.detail, /last used/);
 
   const missing = mcpDiagnosis({ bot: { slug: "max", name: "Max" }, mcp: "missing" }, {});
   assert.equal(missing.ok, false);
   assert.equal(missing.tone, "warning");
-  assert.equal(missing.headline, "Max aún no tiene el navegador activado");
-  assert.equal(missing.detail, "mybrowser aún no está configurado para Max.");
+  assert.equal(missing.headline, "Max doesn't have the browser enabled yet");
+  assert.equal(missing.detail, "mybrowser isn't configured for Max yet.");
 
   const disabled = mcpDiagnosis({ bot: { slug: "max", name: "Max" }, mcp: "disabled" }, {});
   assert.equal(disabled.tone, "warning");
-  assert.match(disabled.detail, /Ajustes → Apps/);
+  assert.match(disabled.detail, /Settings → Apps/);
 
   const unknown = mcpDiagnosis({ bot: { slug: "max", name: "Max" }, mcp: "unknown" }, {});
   assert.equal(unknown.tone, "neutral");
@@ -70,6 +70,18 @@ test("T-18 diagnosis: bot null is neutral with no error text; registered without
   const loading = mcpDiagnosis(null, {});
   assert.equal(loading.tone, "neutral");
   assert.equal(loading.ok, false);
+
+  // Explicit Spanish locale keeps the natural texts from Iris.
+  const esNoBot = mcpDiagnosis({ bot: null, mcp: "missing" }, {}, "es");
+  assert.equal(esNoBot.headline, "Navegador conectado · Elige un asistente");
+  assert.equal(esNoBot.detail, "Abre un asistente para comprobarlo.");
+  const esRegistered = mcpDiagnosis({ bot: { slug: "max", name: "Max" }, mcp: "registered" }, { max: Date.now() }, "es");
+  assert.equal(esRegistered.headline, "Max puede usar el navegador");
+  assert.match(esRegistered.detail, /último uso/);
+  const esMissing = mcpDiagnosis({ bot: { slug: "max", name: "Max" }, mcp: "missing" }, {}, "es");
+  assert.equal(esMissing.headline, "Max aún no tiene el navegador activado");
+  assert.equal(esMissing.detail, "mybrowser aún no está configurado para Max.");
+  assert.match(mcpDiagnosis({ bot: { slug: "max", name: "Max" }, mcp: "disabled" }, {}, "es").detail, /Ajustes → Apps/);
 });
 
 test("T-17 MCP card: hidden only masks, 10min TTL clears only headerValue, registered for same bot clears secret and succeeds", () => {
@@ -131,20 +143,20 @@ test("T-17/T-18 App wiring: only closeMcpCard nulls the card; compact rows, rene
   assert.match(src, /expireMcpSecretIfDue/);
   assert.match(src, /markMcpCardRegistered/);
   assert.match(src, /MCP_REVEAL_MAX_MS/);
-  assert.match(src, /Renovar valor secreto/);
-  assert.match(src, /Cerrar guía/);
+  assert.match(src, /mcp\.renewSecret/);
+  assert.match(src, /mcp\.closeAria/);
   assert.match(src, /"Bearer ••••••••"/);
-  assert.match(src, /role="rowheader">Etiqueta</);
-  assert.match(src, /role="rowheader">Tipo</);
-  assert.match(src, /role="rowheader">Dirección</);
-  assert.match(src, /role="rowheader">Encabezado</);
-  assert.match(src, /role="rowheader">Valor</);
+  assert.match(src, /role="rowheader">\{t\("mcp\.rowLabel"\)\}</);
+  assert.match(src, /role="rowheader">\{t\("mcp\.rowType"\)\}</);
+  assert.match(src, /role="rowheader">\{t\("mcp\.rowUrl"\)\}</);
+  assert.match(src, /role="rowheader">\{t\("mcp\.rowHeader"\)\}</);
+  assert.match(src, /role="rowheader">\{t\("mcp\.rowValue"\)\}</);
   assert.match(src, /fetchMcpConfigFor\(mcpCard\.mode, mcpCard\.slug, mcpCard\.name, gesture\)/);
   assert.match(src, /normalizeManualSlug/);
-  assert.match(src, /Se usará/);
-  assert.match(src, /Ver \/ actualizar datos MCP de/);
-  assert.match(src, /Abre un asistente para comprobarlo/);
-  assert.match(src, /Navegador conectado · Elige un asistente/);
+  assert.match(src, /mcp\.willUse/);
+  assert.match(src, /diag\.viewUpdateMcp/);
+  assert.match(src, /diag\.openAssistantShort/);
+  assert.match(src, /strip\.connectedChooseAssistant/);
   assert.equal(normalizeManualSlug(" Tester ").slug, "tester");
   assert.equal(normalizeManualSlug(" Tester ").changed, true);
   assert.equal(normalizeManualSlug("tester").changed, false);

@@ -364,8 +364,12 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     `--user-data-dir=${profile}`,
     `--load-extension=${EXT_DIST}`, `--disable-extensions-except=${EXT_DIST}`,
     "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
-    "--window-size=1280,800", "about:blank",
-  ], { stdio: ["ignore", "pipe", "pipe"] });
+    "--lang=en-US", "--window-size=1280,800", "about:blank",
+  ], {
+    // Deterministic en-US browser locale regardless of the host LANG (default locale is auto).
+    env: { ...process.env, LANG: "en_US.UTF-8", LC_ALL: "en_US.UTF-8" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
   chrome.stdout.on("data", (d: Buffer) => { chromeOutput += d.toString(); });
   chrome.stderr.on("data", (d: Buffer) => { chromeOutput += d.toString(); });
 
@@ -1208,11 +1212,11 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
   });
 
   // ================================================================ 18. v0.5 panel strip UI states & WCAG 2.2 accessibility
-  await t.test("18. v0.5 panel UI: Spanish states, no duplicate ..., singular/plural stop, human_control & live region", async () => {
+  await t.test("18. v0.5 panel UI: English states, no duplicate ..., singular/plural stop, human_control & live region", async () => {
     // Base panel structure: gear button (no "..."), WCAG status region, zero English jargon.
     const baseUi = await evalPanel(`(() => {
       const strip = document.querySelector(".tb-strip");
-      const gear = document.querySelector('button[aria-label="Ajustes del navegador"]');
+      const gear = document.querySelector('button[aria-label="Browser settings"]');
       const dots = [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "···");
       const live = document.querySelector('[role="status"][aria-live="polite"]');
       return {
@@ -1224,12 +1228,12 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
       };
     })()`);
     assert.equal(baseUi.hasStrip, true);
-    assert.equal(baseUi.hasGear, true, "extension settings must use Ajustes del navegador icon button");
+    assert.equal(baseUi.hasGear, true, "extension settings must use Browser settings icon button");
     assert.equal(baseUi.hasDots, false, "duplicate ··· button must be gone");
     assert.equal(baseUi.hasLive, true, "WCAG 2.2 role=status polite live region must exist");
-    assert.equal(/Stop all|Bridge conectado|\bactive\b/.test(baseUi.text), false, `English/jargon leaked: ${baseUi.text}`);
+    assert.equal(/Detener todo|Tomar control|Navegador conectado/.test(baseUi.text), false, `unexpected Spanish/legacy text: ${baseUi.text}`);
 
-    // Open 1 task: shows "Tomar control" + "Detener tarea" (NOT "Detener todo").
+    // Open 1 task: shows "Take control" + "Stop task" (NOT "Stop all").
     const { task: t1 } = await openOwnTask("/page1.html?ui=1");
     await snapshot(t1);
     const oneTaskUi = await waitFor("panel shows 1 task", async () => {
@@ -1238,14 +1242,14 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
         const buttons = [...(strip?.querySelectorAll("button") || [])].map((b) => b.textContent?.trim());
         return { text: strip?.textContent || "", buttons };
       })()`);
-      return info.buttons.includes("Detener tarea") ? info : null;
+      return info.buttons.includes("Stop task") ? info : null;
     }, 4000);
-    assert.ok(oneTaskUi.buttons.includes("Tomar control"), `expected Tomar control: ${JSON.stringify(oneTaskUi.buttons)}`);
-    assert.ok(oneTaskUi.buttons.includes("Detener tarea"));
-    assert.equal(oneTaskUi.buttons.some((b: string) => /Detener todo/i.test(b)), false, "singular task must not show Detener todo");
-    assert.match(oneTaskUi.text, /1 pestaña/);
+    assert.ok(oneTaskUi.buttons.includes("Take control"), `expected Take control: ${JSON.stringify(oneTaskUi.buttons)}`);
+    assert.ok(oneTaskUi.buttons.includes("Stop task"));
+    assert.equal(oneTaskUi.buttons.some((b: string) => /Stop all/i.test(b)), false, "singular task must not show Stop all");
+    assert.match(oneTaskUi.text, /1 tab/);
 
-    // Take human control -> shows "Tú tienes el control" + "Devolver control".
+    // Take human control -> shows "You have control" + "Hand back control".
     await evalPanel(`chrome.runtime.sendMessage({type:"takeOver", taskId:${JSON.stringify(t1)}})`);
     const humanUi = await waitFor("panel shows human_control", async () => {
       const info = await evalPanel(`(() => {
@@ -1254,11 +1258,11 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
         const liveText = document.querySelector('[role="status"][aria-live="polite"]')?.textContent || "";
         return { text: strip?.textContent || "", buttons, liveText };
       })()`);
-      return info.text.includes("Tú tienes el control") ? info : null;
+      return info.text.includes("You have control") ? info : null;
     }, 4000);
-    assert.ok(humanUi.buttons.includes("Devolver control"));
+    assert.ok(humanUi.buttons.includes("Hand back control"));
 
-    // Open a 2nd task -> mixed states ("2 tareas · 2 pestañas · estados distintos") + "Detener todo (2)".
+    // Open a 2nd task -> mixed states ("2 tasks · 2 tabs · different states") + "Stop all (2)".
     const { task: t2 } = await openOwnTask("/page2.html?ui=2");
     await snapshot(t2);
     const twoTaskUi = await waitFor("panel shows 2 tasks mixed states", async () => {
@@ -1267,11 +1271,11 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
         const buttons = [...(strip?.querySelectorAll("button") || [])].map((b) => b.textContent?.trim());
         return { text: strip?.textContent || "", buttons };
       })()`);
-      return info.text.includes("2 tareas") ? info : null;
+      return info.text.includes("2 tasks") ? info : null;
     }, 4000);
-    assert.match(twoTaskUi.text, /2 tareas · 2 pestañas/);
-    assert.match(twoTaskUi.text, /estados distintos/);
-    assert.ok(twoTaskUi.buttons.some((b: string) => b.includes("Detener todo")));
+    assert.match(twoTaskUi.text, /2 tasks · 2 tabs/);
+    assert.match(twoTaskUi.text, /different states/);
+    assert.ok(twoTaskUi.buttons.some((b: string) => b.includes("Stop all")));
 
     await evalPanel(`chrome.runtime.sendMessage({type:"stopAll"})`);
     await waitFor("all tasks cleared in panel", async () => {
@@ -1523,7 +1527,7 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
   });
 
   // ---------------------------------------------------------------- 23b. v0.9.0 permission modal (Iris §4)
-  await t.test("23b. v0.9.0 permission modal: neutral card, details escapes, initial focus Denegar, inert background, Escape denies, options step without preselection", async () => {
+  await t.test("23b. v0.9.0 permission modal: neutral card, details escapes, initial focus Deny, inert background, Escape denies, options step without preselection", async () => {
     const { task } = await openOwnTask("/page1.html?modal=1");
     t.after(async () => { try { await closeTask(task); } catch { /* ignore */ } });
     const expression = `/* \u202E \u3164 */ 1 + 1`;
@@ -1549,13 +1553,13 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     assert.equal(modal.modal, "true");
     assert.equal(modal.backdrop, true);
     assert.match(modal.summary, /max/i);
-    assert.match(modal.summary, /ejecutar script/);
+    assert.match(modal.summary, /run script/);
     assert.match(modal.summary, /127\.0\.0\.1/);
-    assert.ok(modal.buttons.includes("Denegar"), JSON.stringify(modal.buttons));
-    assert.ok(modal.buttons.includes("Permitir esta vez"));
-    assert.ok(modal.buttons.some((b: string) => b.includes("detalles")), JSON.stringify(modal.buttons));
-    assert.ok(modal.buttons.some((b: string) => b.includes("Más opciones de permiso")), JSON.stringify(modal.buttons));
-    assert.equal(modal.focus, "Denegar", "initial focus must be on Denegar");
+    assert.ok(modal.buttons.includes("Deny"), JSON.stringify(modal.buttons));
+    assert.ok(modal.buttons.includes("Allow this time"));
+    assert.ok(modal.buttons.some((b: string) => b.includes("details")), JSON.stringify(modal.buttons));
+    assert.ok(modal.buttons.some((b: string) => b.includes("More permission options")), JSON.stringify(modal.buttons));
+    assert.equal(modal.focus, "Deny", "initial focus must be on Deny");
     assert.equal(modal.backgroundInert, true, "background must be inert while modal is active");
 
     // ARGUS-50 & ARGUS-51: evaluate script is expanded by default and escapes bidi + Hangul filler.
@@ -1569,18 +1573,18 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     assert.equal(detail.text.includes("\\u3164"), true, `Hangul filler must be escaped: ${detail.text}`);
     assert.equal(detail.expanded, "true");
 
-    // More options -> "Permitir siempre…" step: no scope preselected, confirm disabled.
-    await evalPanel(`([...document.querySelectorAll(".tb-confirm button")].find((b) => b.textContent?.includes("Más opciones de permiso")))?.click()`);
-    await waitFor("more options shown", async () => evalPanel(`document.querySelector(".tb-confirm")?.innerText.includes("Permitir durante esta tarea")`));
+    // More options -> "Always allow…" step: no scope preselected, confirm disabled.
+    await evalPanel(`([...document.querySelectorAll(".tb-confirm button")].find((b) => b.textContent?.includes("More permission options")))?.click()`);
+    await waitFor("more options shown", async () => evalPanel(`document.querySelector(".tb-confirm")?.innerText.includes("Allow for this task")`));
     const optionText = await evalPanel(`document.querySelector(".tb-confirm")?.innerText || ""`);
-    assert.match(optionText, /Hasta que termine esta tarea/);
-    await evalPanel(`([...document.querySelectorAll(".tb-confirm button")].find((b) => b.textContent?.trim() === "Permitir siempre…"))?.click()`);
+    assert.match(optionText, /Until this task ends/);
+    await evalPanel(`([...document.querySelectorAll(".tb-confirm button")].find((b) => b.textContent?.trim() === "Always allow…"))?.click()`);
     const alwaysStep = await waitFor("always scope step", async () => {
       return await evalPanel(`(() => {
         const step = document.querySelector(".tb-confirm .tb-always-step");
         if (!step) return null;
         const radios = [...step.querySelectorAll('input[type="radio"]')];
-        const confirm = [...step.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Confirmar permiso");
+        const confirm = [...step.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Confirm permission");
         return {
           text: step.innerText,
           radios: radios.length,
@@ -1590,21 +1594,21 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
         };
       })()`);
     }, 2000);
-    assert.match(alwaysStep.text, /Permitir siempre a max/);
-    assert.match(alwaysStep.text, /Excepto sitios sensibles/);
+    assert.match(alwaysStep.text, /Always allow max/);
+    assert.match(alwaysStep.text, /Except sensitive sites/);
     assert.equal(alwaysStep.radios, 2);
     assert.equal(alwaysStep.checked, 0, "no scope may be preselected");
-    assert.equal(alwaysStep.confirmDisabled, true, "Confirmar permiso disabled until choosing scope");
-    assert.ok(alwaysStep.labels.some((l: string) => l.startsWith("Solo en http://127.0.0.1:")));
+    assert.equal(alwaysStep.confirmDisabled, true, "Confirm permission disabled until choosing scope");
+    assert.ok(alwaysStep.labels.some((l: string) => l.startsWith("Only on http://127.0.0.1:")));
     await evalPanel(`document.querySelector('.tb-confirm .tb-always-step input[type="radio"]')?.click()`);
     await waitFor("confirm enabled after choosing scope", async () => evalPanel(`!document.querySelector(".tb-confirm .tb-always-step button:last-child")?.disabled`));
-    // Volver keeps the request pending and returns to the summary step.
-    await evalPanel(`([...document.querySelectorAll(".tb-confirm button")].find((b) => b.textContent?.trim() === "Volver"))?.click()`);
+    // Back keeps the request pending and returns to the summary step.
+    await evalPanel(`([...document.querySelectorAll(".tb-confirm button")].find((b) => b.textContent?.trim() === "Back"))?.click()`);
     await waitFor("back to summary step", async () => evalPanel(`Boolean(document.querySelector(".tb-confirm") && !document.querySelector(".tb-always-step"))`));
     // Task-scoped permission grants immediately; evaluation completes.
-    await evalPanel(`([...document.querySelectorAll(".tb-confirm button")].find((b) => b.textContent?.includes("Más opciones de permiso")))?.click()`);
-    await waitFor("more options shown again", async () => evalPanel(`document.querySelector(".tb-confirm")?.innerText.includes("Permitir durante esta tarea")`));
-    await evalPanel(`([...document.querySelectorAll(".tb-confirm button")].find((b) => b.textContent?.trim() === "Permitir durante esta tarea"))?.click()`);
+    await evalPanel(`([...document.querySelectorAll(".tb-confirm button")].find((b) => b.textContent?.includes("More permission options")))?.click()`);
+    await waitFor("more options shown again", async () => evalPanel(`document.querySelector(".tb-confirm")?.innerText.includes("Allow for this task")`));
+    await evalPanel(`([...document.querySelectorAll(".tb-confirm button")].find((b) => b.textContent?.trim() === "Allow for this task"))?.click()`);
     const evalRes = okPayload(await firstEval, "task-scoped evaluate");
     assert.equal(evalRes.value, 2);
     await waitFor("modal closed after response", async () => evalPanel(`!document.querySelector(".tb-confirm")`));
@@ -1624,7 +1628,7 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
   });
 
   // ---------------------------------------------------------------- T-26: v0.9.0 overlay CSS + settle in real Chromium
-  await t.test("T-26 Chromium E2E overlay: hidden REC/done computed display none and pill returns to Compartida con in < 1 s after snapshot", async () => {
+  await t.test("T-26 Chromium E2E overlay: hidden REC/done computed display none and pill returns to Shared with in < 1 s after snapshot", async () => {
     const sharedTabId = await evalPanel(`(async () => {
       const tab = await chrome.tabs.create({ url: ${JSON.stringify(`${fixture.origin}/forms.html?overlay26=1`)}, active: true });
       for (let i = 0; i < 60; i++) {
@@ -1697,7 +1701,7 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
       await snapshot(sharedTaskId);
       const idle = await waitFor("overlay standby pill", async () => {
         const info = await inspectOverlay();
-        return info && /Compartida con/i.test(info.text) ? info : null;
+        return info && /Shared with/i.test(info.text) ? info : null;
       }, 5000, 50);
       assert.equal(idle.rec?.hidden, true, ".tb-rec must be hidden at rest");
       assert.equal(idle.rec?.display, "none", "author display:inline-flex must not override [hidden]");
@@ -1710,9 +1714,9 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
       const snapPayload = okPayload(snap, "T-26 snapshot");
       assert.match(snapPayload.ariaTree, /Forms/);
       const returnedAt = Date.now();
-      const back = await waitFor("overlay back to Compartida con", async () => {
+      const back = await waitFor("overlay back to Shared with", async () => {
         const info = await inspectOverlay();
-        return info && /Compartida con/i.test(info.text) ? info : null;
+        return info && /Shared with/i.test(info.text) ? info : null;
       }, 3500, 50);
       const elapsed = Date.now() - returnedAt;
       assert.ok(elapsed < 3500, `overlay returned to standby in ${elapsed}ms`);
@@ -1840,7 +1844,7 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
 
     // Return to the single code-first onboarding via the connected-no-embed "Conectar otro servidor" link if needed.
     await evalPanel(`(() => {
-      const b = [...document.querySelectorAll(".tb-root button")].find((x) => x.textContent?.trim() === "Conectar otro servidor");
+      const b = [...document.querySelectorAll(".tb-root button")].find((x) => x.textContent?.trim() === "Connect another server");
       if (b) { b.click(); return true; }
       return false;
     })()`);
@@ -1856,34 +1860,34 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
           dots: [...document.querySelectorAll("button")].some((b) => b.textContent?.trim() === "···"),
         };
       })()`);
-      return info.text.includes("Conecta tu navegador") && info.onboarding ? info : null;
+      return info.text.includes("Connect your browser") && info.onboarding ? info : null;
     }, 10_000);
     assert.equal(welcome.oldWizard, false, "old multi-step wizard views must be gone");
     assert.equal(welcome.codeInput, true, "single code field must be present");
     assert.equal(welcome.dots, false);
-    assert.match(welcome.text, /Código de conexión/);
-    assert.match(welcome.text, /¿Dónde obtengo el código\?/);
-    assert.match(welcome.text, /Configuración manual \(avanzado\)/);
-    assert.equal(/Autoriza este navegador arriba/.test(welcome.text), false, "bottom repetition hidden during onboarding");
+    assert.match(welcome.text, /Connection code/);
+    assert.match(welcome.text, /Where do I get the code\?/);
+    assert.match(welcome.text, /Manual setup \(advanced\)/);
+    assert.equal(/Authorize this browser above/.test(welcome.text), false, "bottom repetition hidden during onboarding");
 
     // Help disclosure has the exact npm run pair command and copy button.
-    await evalPanel(`([...document.querySelectorAll(".tb-onboarding button")].find((b) => b.textContent?.trim() === "¿Dónde obtengo el código?"))?.click()`);
+    await evalPanel(`([...document.querySelectorAll(".tb-onboarding button")].find((b) => b.textContent?.trim() === "Where do I get the code?"))?.click()`);
     const help = await waitFor("help with npm run pair", async () => {
       const info = await evalPanel(`(() => {
         const el = document.querySelector("#tb-no-code");
         return el ? { text: el.innerText, cmd: el.querySelector(".tb-command")?.textContent } : null;
       })()`);
-      return info && info.text.includes("En la carpeta de Threebot Browser") ? info : null;
+      return info && info.text.includes("In the Threebot Browser folder") ? info : null;
     }, 3000);
     assert.equal(help.cmd, "npm run pair");
     assert.match(help.text, /tbsetup1/);
 
     // Manual advanced is the only place with the WSS field, collapsed by default.
     const wssBefore = await evalPanel(`Boolean(document.querySelector('input[placeholder="wss://tuservidor.ts.net:10007/ws"]'))`);
-    assert.equal(wssBefore, false, "WSS field hidden until Configuración manual (avanzado) is opened");
-    await evalPanel(`([...document.querySelectorAll(".tb-onboarding button")].find((b) => b.textContent?.trim() === "Configuración manual (avanzado)"))?.click()`);
+    assert.equal(wssBefore, false, "WSS field hidden until Manual setup (advanced) is opened");
+    await evalPanel(`([...document.querySelectorAll(".tb-onboarding button")].find((b) => b.textContent?.trim() === "Manual setup (advanced)"))?.click()`);
     await waitFor("manual advanced WSS field", async () => evalPanel(`Boolean(document.querySelector('input[placeholder="wss://tuservidor.ts.net:10007/ws"]'))`), 2000);
-    await evalPanel(`([...document.querySelectorAll(".tb-onboarding button")].find((b) => b.textContent?.trim() === "Configuración manual (avanzado)"))?.click()`);
+    await evalPanel(`([...document.querySelectorAll(".tb-onboarding button")].find((b) => b.textContent?.trim() === "Manual setup (advanced)"))?.click()`);
 
     // Paste tbsetup1: confirmation preview shows Threebot + bridge hosts.
     await evalPanel(`(() => {
@@ -1901,13 +1905,13 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
       return info && info.text.includes(`127.0.0.1:${v08WsPort}`) ? info : null;
     }, 5000);
     assert.match(preview.text, /Threebot:/);
-    assert.match(preview.text, /Puente:/);
+    assert.match(preview.text, /Bridge:/);
     assert.ok(preview.text.includes(`127.0.0.1:${mockPort}`), preview.text);
     assert.ok(preview.text.includes(`127.0.0.1:${v08WsPort}`), preview.text);
-    assert.equal(/Aviso: estos hosts/.test(preview.text), false, "same loopback host is familiar");
+    assert.equal(/Warning: these hosts/.test(preview.text), false, "same loopback host is familiar");
 
-    // Conectar: loopback skips host permission, connects the bridge FIRST, then auto-opens Embed v3 approval.
-    await evalPanelGesture(`([...document.querySelectorAll(".tb-onboarding button")].find((b) => b.textContent?.trim() === "Conectar"))?.click()`);
+    // Connect: loopback skips host permission, connects the bridge FIRST, then auto-opens Embed v3 approval.
+    await evalPanelGesture(`([...document.querySelectorAll(".tb-onboarding button")].find((b) => b.textContent?.trim() === "Connect"))?.click()`);
     await waitFor("v09 bridge paired", () => v08Devices.listDevices().filter((d) => !d.revokedAt).length === 1, 8000);
     await waitFor("approval tab opened automatically", async () => {
       const targets = await cdp!.targets();
@@ -1930,11 +1934,11 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
         const buttons = [...(el?.querySelectorAll("button") || [])].map((b) => b.textContent?.trim());
         return { text: el?.textContent || "", buttons, hasOnboarding: Boolean(document.querySelector(".tb-onboarding")), hasIframe: Boolean(document.querySelector("iframe.tb-frame")) };
       })()`);
-      return info.buttons.includes("Activar en Tester") ? info : null;
+      return info.buttons.includes("Enable in Tester") ? info : null;
     }, 15000);
     assert.equal(strip.hasOnboarding, false);
     assert.equal(strip.hasIframe, true);
-    assert.match(strip.text, /Tester aún no tiene el navegador activado/);
+    assert.match(strip.text, /Tester doesn't have the browser enabled yet/);
     const storedNoSecret = await evalPanel(`Promise.all([chrome.storage.local.get(null), chrome.storage.session.get(null)]).then(([l, s]) => JSON.stringify({ l, s }))`);
     assert.equal(String(storedNoSecret).includes("tbb1."), false);
     console.log("CASE 24 PASS v0.9.0 single onboarding + bridge-first pair + automatic Embed v3 approval + MCP strip");
@@ -1956,7 +1960,7 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
       return true;
     })()`);
 
-    await evalPanelGesture(`([...document.querySelectorAll(".tb-strip button")].find((b) => b.textContent?.trim() === "Activar en Tester"))?.click()`);
+    await evalPanelGesture(`([...document.querySelectorAll(".tb-strip button")].find((b) => b.textContent?.trim() === "Enable in Tester"))?.click()`);
     const cardReady = await waitFor("compact MCP card with data", async () => {
       return await evalPanel(`(() => {
         const card = document.querySelector("#tb-mcp-guide");
@@ -1972,18 +1976,18 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
         };
       })()`);
     }, 10000);
-    assert.equal(cardReady.title, "Configurar navegador para Tester");
-    assert.deepEqual(cardReady.rowLabels, ["Etiqueta", "Tipo", "Dirección", "Encabezado", "Valor"]);
+    assert.equal(cardReady.title, "Set up browser for Tester");
+    assert.deepEqual(cardReady.rowLabels, ["Label", "Type", "Address", "Header", "Value"]);
     assert.match(cardReady.text, /mybrowser/);
     assert.match(cardReady.text, /Authorization/);
     assert.match(cardReady.text, /http:\/\/127\.0\.0\.1:3792\/mcp/);
     assert.match(cardReady.text, /Bearer ••••••••/);
-    for (const name of ["Copiar etiqueta", "Copiar tipo", "Copiar URL", "Copiar nombre del encabezado", "Mostrar valor", "Copiar valor secreto", "Cerrar guía", "Ya lo agregué, comprobar"]) {
+    for (const name of ["Copy label", "Copy type", "Copy URL", "Copy header name", "Show value", "Copy secret value", "Close guide", "I added it, check"]) {
       assert.ok(cardReady.ariaLabels.includes(name), `missing button aria-label ${name}: ${JSON.stringify(cardReady.ariaLabels)}`);
     }
     assert.equal(cardReady.text.includes("tbb1."), false, "masked secret must not appear in visible text");
     const panelHtml = await evalPanel(`document.documentElement.outerHTML`);
-    assert.equal(String(panelHtml).includes("tbb1."), false, "secret must not be in DOM/text/accessible names before Mostrar");
+    assert.equal(String(panelHtml).includes("tbb1."), false, "secret must not be in DOM/text/accessible names before Show");
     const audit = fs.readFileSync(v08AuditPath, "utf8");
     assert.equal((audit.match(/"event":"bots\.token_disclosed"/g) || []).length, 1);
     assert.equal(audit.includes("tbb1."), false, "audit must not contain tbb1.");
@@ -1996,24 +2000,24 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     assert.ok(compactHeight > 0 && compactHeight <= 300, `compact MCP guide height must be <=300px, got ${compactHeight}px`);
 
     // Copy URL and copy secret independently; copied secret works while masked.
-    await evalPanel(`(() => { window.__copied = null; document.querySelector('#tb-mcp-guide button[aria-label="Copiar URL"]')?.click(); return true; })()`);
+    await evalPanel(`(() => { window.__copied = null; document.querySelector('#tb-mcp-guide button[aria-label="Copy URL"]')?.click(); return true; })()`);
     await waitFor("URL copied", async () => (await evalPanel(`window.__copied`)) === "http://127.0.0.1:3792/mcp");
-    assert.equal(await evalPanel(`Boolean(document.querySelector('#tb-mcp-guide button[aria-label="Copiar URL"]')?.textContent?.includes("Copiado"))`), true);
-    await evalPanel(`(() => { window.__copied = null; document.querySelector('#tb-mcp-guide button[aria-label="Copiar valor secreto"]')?.click(); return true; })()`);
+    assert.equal(await evalPanel(`Boolean(document.querySelector('#tb-mcp-guide button[aria-label="Copy URL"]')?.textContent?.includes("Copied"))`), true);
+    await evalPanel(`(() => { window.__copied = null; document.querySelector('#tb-mcp-guide button[aria-label="Copy secret value"]')?.click(); return true; })()`);
     const copiedSecret = await waitFor("secret copied", async () => {
       const v = await evalPanel("window.__copied");
       return typeof v === "string" && v.startsWith("Bearer tbb1.tester.") ? v : null;
     });
     assert.match(copiedSecret, /^Bearer tbb1\.tester\.[0-9a-f]{64}$/);
     assert.equal(String(await evalPanel(`document.querySelector("#tb-mcp-guide")?.innerText || ""`)).includes("tbb1."), false);
-    await evalPanel(`document.querySelector('#tb-mcp-guide button[aria-label="Mostrar valor"]')?.click()`);
+    await evalPanel(`document.querySelector('#tb-mcp-guide button[aria-label="Show value"]')?.click()`);
     await waitFor("secret revealed", async () => String(await evalPanel(`document.querySelector("#tb-mcp-guide")?.innerText || ""`)).includes("tbb1.tester."));
-    await evalPanel(`document.querySelector('#tb-mcp-guide button[aria-label="Ocultar valor"]')?.click()`);
+    await evalPanel(`document.querySelector('#tb-mcp-guide button[aria-label="Hide value"]')?.click()`);
     await waitFor("secret hidden again", async () => !String(await evalPanel(`document.querySelector("#tb-mcp-guide")?.innerText || ""`)).includes("tbb1."));
 
-    // "Comprobar" distinguishes missing (context mcp missing) from unknown.
-    await evalPanel(`document.querySelector('#tb-mcp-guide button[aria-label="Ya lo agregué, comprobar"]')?.click()`);
-    await waitFor("check result missing", async () => String(await evalPanel(`document.querySelector("#tb-mcp-guide")?.innerText || ""`)).includes("Aún no encontramos la configuración. Comprueba los campos y que guardaste los cambios."));
+    // "Check" distinguishes missing (context mcp missing) from unknown.
+    await evalPanel(`document.querySelector('#tb-mcp-guide button[aria-label="I added it, check"]')?.click()`);
+    await waitFor("check result missing", async () => String(await evalPanel(`document.querySelector("#tb-mcp-guide")?.innerText || ""`)).includes("We haven't found the configuration yet. Check the fields and make sure you saved your changes."));
 
     // No persistence in storage.local, storage.session, getState/recentEvents, logs or DOM.
     const noSecrets = await evalPanel(`(async () => {
@@ -2024,8 +2028,8 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     assert.equal(noSecrets.hasTbb1, false, "tbb1. must not be persisted or in public state/DOM");
     assert.equal(noSecrets.hasHeaderValue, false, "headerValue must never appear in public state");
 
-    // Cerrar guía clears React state; storage still clean; hostile iframe still cannot trigger.
-    await evalPanelGesture(`document.querySelector('#tb-mcp-guide button[aria-label="Cerrar guía"]')?.click()`);
+    // Close guide clears React state; storage still clean; hostile iframe still cannot trigger.
+    await evalPanelGesture(`document.querySelector('#tb-mcp-guide button[aria-label="Close guide"]')?.click()`);
     await waitFor("guide closed", async () => (await evalPanel(`Boolean(document.querySelector("#tb-mcp-guide"))`)) === false);
     const afterClose = await evalPanel(`Promise.all([chrome.storage.local.get(null), chrome.storage.session.get(null)]).then(([l, s]) => JSON.stringify({ l, s }))`);
     assert.equal(String(afterClose).includes("tbb1."), false);
@@ -2033,9 +2037,9 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     assert.equal(auditCount(), 1, "iframe postMessages must never trigger bot.mcpConfig");
 
     // Reopen + reveal; visibilitychange: hidden must keep the card mounted and mask only the value (T-17).
-    await evalPanelGesture(`([...document.querySelectorAll(".tb-strip button")].find((b) => b.textContent?.trim() === "Activar en Tester"))?.click()`);
+    await evalPanelGesture(`([...document.querySelectorAll(".tb-strip button")].find((b) => b.textContent?.trim() === "Enable in Tester"))?.click()`);
     await waitFor("card reopened", async () => String(await evalPanel(`document.querySelector("#tb-mcp-guide")?.innerText || ""`)).includes("Bearer ••••••••"));
-    await evalPanel(`document.querySelector('#tb-mcp-guide button[aria-label="Mostrar valor"]')?.click()`);
+    await evalPanel(`document.querySelector('#tb-mcp-guide button[aria-label="Show value"]')?.click()`);
     await waitFor("revealed again", async () => String(await evalPanel(`document.querySelector("#tb-mcp-guide")?.innerText || ""`)).includes("tbb1.tester."));
     await evalPanel(`(() => {
       Object.defineProperty(document, "visibilityState", { get: () => "hidden", configurable: true });
@@ -2054,7 +2058,7 @@ test("B1 e2e: real Chromium headless hands over the bounded CDP relay", { timeou
     assert.match(hiddenInfo.text, /mybrowser/);
     assert.match(hiddenInfo.text, /Authorization/);
     // Header value is still retained (masked): copying works without revealing in DOM.
-    await evalPanel(`(() => { window.__copied = null; document.querySelector('#tb-mcp-guide button[aria-label="Copiar valor secreto"]')?.click(); return true; })()`);
+    await evalPanel(`(() => { window.__copied = null; document.querySelector('#tb-mcp-guide button[aria-label="Copy secret value"]')?.click(); return true; })()`);
     const copiedAfterHidden = await waitFor("secret still copyable after hidden", async () => {
       const v = await evalPanel("window.__copied");
       return typeof v === "string" && v.startsWith("Bearer tbb1.tester.") ? v : null;

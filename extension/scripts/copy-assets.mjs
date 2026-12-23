@@ -8,9 +8,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { writeSwI18n } from "./generate-sw-i18n.mjs";
 
 const extRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const dist = path.join(extRoot, "dist");
+
+// Regenerate extension/src/sw/i18n.js from shared/i18n/*.json (zero manual duplication)
+// before Vite builds the panel and assets are copied into dist/.
+writeSwI18n();
 
 const manifest = JSON.parse(fs.readFileSync(path.join(extRoot, "manifest.json"), "utf8"));
 const spikeThreebot = process.env.TB_SPIKE_THREEBOT_ORIGIN;
@@ -47,4 +52,4 @@ if (fs.existsSync(overlaySrc)) {
 }
 
 fs.cpSync(path.join(extRoot, "icons"), path.join(dist, "icons"), { recursive: true });
-console.log("Copied manifest.json, src/sw/*.js, src/overlay/*.js and icons/ into dist/");
+console.log("Copied manifest.json, src/sw/*.js (incl. generated i18n.js), src/overlay/*.js and icons/ into dist/");

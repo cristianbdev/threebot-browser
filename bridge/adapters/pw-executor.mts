@@ -859,7 +859,7 @@ export class PwExecutor implements BrowserHands {
       return { ok: true, payload };
     }
 
-    return this.withActivity(gated, tabId, { label: "Leyendo página…", kind: "snapshot" }, async () => {
+    return this.withActivity(gated, tabId, { label: "Reading page…", kind: "snapshot" }, async () => {
       let fullTree: string;
       try {
         fullTree = await page.ariaSnapshot({ mode: "ai", timeout: this.opts.snapshotTimeoutMs ?? DEFAULT_SNAPSHOT_TIMEOUT_MS });
@@ -964,15 +964,15 @@ export class PwExecutor implements BrowserHands {
     const { page, tabId } = await this.pageForTab(state, task, typeof args.tab === "number" ? args.tab : undefined);
     const timeoutMs = clampTimeout(args.timeoutMs, this.opts.actionTimeoutMs ?? DEFAULT_ACTION_TIMEOUT_MS);
     const urlNow = () => stripUrlForSummary(page.url());
-    const startLabel = action === "navigate" ? "Navegando…"
-      : action === "scroll" ? "Desplazando…"
-      : action === "type" ? "Escribiendo…"
-      : action === "select" ? "Seleccionando…"
-      : action === "hover" ? "Señalando…"
-      : action === "click" ? "Haciendo clic…"
-      : action === "press" ? "Pulsando tecla…"
-      : action === "dialog" ? "Resolviendo diálogo…"
-      : "Actuando…";
+    const startLabel = action === "navigate" ? "Navigating…"
+      : action === "scroll" ? "Scrolling…"
+      : action === "type" ? "Typing…"
+      : action === "select" ? "Selecting…"
+      : action === "hover" ? "Hovering…"
+      : action === "click" ? "Clicking…"
+      : action === "press" ? "Pressing key…"
+      : action === "dialog" ? "Handling dialog…"
+      : "Acting…";
 
     return this.withActivity(gated, tabId, { label: startLabel, kind: action || "act" }, async (update) => {
       try {
@@ -985,7 +985,7 @@ export class PwExecutor implements BrowserHands {
         if (accept && (pending.type === "confirm" || pending.type === "prompt" || pending.type === "beforeunload")) {
           const snippet = pending.message.replace(/\s+/g, " ").trim().slice(0, 80);
           await this.confirmViaExtension(gated, tabId, {
-            actionLabel: `aceptar el diálogo «${snippet || pending.type}»`,
+            actionLabel: `accept the dialog "${snippet || pending.type}"`,
             accessibleName: snippet,
             consequential: args.consequential === true,
           });
@@ -1025,7 +1025,7 @@ export class PwExecutor implements BrowserHands {
           throw new HandsError(nav.code === "shared_tab_origin_locked" ? "origin_locked" : nav.code, nav.message);
         }
         await this.confirmViaExtension(gated, tabId, {
-          actionLabel: `navegar a ${hostOf(url) || "otra página"}`,
+          actionLabel: `navigate to ${hostOf(url) || "another page"}`,
           targetUrl: url,
           consequential: args.consequential === true,
         });
@@ -1078,7 +1078,7 @@ export class PwExecutor implements BrowserHands {
         }
         const accessibleName = latest?.refs.get(ref)?.name ?? (await this.accessibleNameFor(state, tabId, ref, loc));
         await this.confirmViaExtension(gated, tabId, {
-          actionLabel: `escribir en «${accessibleName || "un campo"}»`,
+          actionLabel: `type into "${accessibleName || "a field"}"`,
           accessibleName,
           consequential: args.consequential === true,
         });
@@ -1087,7 +1087,7 @@ export class PwExecutor implements BrowserHands {
         const inputType = String(attrs.type ?? "").toLowerCase();
         const visibleTypeEligible = text.length > 0 && text.length <= 120
           && (inputType === "" || inputType === "text" || inputType === "search" || inputType === "email" || inputType === "url" || inputType === "tel");
-        await this.revealTarget(update, loc, "Escribiendo…", "type");
+        await this.revealTarget(update, loc, "Typing…", "type");
         let raced;
         try {
           const doType = async () => {
@@ -1120,11 +1120,11 @@ export class PwExecutor implements BrowserHands {
         const values = typeof rawValue === "string" ? rawValue : Array.isArray(rawValue) ? rawValue.map(String) : [];
         const accessibleName = latest?.refs.get(ref)?.name ?? (await this.accessibleNameFor(state, tabId, ref, loc));
         await this.confirmViaExtension(gated, tabId, {
-          actionLabel: `seleccionar en «${accessibleName || "un campo"}»`,
+          actionLabel: `select in "${accessibleName || "a field"}"`,
           accessibleName,
           consequential: args.consequential === true,
         });
-        await this.revealTarget(update, loc, "Seleccionando…", "select");
+        await this.revealTarget(update, loc, "Selecting…", "select");
         let raced;
         try {
           raced = await this.runWithDialogRace(state, page, loc.selectOption(values, { timeout: timeoutMs }));
@@ -1141,11 +1141,11 @@ export class PwExecutor implements BrowserHands {
       if (action === "hover") {
         const accessibleName = latest?.refs.get(ref)?.name ?? (await this.accessibleNameFor(state, tabId, ref, loc));
         await this.confirmViaExtension(gated, tabId, {
-          actionLabel: `pasar el cursor por «${accessibleName || "un elemento"}»`,
+          actionLabel: `hover over "${accessibleName || "an element"}"`,
           accessibleName,
           consequential: args.consequential === true,
         });
-        await this.revealTarget(update, loc, "Señalando…", "hover");
+        await this.revealTarget(update, loc, "Hovering…", "hover");
         try {
           await loc.hover({ timeout: timeoutMs });
         } catch (err) {
@@ -1188,12 +1188,12 @@ export class PwExecutor implements BrowserHands {
         let raced;
         if (action === "click") {
           await this.confirmViaExtension(gated, tabId, {
-            actionLabel: `hacer clic en «${accessibleName || "un elemento"}»`,
+            actionLabel: `click on "${accessibleName || "an element"}"`,
             accessibleName,
             isFileInput,
             consequential: args.consequential === true,
           });
-          await this.revealTarget(update, loc, "Haciendo clic…", "click");
+          await this.revealTarget(update, loc, "Clicking…", "click");
           try {
             raced = await this.runWithDialogRace(state, page, loc.click({ timeout: timeoutMs }));
           } catch (err) {
@@ -1203,7 +1203,7 @@ export class PwExecutor implements BrowserHands {
           // ARGUS-06 / Ada §3.5c: Enter on a page/form with sensitive inputs is consequential.
           const formHasSensitive = Boolean(latest?.hasSensitive) || targetIsSensitive;
           await this.confirmViaExtension(gated, tabId, {
-            actionLabel: `pulsar ${key} en «${accessibleName || "un elemento"}»`,
+            actionLabel: `press ${key} in "${accessibleName || "an element"}"`,
             accessibleName,
             consequential: args.consequential === true || (Boolean(keyInfo?.isEnter) && formHasSensitive),
           });
@@ -1627,13 +1627,13 @@ export class PwExecutor implements BrowserHands {
     // ARGUS-24/26: EVERY evaluate requires confirmation unless user explicitly saved a grant
     // (task/origin/all) in the extension; sensitive domains NEVER skip confirmation.
     await this.confirmViaExtension(gated, tabId, {
-      actionLabel: `ejecutar script (${world === "main" ? "mundo principal" : "mundo aislado"}, ${exprBytes} B, sha256:${scriptSha256.slice(0, 10)})`,
+      actionLabel: `run script (${world === "main" ? "main world" : "isolated world"}, ${exprBytes} B, sha256:${scriptSha256.slice(0, 10)})`,
       accessibleName: `evaluate ${world}`,
       detail: expression,
       grantAction: "evaluate",
       consequential: true,
     });
-    return this.withActivity(gated, tabId, { label: "Ejecutando código…", kind: "evaluate" }, async () => {
+    return this.withActivity(gated, tabId, { label: "Running code…", kind: "evaluate" }, async () => {
       let rawResult: unknown;
       try {
         // ARGUS-27: route BOTH isolated and main worlds through CDP Runtime.evaluate with native V8 `timeout`.
@@ -1725,7 +1725,7 @@ export class PwExecutor implements BrowserHands {
 
     // 2. User confirmation (honors explicit saved grants on non-sensitive domains; NEVER skips sensitive domains).
     await this.confirmViaExtension(gated, tabId, {
-      actionLabel: `subir ${staged.length === 1 ? "el archivo" : `${staged.length} archivos`}: ${summaryFiles}`,
+      actionLabel: `upload ${staged.length === 1 ? "the file" : `${staged.length} files`}: ${summaryFiles}`,
       accessibleName: staged[0]!.name,
       isFileInput: true,
       grantAction: "upload",
@@ -1734,8 +1734,8 @@ export class PwExecutor implements BrowserHands {
     const pwPayloads = staged.map((f) => ({ name: f.name, mimeType: f.mimeType, buffer: f.buffer }));
     const dropPayloads = staged.map((f) => ({ name: f.name, mimeType: f.mimeType, base64: f.buffer.toString("base64") }));
 
-    return this.withActivity(gated, tabId, { label: "Subiendo archivo…", kind: "upload" }, async (update) => {
-      await this.revealTarget(update, loc, "Subiendo archivo…", "upload");
+    return this.withActivity(gated, tabId, { label: "Uploading file…", kind: "upload" }, async (update) => {
+      await this.revealTarget(update, loc, "Uploading file…", "upload");
 
       let delivery: "direct" | "associated_input" | "chooser" | "drop";
       let verifiedCount = staged.length;

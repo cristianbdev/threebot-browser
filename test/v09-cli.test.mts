@@ -20,7 +20,11 @@ test("S10 package.json exposes npm run pair/doctor/bridge/bot-token and version 
   const panel = fs.readFileSync(path.join(ROOT, "extension/src/panel/App.tsx"), "utf8");
   assert.equal(/node bridge\/cli\.mts/.test(panel), false, "panel must not use bare node bridge/cli.mts commands");
   assert.match(panel, /npm run pair/);
-  assert.match(panel, /npm run bot-token -- /);
+  assert.match(panel, /strip\.updateBridgeHint/);
+  const enCatalog = JSON.parse(fs.readFileSync(path.join(ROOT, "shared/i18n/en.json"), "utf8"));
+  const esCatalog = JSON.parse(fs.readFileSync(path.join(ROOT, "shared/i18n/es.json"), "utf8"));
+  assert.match(enCatalog["strip.updateBridgeHint"], /npm run bot-token -- /);
+  assert.match(esCatalog["strip.updateBridgeHint"], /npm run bot-token -- /);
   assert.equal(/node bridge\/main\.mts/.test(panel), false);
 });
 

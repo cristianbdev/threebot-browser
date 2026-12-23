@@ -7,7 +7,7 @@
     "node": ">=22.18.0"
   },
   "scripts": {
-    "test": "node --test test/argus-bridge.test.mts test/bridge.test.mts test/devtools-upload.test.mts test/e2e-vertical-slice.test.mts test/embed-bridge.test.mts test/extension-policy.test.mts test/protocol.test.mts test/sw-regressions.test.mts test/v07-ux-grants.test.mts test/v08-setup-mcp.test.mts test/v09-slug.test.mts test/v09-overlay.test.mts test/v09-sw.test.mts test/v09-panel.test.mts test/v09-cli.test.mts bridge/core/*.test.mts",
+    "test": "node --test test/argus-bridge.test.mts test/bridge.test.mts test/devtools-upload.test.mts test/e2e-vertical-slice.test.mts test/embed-bridge.test.mts test/extension-policy.test.mts test/i18n.test.mts test/protocol.test.mts test/sw-regressions.test.mts test/v07-ux-grants.test.mts test/v08-setup-mcp.test.mts test/v09-slug.test.mts test/v09-overlay.test.mts test/v09-sw.test.mts test/v09-panel.test.mts test/v09-cli.test.mts bridge/core/*.test.mts",
     "test:e2e": "node --test test/e2e-chromium-hands.test.mts",
     "test:all": "npm test && npm run test:e2e",
     "pair": "node bridge/cli.mts pair",

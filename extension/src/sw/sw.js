@@ -26,6 +26,7 @@ import {
 } from "./policy.js";
 import { isBotSlug, normalizeBotSlugInput } from "./bot-slug.js";
 import { normalizeThreebotUrl } from "./setup-code.js";
+import { DEFAULT_LOCALE, SUPPORTED_LOCALES, matchLocale, resolveLocale, t } from "./i18n.js";
 
 const DEFAULT_BRIDGE_WSS = "ws://127.0.0.1:3791/ws";
 const DEFAULT_THREEBOT_URL = "http://127.0.0.1:3780/";
@@ -76,6 +77,8 @@ let config = {
   // Persisted per-action grants for evaluate/upload (never bypass sensitive domains).
   savedGrants: [],
   theme: "auto",
+  // i18n preference: "auto" (Embed context.locale or browser language) or a supported locale.
+  locale: "auto",
   // Embed v3 device credential (Threebot approval). Held only here + storage.local;
   // never exposed to the panel or page JS — DNR injects it from the SW.
   threebotCredential: null,
@@ -97,6 +100,48 @@ const botMetaCache = new Map();
 const overlayContexts = new Map();
 let overlaySourceCache = null;
 let hostPermMissing = false;
+let lastDnrReady = false;
+// Resolved locale synced from the panel (Embed context.locale or navigator.language).
+let syncedLocale = null;
+
+function activeLocale() {
+  return resolveLocale({
+    preference: config.locale,
+    embedLocale: syncedLocale,
+    browserLocale: typeof navigator !== "undefined" ? navigator.language : DEFAULT_LOCALE,
+  });
+}
+
+// Translates the bridge's default English confirmation action labels into the active
+// locale; unknown/custom labels from callers are preserved verbatim.
+function localizeConfirmationActionLabel(raw, locale = activeLocale()) {
+  const text = typeof raw === "string" ? raw.trim() : "";
+  if (!text || text === "perform an action") return t(locale, "sw.confirm.defaultAction");
+  let match = /^accept the dialog "(.*)"$/s.exec(text);
+  if (match) return t(locale, "sw.confirm.action.acceptDialog", { name: match[1] });
+  match = /^navigate to (.+)$/s.exec(text);
+  if (match) return t(locale, "sw.confirm.action.navigate", { target: match[1] });
+  match = /^type into "(.*)"$/s.exec(text);
+  if (match) return t(locale, "sw.confirm.action.type", { name: match[1] });
+  match = /^select in "(.*)"$/s.exec(text);
+  if (match) return t(locale, "sw.confirm.action.select", { name: match[1] });
+  match = /^hover over "(.*)"$/s.exec(text);
+  if (match) return t(locale, "sw.confirm.action.hover", { name: match[1] });
+  match = /^click on "(.*)"$/s.exec(text);
+  if (match) return t(locale, "sw.confirm.action.click", { name: match[1] });
+  match = /^press (.*?) in "(.*)"$/s.exec(text);
+  if (match) return t(locale, "sw.confirm.action.press", { key: match[1], name: match[2] });
+  match = /^run script \((main world|isolated world), ([^)]+) B, sha256:([0-9a-f]+)\)$/s.exec(text);
+  if (match) {
+    const world = t(locale, match[1] === "main world" ? "sw.confirm.action.worldMain" : "sw.confirm.action.worldIsolated");
+    return t(locale, "sw.confirm.action.runScript", { world, bytes: match[2], hash: match[3] });
+  }
+  match = /^upload the file: (.*)$/s.exec(text);
+  if (match) return t(locale, "sw.confirm.action.uploadOne", { files: match[1] });
+  match = /^upload (\d+) files: (.*)$/s.exec(text);
+  if (match) return t(locale, "sw.confirm.action.uploadMany", { count: match[1], files: match[2] });
+  return text;
+}
 
 /** taskId -> task record (persisted in storage.session) */
 let tasks = {};
@@ -287,6 +332,7 @@ async function loadState() {
     config = { ...config, ...loc.tbConfig };
     if (!["unknown", "present", "absent"].includes(config.embedMode)) config.embedMode = "unknown";
     if (typeof config.allowAllBots !== "boolean") config.allowAllBots = true;
+    if (config.locale !== "auto" && !SUPPORTED_LOCALES.includes(config.locale)) config.locale = "auto";
     // v0.9.0 migration (Ada §3.3, mirrors ARGUS-43/44): blocked lists normalize (fail closed),
     // enabled lists keep only canonical slugs, and blockedBots wins if a slug collides.
     const rawBlocked = Array.isArray(config.blockedBots) ? config.blockedBots : [];
@@ -381,10 +427,11 @@ async function updateBadge() {
   try {
     await chrome.action.setBadgeText({ text });
     if (text) await chrome.action.setBadgeBackgroundColor({ color });
+    const locale = activeLocale();
     await chrome.action.setTitle({
       title: activeRecordings.size > 0
-        ? "Threebot Browser · Grabando pantalla (sin audio)"
-        : live.length ? `Threebot Browser · ${live.length} tarea(s)` : "Threebot Browser · Sin tareas",
+        ? t(locale, "sw.badge.recordingTitle")
+        : live.length ? t(locale, "sw.badge.tasksTitle", { count: live.length }) : t(locale, "sw.badge.noTasksTitle"),
     });
   } catch { /* ignore */ }
 }
@@ -543,6 +590,51 @@ function enqueueOverlay(tabId, fn) {
   return next;
 }
 
+const OVERLAY_ACTION_LABEL_KEYS = {
+  snapshot: "sw.overlay.action.snapshot",
+  type: "sw.overlay.action.type",
+  select: "sw.overlay.action.select",
+  hover: "sw.overlay.action.hover",
+  click: "sw.overlay.action.click",
+  evaluate: "sw.overlay.action.evaluate",
+  upload: "sw.overlay.action.upload",
+  navigate: "sw.overlay.action.navigate",
+  scroll: "sw.overlay.action.scroll",
+  press: "sw.overlay.action.press",
+  dialog: "sw.overlay.action.dialog",
+  act: "sw.overlay.action.act",
+};
+
+function localizedOverlayActionLabel(kind, rawLabel) {
+  const key = typeof kind === "string" ? OVERLAY_ACTION_LABEL_KEYS[kind] : "";
+  const label = key ? t(activeLocale(), key) : (typeof rawLabel === "string" ? rawLabel.slice(0, 64) : "");
+  return label.slice(0, 64);
+}
+
+function overlayLabels() {
+  const locale = activeLocale();
+  return {
+    regionAria: t(locale, "overlay.regionAria"),
+    done: t(locale, "overlay.done"),
+    resuming: t(locale, "overlay.resuming"),
+    youControl: t(locale, "overlay.youControl"),
+    botPaused: t(locale, "overlay.botPaused"),
+    connectionLost: t(locale, "overlay.connectionLost"),
+    checkPanel: t(locale, "overlay.checkPanel"),
+    sharedWith: t(locale, "overlay.sharedWith"),
+    standby: t(locale, "overlay.standby"),
+    working: t(locale, "overlay.working"),
+    closeAria: t(locale, "overlay.closeAria"),
+    closeAriaOwn: t(locale, "overlay.closeAriaOwn"),
+    doneAria: t(locale, "overlay.doneAria"),
+    liveActing: t(locale, "overlay.liveActing"),
+    liveHuman: t(locale, "overlay.liveHuman"),
+    liveDisconnected: t(locale, "overlay.liveDisconnected"),
+    liveStandby: t(locale, "overlay.liveStandby"),
+    recordingSuffix: t(locale, "overlay.recordingSuffix"),
+  };
+}
+
 async function handleOverlayActionMessage(msg) {
   const t = tasks[msg.taskId];
   if (!t || t.state === "ended" || t.state === "human_control" || t.state === "paused_offline") return;
@@ -555,8 +647,9 @@ async function handleOverlayActionMessage(msg) {
     taskActivities.set(t.taskId, a);
   }
   const wasActing = isTaskActing(t.taskId);
-  const label = typeof msg.label === "string" ? msg.label.slice(0, 64) : "";
+  const rawLabel = typeof msg.label === "string" ? msg.label.slice(0, 64) : "";
   const kind = typeof msg.kind === "string" ? msg.kind.slice(0, 24) : "";
+  const label = localizedOverlayActionLabel(kind, rawLabel);
   const activityId = typeof msg.activityId === "string" && ACTIVITY_ID_RE.test(msg.activityId) ? msg.activityId : "";
   if (activityId) {
     if (a.settleTimer) {
@@ -610,6 +703,8 @@ function getPublicState() {
     bridgeWssUrl: config.bridgeWssUrl,
     threebotUrl: config.threebotUrl,
     embedMode,
+    dnrReady: Boolean(lastDnrReady),
+    locale: config.locale === "auto" || SUPPORTED_LOCALES.includes(config.locale) ? config.locale : "auto",
     setupComplete: paired && (threebotPaired || embedMode === "absent"),
     threebotApproval: publicThreebotApproval(),
     allowAllBots: config.allowAllBots !== false,
@@ -846,13 +941,16 @@ async function setTaskControl(taskId, target) {
 
 async function notifyTaskStarted(task) {
   const host = task.tabs[0]?.host || task.lockedOrigin || "";
+  const locale = activeLocale();
   try {
     await chrome.notifications.create(`tb-task-${task.taskId}`, {
       type: "basic",
       iconUrl: ICON_URL,
-      title: `${task.botSlug} empezó a usar tu navegador`,
-      message: host ? `${task.kind === "shared" ? "Pestaña compartida" : "Grupo propio"} · ${host}` : "Nueva tarea",
-      buttons: [{ title: "Detener tarea" }],
+      title: t(locale, "sw.notify.taskStartedTitle", { bot: task.botSlug }),
+      message: host
+        ? `${t(locale, task.kind === "shared" ? "sw.notify.taskStartedShared" : "sw.notify.taskStartedOwn")} · ${host}`
+        : t(locale, "sw.notify.taskStartedNew"),
+      buttons: [{ title: t(locale, "sw.notify.stopTaskButton") }],
     });
   } catch { /* notifications permission may be absent; panel remains the channel */ }
 }
@@ -886,6 +984,16 @@ function sanitizeMcpSeenAt(raw) {
  * initiatorDomains + requestDomains + urlFilter always apply.
  */
 async function installThreebotDnrRule() {
+  let result = null;
+  try {
+    result = await installThreebotDnrRuleCore();
+    return result;
+  } finally {
+    lastDnrReady = Boolean(result?.ready);
+  }
+}
+
+async function installThreebotDnrRuleCore() {
   try {
     if (!config.threebotCredential) {
       hostPermMissing = !(await hasHostPermissionForUrl(config.threebotUrl));
@@ -1087,6 +1195,7 @@ function overlayStatePayloadForTask(task, actionLabel) {
     botAvatarDataUrl: meta?.avatarDataUrl || null,
     actionLabel: label.slice(0, 64),
     recording: activeRecordings.has(task.taskId),
+    labels: overlayLabels(),
   };
 }
 
@@ -1167,9 +1276,12 @@ async function pushOverlayStateForTask(task, actionLabel) {
 
 async function pushOverlayAction(task, tabId, payload) {
   if (!attachedTabs.has(tabId) || !task || task.state === "ended" || task.state === "human_control" || task.state === "paused_offline") return;
+  const rawLabel = typeof payload.label === "string" ? payload.label.slice(0, 64) : "";
+  const kind = typeof payload.kind === "string" ? payload.kind.slice(0, 24) : "";
+  const label = localizedOverlayActionLabel(kind, rawLabel);
   const safe = {
-    label: typeof payload.label === "string" ? payload.label.slice(0, 64) : "",
-    kind: typeof payload.kind === "string" ? payload.kind.slice(0, 24) : "",
+    label,
+    kind,
     ...(typeof payload.x === "number" && Number.isFinite(payload.x) ? { x: payload.x } : {}),
     ...(typeof payload.y === "number" && Number.isFinite(payload.y) ? { y: payload.y } : {}),
     ...(payload.rect && typeof payload.rect === "object" ? {
@@ -1481,12 +1593,16 @@ async function requestConfirmation({ task, actionLabel, host, origin = "", detai
     if (panelPorts.size === 0) {
       // Panel closed: ask via OS notification. Any failure here still ends in deny/timeout.
       try {
+        const locale = activeLocale();
         chrome.notifications.create(`tb-confirm-${id}`, {
           type: "basic",
           iconUrl: ICON_URL,
-          title: `${task.botSlug} quiere ${actionLabel}`,
-          message: `${host} · caduca en 2 min`,
-          buttons: [{ title: "Permitir esta acción" }, { title: "Denegar" }],
+          title: t(locale, "sw.notify.confirmTitle", { bot: task.botSlug, action: actionLabel }),
+          message: t(locale, "sw.notify.confirmMessage", { host }),
+          buttons: [
+            { title: t(locale, "sw.notify.allowButton") },
+            { title: t(locale, "sw.notify.denyButton") },
+          ],
         }, () => { void chrome.runtime.lastError; });
       } catch { /* fail closed at timeout */ }
     }
@@ -1550,7 +1666,7 @@ async function doConfirmIfNeeded(task, tab, { actionLabel, accessibleName = "", 
   if (!sensitive && cleanGrant && hasActiveGrant(task, cleanGrant, tabOrigin)) {
     return;
   }
-  const host = hostOf(tabUrl) || stripUrlForSummary(tabUrl) || "esta pestaña";
+  const host = hostOf(tabUrl) || stripUrlForSummary(tabUrl) || t(activeLocale(), "sw.confirm.thisTab");
   assertEpoch(task, epoch);
   const decision = await requestConfirmation({
     task,
@@ -1862,7 +1978,12 @@ async function handleConfirmCmd(task, tabId, args, epoch) {
       throw new CmdError("origin_locked", `La pestaña compartida está fijada a ${task.lockedOrigin}.`);
     }
   }
-  const actionLabel = typeof args.actionLabel === "string" && args.actionLabel ? args.actionLabel.slice(0, 160) : "realizar una acción";
+  const rawActionLabel = typeof args.actionLabel === "string" && args.actionLabel
+    ? args.actionLabel.slice(0, 160)
+    : "";
+  const actionLabel = rawActionLabel
+    ? localizeConfirmationActionLabel(rawActionLabel, activeLocale())
+    : t(activeLocale(), "sw.confirm.defaultAction");
   await doConfirmIfNeeded(task, targetUrl ? { url: targetUrl } : tab, {
     actionLabel,
     accessibleName: typeof args.accessibleName === "string" ? args.accessibleName.slice(0, 160) : "",
@@ -2384,7 +2505,7 @@ function ensureWsConnection(force = false) {
     ws = null;
     if (ev.code === 4403) {
       wsState = "revoked";
-      wsError = "Dispositivo revocado. Vuelve a vincular.";
+      wsError = t(activeLocale(), "sw.ws.revoked");
       logEvent("error", wsError);
       updateBadge();
       broadcastState();
@@ -2392,7 +2513,7 @@ function ensureWsConnection(force = false) {
     }
     if (ev.code === 4426) {
       wsState = "incompatible";
-      wsError = "Versiones incompatibles entre extensión y bridge.";
+      wsError = t(activeLocale(), "sw.ws.incompatible");
       logEvent("error", wsError);
       updateBadge();
       broadcastState();
@@ -2427,7 +2548,7 @@ function ensureWsConnection(force = false) {
     wsState = "reconnecting";
     const base = Math.min(30_000, 1000 * Math.pow(2, Math.min(5, wsReconnectAttempt - 1)));
     const delay = Math.round(base * (0.8 + Math.random() * 0.4));
-    wsError = `Reconectando en ${Math.ceil(delay / 1000)} s…`;
+    wsError = t(activeLocale(), "sw.ws.reconnectingIn", { seconds: Math.ceil(delay / 1000) });
     updateBadge();
     broadcastState();
     wsReconnectTimer = setTimeout(() => ensureWsConnection(), delay);
@@ -2438,7 +2559,7 @@ function ensureWsConnection(force = false) {
 
 async function pairWithBridge({ bridgeWssUrl, code, deviceName, expectedThreebotOrigin }) {
   if (!isAllowedBridgeUrl(bridgeWssUrl)) {
-    return { ok: false, error: "URL del bridge inválida: usa wss:// para servidores remotos o ws://127.0.0.1 para local." };
+    return { ok: false, error: t(activeLocale(), "sw.pair.invalidBridgeUrl") };
   }
   const expectedOrigin = typeof expectedThreebotOrigin === "string" && expectedThreebotOrigin ? expectedThreebotOrigin : null;
   return new Promise((resolve) => {
@@ -2448,12 +2569,12 @@ async function pairWithBridge({ bridgeWssUrl, code, deviceName, expectedThreebot
     try {
       sock = new WebSocket(bridgeWssUrl);
     } catch (err) {
-      finish({ ok: false, error: `URL inválida: ${err?.message || err}` });
+      finish({ ok: false, error: t(activeLocale(), "sw.pair.invalidUrl", { detail: err?.message || err }) });
       return;
     }
     const timer = setTimeout(() => {
       try { sock.close(); } catch { /* ignore */ }
-      finish({ ok: false, error: "No se puede conectar al bridge (timeout)." });
+      finish({ ok: false, error: t(activeLocale(), "sw.pair.timeout") });
     }, 8000);
     sock.addEventListener("open", () => {
       sock.send(JSON.stringify({
@@ -2473,12 +2594,12 @@ async function pairWithBridge({ bridgeWssUrl, code, deviceName, expectedThreebot
         const checked = typeof msg.threebotUrl === "string" ? normalizeThreebotUrl(msg.threebotUrl) : { ok: false, error: "threebot_invalid" };
         if (!checked.ok) {
           try { sock.close(1000, "invalid_threebot_url"); } catch { /* ignore */ }
-          finish({ ok: false, error: "El puente devolvió una dirección de Threebot inválida." });
+          finish({ ok: false, error: t(activeLocale(), "sw.pair.invalidThreebotUrl") });
           return;
         }
         if (expectedOrigin && originOfUrl(checked.url) !== expectedOrigin) {
           try { sock.close(1000, "threebot_mismatch"); } catch { /* ignore */ }
-          finish({ ok: false, error: "La dirección de Threebot no coincide con el código. Genera uno nuevo en el puente." });
+          finish({ ok: false, error: t(activeLocale(), "sw.pair.threebotMismatch") });
           return;
         }
         // ARGUS-44: switching to a different Threebot origin invalidates the current
@@ -2504,16 +2625,17 @@ async function pairWithBridge({ bridgeWssUrl, code, deviceName, expectedThreebot
     sock.addEventListener("close", (ev) => {
       clearTimeout(timer);
       if (settled) return;
-      let errMsg = "No se pudo emparejar con el bridge.";
-      if (ev.code === 4429) errMsg = "Código quemado tras demasiados intentos. Genera uno nuevo en el servidor.";
-      else if (ev.code === 4409) errMsg = "El código no coincide con este servidor de Threebot. Genera uno nuevo en el puente.";
-      else if (ev.code === 4401) errMsg = ev.reason === "expired" ? "Código caducado. Genera uno nuevo en el servidor." : "Código inválido o ya usado.";
-      else if (ev.code === 4403) errMsg = "Esta extensión no está autorizada para este bridge.";
+      const loc = activeLocale();
+      let errMsg = t(loc, "sw.pair.failed");
+      if (ev.code === 4429) errMsg = t(loc, "sw.pair.codeBurned");
+      else if (ev.code === 4409) errMsg = t(loc, "sw.pair.codeServerMismatch");
+      else if (ev.code === 4401) errMsg = t(loc, ev.reason === "expired" ? "sw.pair.codeExpired" : "sw.pair.codeInvalid");
+      else if (ev.code === 4403) errMsg = t(loc, "sw.pair.extensionUnauthorized");
       finish({ ok: false, error: errMsg });
     });
     sock.addEventListener("error", () => {
       clearTimeout(timer);
-      finish({ ok: false, error: "No se puede conectar al bridge. Comprueba la URL y que el servicio esté activo." });
+      finish({ ok: false, error: t(activeLocale(), "sw.pair.connectFailed") });
     });
   });
 }
@@ -2681,13 +2803,13 @@ async function handlePanelMessage(msg) {
     }
     case "completeManualThreebotPair": {
       const raw = String(msg.token || "").trim();
-      if (!raw.startsWith("tbpair1.")) return { ok: false, error: "Formato de token inválido." };
+      if (!raw.startsWith("tbpair1.")) return { ok: false, error: t(activeLocale(), "sw.pair.invalidTokenFormat") };
       let parsed;
       try {
         const b64 = raw.slice("tbpair1.".length).replace(/-/g, "+").replace(/_/g, "/");
         parsed = JSON.parse(atob(b64));
       } catch {
-        return { ok: false, error: "Token malformado." };
+        return { ok: false, error: t(activeLocale(), "sw.pair.malformedToken") };
       }
       if (expireApprovalIfNeeded()) await persistApproval();
       const approval = threebotApproval;
@@ -2697,12 +2819,12 @@ async function handlePanelMessage(msg) {
         || !currentOrigin || approval.origin !== currentOrigin
         || parsed?.nonce !== approval.nonce
       ) {
-        return { ok: false, error: "El token no coincide con la sesión de aprobación actual." };
+        return { ok: false, error: t(activeLocale(), "sw.pair.tokenMismatch") };
       }
       const credential = typeof parsed?.credential === "string" ? parsed.credential : "";
       const deviceId = typeof parsed?.deviceId === "string" ? parsed.deviceId : "";
       const m = /^tbd1\.([0-9a-f]{16})\.[A-Za-z0-9_-]{43}$/.exec(credential);
-      if (!m || m[1] !== deviceId) return { ok: false, error: "Credencial inválida." };
+      if (!m || m[1] !== deviceId) return { ok: false, error: t(activeLocale(), "sw.pair.invalidCredential") };
       config.threebotCredential = credential;
       config.threebotDeviceId = deviceId;
       config.threebotCredentialOrigin = originOfUrl(config.threebotUrl);
@@ -2724,7 +2846,11 @@ async function handlePanelMessage(msg) {
       return { ok: true, dnrReady: dnr.ready, hostPermissionMissing: hostPermMissing };
     }
     case "updateSettings": {
+      const beforeLocale = activeLocale();
       if (typeof msg.theme === "string") config.theme = msg.theme;
+      if (msg.locale === "auto" || (typeof msg.locale === "string" && SUPPORTED_LOCALES.includes(msg.locale))) {
+        config.locale = msg.locale;
+      }
       if (Array.isArray(msg.blockedDomains)) config.blockedDomains = msg.blockedDomains.filter((d) => typeof d === "string").slice(0, 200);
       if (Array.isArray(msg.sensitiveDomains)) config.sensitiveDomains = msg.sensitiveDomains.filter((d) => typeof d === "string").slice(0, 200);
       if (typeof msg.bridgeWssUrl === "string" && (msg.bridgeWssUrl.startsWith("wss://") || msg.bridgeWssUrl.startsWith("ws://"))) {
@@ -2755,8 +2881,21 @@ async function handlePanelMessage(msg) {
       }
       await saveConfig();
       if (dnrAffected) await installThreebotDnrRule();
+      if (activeLocale() !== beforeLocale) {
+        for (const task of activeTasks()) void pushOverlayStateForTask(task);
+      }
       broadcastState();
       return { ok: true };
+    }
+    case "syncLocale": {
+      const beforeLocale = activeLocale();
+      const next = typeof msg.locale === "string" && msg.locale.length <= 16 ? matchLocale(msg.locale) : null;
+      if (next) syncedLocale = next;
+      if (activeLocale() !== beforeLocale) {
+        for (const task of activeTasks()) void pushOverlayStateForTask(task);
+        broadcastState();
+      }
+      return { ok: true, locale: activeLocale() };
     }
     case "confirmResult": {
       const decision = typeof msg.decision === "string" && ["denied", "allowed", "task", "always_origin", "always_all"].includes(msg.decision)

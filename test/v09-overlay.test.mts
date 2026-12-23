@@ -22,8 +22,8 @@ const gated = { taskId: "tsk_" + "a".repeat(32), deviceId: "dev_1", epoch: 1, bo
 
 test("T-09 withActivity emits overlay.action(activityId) and exactly one matching overlay.done on success", async () => {
   const { executor, sent } = makeExecutor();
-  const result = await (executor as any).withActivity(gated, 7, { label: "Leyendo página…", kind: "snapshot" }, async (update: any) => {
-    update({ label: "Haciendo clic…", kind: "click", x: 10, y: 20, rect: { x: 0, y: 0, width: 10, height: 10 } });
+  const result = await (executor as any).withActivity(gated, 7, { label: "Reading page…", kind: "snapshot" }, async (update: any) => {
+    update({ label: "Clicking…", kind: "click", x: 10, y: 20, rect: { x: 0, y: 0, width: 10, height: 10 } });
     return "ok";
   });
   assert.equal(result, "ok");
@@ -38,8 +38,8 @@ test("T-09 withActivity emits overlay.action(activityId) and exactly one matchin
     assert.equal(a.payload.taskId, gated.taskId);
     assert.equal(a.payload.tabId, 7);
   }
-  assert.equal(actions[0]!.payload.label, "Leyendo página…");
-  assert.equal(actions[1]!.payload.label, "Haciendo clic…");
+  assert.equal(actions[0]!.payload.label, "Reading page…");
+  assert.equal(actions[1]!.payload.label, "Clicking…");
   assert.equal(actions[1]!.payload.kind, "click");
   assert.equal(actions[1]!.payload.x, 10);
   assert.equal(dones[0]!.payload.activityId, activityId);
@@ -56,7 +56,7 @@ test("T-09 withActivity always emits overlay.done (outcome error) once on except
   for (const error of cases) {
     const { executor, sent } = makeExecutor();
     await assert.rejects(
-      () => (executor as any).withActivity(gated, 9, { label: "Ejecutando código…", kind: "evaluate" }, async () => { throw error; }),
+      () => (executor as any).withActivity(gated, 9, { label: "Running code…", kind: "evaluate" }, async () => { throw error; }),
       (err: unknown) => err === error,
     );
     const actions = sent.filter((s) => s.payload.type === "overlay.action");

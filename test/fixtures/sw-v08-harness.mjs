@@ -254,7 +254,7 @@ if (which === "welcome_change") {
     assert.equal(storageLocal.tbConfig.deviceId, "dev_new");
   } else {
     assert.equal(res.ok, false);
-    if (which === "pair_4409") assert.match(String(res.error), /no coincide/i);
+    if (which === "pair_4409") assert.match(String(res.error), /does not match|no coincide/i);
     assert.equal(state.deviceId, "dev_1", "failed pairing must not persist device");
     assert.equal(state.threebotUrl, "http://127.0.0.1:3780/", "failed pairing must not persist threebotUrl");
     assert.equal(storageLocal.tbConfig.deviceId, "dev_1");

@@ -436,6 +436,7 @@
 
 .tb-field input,
 .tb-field textarea,
+.tb-field select,
 .tb-row input {
   font: inherit;
   font-size: 12.5px;
@@ -444,6 +445,10 @@
   padding: 5px 8px;
   background: var(--tb-card);
   color: var(--tb-fg);
+}
+
+.tb-language-field select {
+  max-width: 240px;
 }
 
 .tb-check {

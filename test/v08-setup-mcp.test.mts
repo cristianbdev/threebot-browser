@@ -940,10 +940,10 @@ test("v0.8.0 ARGUS-45: *.ts.net remote hosts are not treated as familiar; both h
   assert.equal(/ts\.net/i.test(familiarFn), false, "ARGUS-45: isFamiliarSetupPair must not trust *.ts.net");
   assert.match(familiarFn, /isLoopbackHost\(th\)\s*&&\s*isLoopbackHost\(bh\)/);
   assert.equal(appSrc.includes("ni de tu tailnet"), false, "warning must not imply *.ts.net belongs to your tailnet");
-  assert.equal(appSrc.includes("Pega solo códigos generados en tu propio servidor"), true);
+  assert.equal(appSrc.includes('t("onboarding.pasteOwnCodes")'), true);
   // Both Threebot and bridge hosts are always rendered in the confirmation preview.
-  assert.match(appSrc, /Threebot:<\/span> <strong>\{hostLabel\(codeState\.threebotUrl\)\}<\/strong>/);
-  assert.match(appSrc, /Puente:<\/span> <strong>\{hostLabel\(codeState\.bridgeWssUrl\)\}<\/strong>/);
+  assert.match(appSrc, /\{t\("onboarding\.previewThreebot"\)\}<\/span> <strong>\{hostLabel\(codeState\.threebotUrl\)\}<\/strong>/);
+  assert.match(appSrc, /\{t\("onboarding\.previewBridge"\)\}<\/span> <strong>\{hostLabel\(codeState\.bridgeWssUrl\)\}<\/strong>/);
 });
 
 test("v0.8.0 static guards: embedBridge message list stays closed and panel never forwards MCP config to the iframe", () => {

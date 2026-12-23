@@ -37,6 +37,22 @@ test("parseThreebotMessage accepts the closed threebot -> ext list with valid fi
   });
   assert.equal(share?.type, "threebot:share-request");
   assert.deepEqual(parseThreebotMessage({ v: 1, type: "threebot:share-cancel", taskId: "tsk_1" }), { v: 1, type: "threebot:share-cancel", taskId: "tsk_1" });
+  // Optional Embed v3 locale: accepted only as a short string (<= 16 chars), otherwise omitted.
+  assert.deepEqual(
+    parseThreebotMessage({
+      v: 1, type: "threebot:context", bot: { slug: "max", name: "Max", color: null }, threadId: null, mcp: "missing", locale: "es-CO",
+    }),
+    {
+      v: 1, type: "threebot:context", bot: { slug: "max", name: "Max", color: null }, threadId: null, mcp: "missing", locale: "es-CO",
+    },
+  );
+  for (const badLocale of ["x".repeat(17), 123, null, "", "   ", { code: "es" }]) {
+    const parsed = parseThreebotMessage({
+      v: 1, type: "threebot:context", bot: { slug: "max", name: "Max", color: null }, threadId: null, mcp: "missing", locale: badLocale,
+    });
+    assert.equal(parsed?.type, "threebot:context");
+    assert.equal(parsed && "locale" in parsed, false, `invalid locale ${JSON.stringify(badLocale)} must be dropped`);
+  }
 });
 
 test("parseThreebotMessage rejects off-contract messages", () => {

@@ -68,6 +68,32 @@
   let cursorHideTimer = null;
   let outlineHideTimer = null;
   let lastLiveKey = "";
+  const DEFAULT_LABELS = {
+    regionAria: "Threebot Browser status",
+    done: "✓ Done",
+    resuming: "Resuming…",
+    youControl: "You have control",
+    botPaused: "{bot} is paused",
+    connectionLost: "Connection lost",
+    checkPanel: "Check the panel",
+    sharedWith: "Shared with {bot}",
+    standby: "Waiting",
+    working: "Working…",
+    closeAria: "Stop sharing this tab with {bot}",
+    closeAriaOwn: "Stop {bot}'s task in this tab",
+    doneAria: "Done, hand control back to {bot}",
+    liveActing: "{bot} is acting on this tab",
+    liveHuman: "You have control. {bot} is paused",
+    liveDisconnected: "Server connection lost. Check the side panel.",
+    liveStandby: "Tab waiting with {bot}",
+    recordingSuffix: ". Screen recording is active.",
+  };
+
+  function formatLabel(template, params) {
+    return String(template || "").replace(/\{([A-Za-z0-9_]+)\}/g, (match, name) =>
+      params && Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : match);
+  }
+
   let currentState = {
     mode: "standby", // "acting" | "standby" | "human_control" | "disconnected"
     taskId: "",
@@ -79,6 +105,7 @@
     recording: false,
     pendingResume: false,
     pendingStop: false,
+    labels: { ...DEFAULT_LABELS },
   };
 
   const CSS = `
@@ -378,7 +405,7 @@
     const shell = document.createElement("div");
     shell.className = "tb-shell";
     shell.setAttribute("role", "region");
-    shell.setAttribute("aria-label", "Estado de Threebot Browser");
+    shell.setAttribute("aria-label", currentState.labels.regionAria || DEFAULT_LABELS.regionAria);
 
     const avatar = document.createElement("span");
     avatar.className = "tb-avatar";
@@ -507,28 +534,30 @@
 
     const mode = currentState.mode;
     const isActing = mode === "acting";
+    const labels = currentState.labels || DEFAULT_LABELS;
+    els.shell.setAttribute("aria-label", labels.regionAria || DEFAULT_LABELS.regionAria);
     els.halo.setAttribute("data-active", isActing ? "1" : "0");
     els.shell.setAttribute("data-notch", isActing ? "1" : "0");
     els.rec.hidden = !currentState.recording;
 
     if (mode === "acting") {
       els.nameEl.textContent = bot;
-      els.actionEl.textContent = currentState.actionLabel || "Trabajando…";
+      els.actionEl.textContent = currentState.actionLabel || labels.working;
       els.doneBtn.hidden = true;
     } else if (mode === "human_control") {
-      els.nameEl.textContent = "Tú tienes el control";
-      els.actionEl.textContent = `${bot} en pausa`;
+      els.nameEl.textContent = labels.youControl;
+      els.actionEl.textContent = formatLabel(labels.botPaused, { bot });
       els.doneBtn.hidden = false;
       els.doneBtn.disabled = currentState.pendingResume;
-      els.doneBtn.textContent = currentState.pendingResume ? "Reanudando…" : "✓ Listo";
-      els.doneBtn.setAttribute("aria-label", `Listo, devolver el control a ${bot}`);
+      els.doneBtn.textContent = currentState.pendingResume ? labels.resuming : labels.done;
+      els.doneBtn.setAttribute("aria-label", formatLabel(labels.doneAria, { bot }));
     } else if (mode === "disconnected") {
-      els.nameEl.textContent = "Conexión perdida";
-      els.actionEl.textContent = "Comprueba el panel";
+      els.nameEl.textContent = labels.connectionLost;
+      els.actionEl.textContent = labels.checkPanel;
       els.doneBtn.hidden = true;
     } else {
-      els.nameEl.textContent = currentState.taskKind === "shared" ? `Compartida con ${bot}` : bot;
-      els.actionEl.textContent = currentState.taskKind === "shared" ? "" : "En espera";
+      els.nameEl.textContent = currentState.taskKind === "shared" ? formatLabel(labels.sharedWith, { bot }) : bot;
+      els.actionEl.textContent = currentState.taskKind === "shared" ? "" : labels.standby;
       els.doneBtn.hidden = true;
     }
 
@@ -536,18 +565,18 @@
     els.closeBtn.setAttribute(
       "aria-label",
       currentState.taskKind === "shared"
-        ? `Dejar de compartir esta pestaña con ${bot}`
-        : `Detener tarea de ${bot} en esta pestaña`,
+        ? formatLabel(labels.closeAria, { bot })
+        : formatLabel(labels.closeAriaOwn || labels.closeAria, { bot }),
     );
 
-    const liveKey = `${mode}|${currentState.recording ? "rec" : ""}|${bot}`;
+    const liveKey = `${mode}|${currentState.recording ? "rec" : ""}|${bot}|${labels.liveActing}|${labels.liveHuman}|${labels.liveDisconnected}|${labels.liveStandby}`;
     if (liveKey !== lastLiveKey) {
       lastLiveKey = liveKey;
-      const recSuffix = currentState.recording ? ". Grabación activa." : "";
-      if (mode === "acting") els.live.textContent = `${bot} está actuando en esta pestaña${recSuffix}`;
-      else if (mode === "human_control") els.live.textContent = `Tú tienes el control. ${bot} está en pausa${recSuffix}`;
-      else if (mode === "disconnected") els.live.textContent = "Conexión con el servidor perdida. Comprueba el panel lateral.";
-      else els.live.textContent = `Pestaña en espera con ${bot}${recSuffix}`;
+      const recSuffix = currentState.recording ? (labels.recordingSuffix || DEFAULT_LABELS.recordingSuffix) : "";
+      if (mode === "acting") els.live.textContent = `${formatLabel(labels.liveActing, { bot })}${recSuffix}`;
+      else if (mode === "human_control") els.live.textContent = `${formatLabel(labels.liveHuman, { bot })}${recSuffix}`;
+      else if (mode === "disconnected") els.live.textContent = labels.liveDisconnected;
+      else els.live.textContent = `${formatLabel(labels.liveStandby, { bot })}${recSuffix}`;
     }
   }
 
@@ -625,6 +654,13 @@
     if (typeof next.recording === "boolean") currentState.recording = next.recording;
     if (next.pendingResume === false) currentState.pendingResume = false;
     if (next.pendingStop === false) currentState.pendingStop = false;
+    if (next.labels && typeof next.labels === "object" && !Array.isArray(next.labels)) {
+      const nextLabels = { ...currentState.labels };
+      for (const key of Object.keys(DEFAULT_LABELS)) {
+        if (typeof next.labels[key] === "string") nextLabels[key] = next.labels[key].slice(0, 240);
+      }
+      currentState.labels = nextLabels;
+    }
     if (currentState.mode === "human_control") hideTransientMarks();
     render();
   }
