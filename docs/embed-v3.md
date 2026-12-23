@@ -2,7 +2,7 @@
 
 Threebot Browser works with **upstream [Threebot](https://github.com/swk-tools/threebot)** without any server changes. This document describes **Embed v3**, an optional server-side integration that puts the real Threebot chat inside the Side Panel and adds shared tabs and live sync.
 
-> **Honest status:** Embed v3 is a **proof of concept**, not part of upstream Threebot today. You do **not** need it to use Threebot Browser: pairing, all 12 `mybrowser_*` tools, tab-group isolation, the overlay, confirmations, saved permissions and the MCP guide all work with stock upstream Threebot. This page is both a user explanation and a compact reference for curious readers or a future upstream integration.
+> **Honest status:** Embed v3 is a **proof of concept**, not part of upstream Threebot today. You do **not** need it to use Threebot Browser: pairing, all 12 `mybrowser_*` tools, tab-group isolation, the overlay, confirmations, saved permissions and the MCP guide all work with stock upstream Threebot. If you want to try the full Side Panel + shared-tab experience on your own Threebot checkout today (either manually or by asking your coding agent), see **[docs/apply-embed-v3.md](apply-embed-v3.md)** and [`patches/threebot-embed-v3.patch`](../patches/threebot-embed-v3.patch).
 
 ## What Embed v3 adds
 

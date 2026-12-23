@@ -52,9 +52,12 @@ Pick the guide that matches where Threebot runs:
 
 Both guides walk you through building the extension, loading it, starting the bridge and connecting with your code. Enabling each bot afterwards is point-and-click — see [Enable a bot (no terminal needed)](#enable-a-bot-no-terminal-needed).
 
-### Optional Embed v3 integration
+### Full Side Panel experience (optional Embed v3 patch)
 
-Everything above works with upstream Threebot as it is. There is also an optional server-side integration we call **Embed v3**, which adds the real Threebot chat inside the Side Panel, a **Share active tab** button, live sync of theme, language and MCP status, and an independent bot choice for the panel. It is a proof of concept, not part of upstream Threebot today, and **you do not need it** to use Threebot Browser. Read all about it — including its minimal protocol reference — in **[docs/embed-v3.md](docs/embed-v3.md)**.
+Everything above works with upstream Threebot as it is. To unlock the **full experience** — the real Threebot chat inside the Side Panel, one-click **Share active tab**, live sync of theme, language and MCP status, and an independent bot choice for the panel — apply the optional **Embed v3** patch included in this repo ([`patches/threebot-embed-v3.patch`](patches/threebot-embed-v3.patch), verified on Threebot `v0.1.63`).
+
+- **Want your Threebot agent to install everything for you?** Copy the ready-to-use agent prompt in **[docs/apply-embed-v3.md](docs/apply-embed-v3.md)**.
+- **Want the protocol and security details?** See **[docs/embed-v3.md](docs/embed-v3.md)**.
 
 ## What you need
 
